@@ -43,6 +43,10 @@ The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CA
 
 `prove-equivalent LEFT.rb RIGHT.rb` calls the existing source equivalence checker. `--left-target` and `--right-target` identify the methods; both default to `call`. A solver result can be `SMT_VALID`, a concrete mismatch can be `REFUTED`, and unsupported or unavailable evidence remains `UNKNOWN`. `SMT_VALID` is not `PROVED`.
 
+## Contract report
+
+`report SOURCE` adds one row per parsed contract obligation with its guarantee, status, proof scope, counterexample slot, assumptions, and dependency IDs. It lists only dependencies whose report carries independent proof and explicit trust as trusted; missing dependency metadata is reported as `NOT_REPORTED`. `report AFTER --before BEFORE` also includes the `spec-diff` result with old/new claims and approval status. This view does not upgrade proof statuses or grant dependency trust.
+
 ## Guarded staging
 
 `build --verified --evidence REPORT.json --manifest BUILD.json --output DIR` asks the independent dependency-closure checker to validate a schema-3 proof report and trusted source manifest. It stages a copy only after the checker returns `VALID`; the CLI rechecks each source digest immediately before copying and uses a same-parent staging directory before publishing the final directory name. `UNKNOWN` exits 3, rejected or inconsistent evidence exits 4, and invalid arguments exit 2. The destination must not exist, and its parent directory must already exist. Incomplete reports cannot create an output directory.

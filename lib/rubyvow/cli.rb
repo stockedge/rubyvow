@@ -29,6 +29,7 @@ module RubyVow
 
       opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil,
                left_target: "call", right_target: "call",
+               before: nil,
                verified: false, evidence: nil, manifest: nil, output: nil,
                store: File.expand_path("../../.rubyvow/spec-packages", __dir__), approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
       parser = OptionParser.new do |o|
@@ -41,6 +42,7 @@ module RubyVow
         o.on("--runs INTEGER", Integer) { |v| opts[:runs] = v }
         o.on("--left-target NAME") { |v| opts[:left_target] = v }
         o.on("--right-target NAME") { |v| opts[:right_target] = v }
+        o.on("--before PATH") { |v| opts[:before] = v }
         o.on("--verified") { opts[:verified] = true }
         o.on("--evidence PATH") { |v| opts[:evidence] = v }
         o.on("--manifest PATH") { |v| opts[:effect_manifest] = v; opts[:manifest] = v }
@@ -147,6 +149,9 @@ module RubyVow
       unless path && File.file?(path)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "INPUT_MISSING", message: "provide an existing Ruby source path" }] }, 2, opts[:format])
       end
+      if opts[:before] && (command != "report" || !File.file?(opts[:before]))
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "REPORT_BEFORE_INPUT", message: "--before is only valid for report and must name an existing source file" }] }, 2, opts[:format])
+      end
       unless %w[check verify effects report assumptions infer spec-diff equiv].include?(command)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "COMMAND_INVALID", message: command }] }, 2, opts[:format])
       end
@@ -197,6 +202,10 @@ module RubyVow
         result = coverage.fetch("report")
         result["command"] = command
         return emit(result, 4, opts[:format]) unless coverage.fetch("valid")
+        if command == "report"
+          result["contract_report"] = contract_report(result, before_path: opts[:before],
+            current_path: path, approval_lock: opts[:approval_lock])
+        end
         # A checker result is only accepted when the exact contract and evidence fields exist.
         # This boundary intentionally refuses producer statuses without complete evidence.
         code = adjudicate(result)
@@ -213,11 +222,17 @@ module RubyVow
       return 3 unless obligations.is_a?(Array) && !obligations.empty?
       return 4 unless obligations.all? { |o| o.is_a?(Hash) }
       return 4 if obligations.any? { |o| Array(o["reason_codes"]).include?("SOLVER_REPLAY_CONFLICT") }
-      required = %w[id claim status scope backend assurance basis source_digest spec_digest]
-      return 3 unless obligations.all? { |o| required.all? { |k| o.key?(k) && !o[k].nil? } }
       states = obligations.map { |o| o["status"].to_s }
       return 4 if states.any? { |s| !%w[PROVED REFUTED BOUNDED TESTED ASSUMED UNKNOWN UNSUPPORTED STALE CONDITIONAL SMT_VALID].include?(s) }
-      return 1 if states.include?("REFUTED")
+      refuted = obligations.select { |o| o["status"] == "REFUTED" }
+      unless refuted.empty?
+        concrete = refuted.all? do |obligation|
+          obligation["assurance"] == "independently_replayed_counterexample" && obligation["counterexample"].is_a?(Hash)
+        end
+        return concrete ? 1 : 4
+      end
+      required = %w[id claim status scope backend assurance basis source_digest spec_digest]
+      return 3 unless obligations.all? { |o| required.all? { |k| o.key?(k) && !o[k].nil? } }
       return 3 unless states.all? { |s| s == "PROVED" }
       obligation_ids = obligations.map { |o| o["id"].to_s }
       expected_keys = result["expected_keys"]
@@ -229,6 +244,43 @@ module RubyVow
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true
       0
+    end
+
+    def self.contract_report(report, before_path: nil, current_path: nil, approval_lock: nil)
+      obligations = Array(report["obligations"])
+      contracts = obligations.map do |obligation|
+        item = stringify_keys(obligation)
+        { "id" => item["id"], "target" => item["target"], "guarantee" => item["claim"],
+          "status" => item["status"], "proof_scope" => item["scope"],
+          "counterexample" => item["counterexample"], "reason_codes" => Array(item["reason_codes"]),
+          "dependency_ids" => Array(item["dependency_ids"]),
+          "assumptions" => Array(item["assumptions"]) }
+      end
+      raw_dependencies = Array(report["dependencies"] || report["dependency_closure"] || report["assumption_closure"])
+      obligations.each do |obligation|
+        item = stringify_keys(obligation)
+        raw_dependencies.concat(Array(item["dependency_ids"]))
+        raw_dependencies.concat(Array(item["assumptions"]))
+      end
+      dependencies = raw_dependencies.map do |dependency|
+        entry = dependency.is_a?(Hash) ? stringify_keys(dependency) : { "id" => dependency.to_s }
+        independently_proved = entry["status"] == "PROVED" && entry["independently_verified"] == true && entry["trusted"] == true
+        entry.merge("trust_status" => (independently_proved ? "TRUSTED" : "UNVERIFIED"),
+                    "trusted" => independently_proved)
+      end.uniq { |entry| [entry["id"], entry["digest"], entry["claim"]] }
+      diff = if before_path && current_path
+               stringify_keys(RubyVow::SpecDiff.compare(before_path, current_path, approval_path: approval_lock))
+             end
+      { "contracts" => contracts,
+        "unproved_contracts" => contracts.reject { |item| item["status"] == "PROVED" },
+        "dependencies" => dependencies,
+        "dependency_status" => (dependencies.empty? ? "NOT_REPORTED" : (dependencies.all? { |item| item["trusted"] } ? "TRUSTED" : "UNVERIFIED")),
+        "trusted_dependencies" => dependencies.select { |item| item["trusted"] },
+        "unproved_dependencies" => dependencies.reject { |item| item["trusted"] },
+        "proof_references" => Array(report["proof_ref"]),
+        "tcb" => Array(report["tcb"]),
+        "before_after" => diff,
+        "scope" => "contract claims and recorded evidence only; no release trust is granted" }
     end
 
     def self.build_verified(opts)

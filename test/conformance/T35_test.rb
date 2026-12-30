@@ -111,6 +111,7 @@ class T35KCorrespondenceTest < Minitest::Test
     result = RubyVow::Verification::Lean.new.check(source)
     assert result[:valid], result[:output]
     assert_includes result[:output], "'eval_preserved' depends on axioms:"
+    assert_includes result[:output], "'erased_preserved' depends on axioms:"
     assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
 
     crlf = "import Std\r\nset_option autoImplicit false\r\ntheorem crlf_kernel_check : (1 : Int) = 1 := by rfl\r\n"
@@ -141,5 +142,74 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal(-3, mutant.dig(:obligations, 0, :counterexample, 'x'))
     assert_equal(-4, mutant.dig(:obligations, 0, :counterexample, 'source_result'))
     assert_equal(-2, mutant.dig(:obligations, 0, :counterexample, 'ir_result'))
+  end
+
+  def test_static_nonrecursive_helper_is_inlined_into_independent_k_and_ir_terms
+    source = <<~RUBY
+      class Rule
+        def self.plus_one(value)
+          value + 1
+        end
+        def self.apply(x)
+          plus_one(x) * 2
+        end
+      end
+    RUBY
+    result = K.new.check(source, target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert result.dig(:obligations, 0, :evidence, :lean_valid)
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'KExpr.bind "value"'
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'IRExpr.bind "value"'
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'evalRuby'
+    assert_equal true, result.dig(:obligations, 0, :evidence, :emitted_ruby_reparsed)
+
+    recursive = <<~RUBY
+      class Rule
+        def self.loop(x)
+          loop(x)
+        end
+        def self.apply(x)
+          loop(x)
+        end
+      end
+    RUBY
+    rejected = K.new.check(recursive, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected[:status]
+    assert_includes rejected[:reason_codes], 'K_UNSUPPORTED'
+  end
+
+  def test_pair_record_fields_and_declared_exception_exit_replay
+    record = <<~RUBY
+      class Rule
+        def self.project(x)
+          Point.new(x, x + 1).right
+        end
+      end
+    RUBY
+    declarations = { 'Point' => %w[left right] }
+    record_result = K.new.check(record, target: 'Rule.project', record_declarations: declarations)
+    assert_equal 'CONDITIONAL', record_result[:status], record_result.inspect
+    assert record_result.dig(:obligations, 0, :evidence, :lean_valid)
+    record_mutant = K.new.check(record, target: 'Rule.project', record_declarations: declarations, ir_override: 'Point.new(x, x + 1).left')
+    assert_equal 'UNKNOWN', record_mutant[:status], record_mutant.inspect
+    refute record_mutant.dig(:obligations, 0, :evidence, :lean_valid)
+    undeclared_record = K.new.check(record, target: 'Rule.project')
+    assert_equal 'UNKNOWN', undeclared_record[:status]
+    assert_includes undeclared_record[:reason_codes], 'K_UNSUPPORTED'
+
+    exception = <<~RUBY
+      class Rule
+        def self.fail_now(x)
+          raise TypeError
+        end
+      end
+    RUBY
+    exception_result = K.new.check(exception, target: 'Rule.fail_now', declared_exceptions: ['TypeError'])
+    assert_equal 'CONDITIONAL', exception_result[:status], exception_result.inspect
+    assert exception_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    undeclared = K.new.check(exception, target: 'Rule.fail_now')
+    assert_equal 'UNKNOWN', undeclared[:status]
+    assert_includes undeclared[:reason_codes], 'K_UNSUPPORTED'
   end
 end

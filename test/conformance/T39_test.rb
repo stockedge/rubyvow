@@ -125,6 +125,67 @@ class T39InstalledCLITest < Minitest::Test
         verify_result = JSON.parse(verify_out)
         refute_equal "PROVED", verify_result.fetch("status")
         refute verify_result.fetch("obligations", []).any? { |item| item["status"] == "PROVED" }
+
+        sampled_manifest = write_json(root, "sampled-property.json", {
+          "property" => "x >= -10", "generators" => { "x" => { "type" => "integer", "min" => 0, "max" => 4 } },
+          "seed" => 19, "runs" => 8
+        })
+        sampled_out, sampled_error, sampled_process = invoke.call("pbt", sampled_manifest, "--format", "json")
+        assert_equal 0, sampled_process.exitstatus, sampled_error
+        sampled = JSON.parse(sampled_out)
+        assert_equal "TESTED", sampled.fetch("status")
+        sampled_path = write_json(root, "sampled-report.json", sampled)
+        verify_out, _verify_error, verify_process = invoke.call("verify", sampled_path, "--format", "json")
+        refute_equal 0, verify_process.exitstatus
+        refute_equal "PROVED", JSON.parse(verify_out).fetch("status")
+      end
+    end
+  end
+
+  def test_report_command_exposes_contract_rows_dependencies_and_before_after_diff
+    with_installed_rubyvow do |invoke, _gem_root|
+      Dir.mktmpdir("rubyvow-t39-report") do |root|
+        before = File.join(root, "before.rbv")
+        after = File.join(root, "after.rbv")
+        File.write(before, <<~RBV)
+          class ReportExample
+            verified def self.call(x: Integer) -> Integer
+              ensures result == x
+              x
+            end
+          end
+        RBV
+        File.write(after, File.read(before).sub("result == x", "result >= x"))
+        output, error, process = invoke.call("report", after, "--before", before, "--format", "json")
+        assert_includes [0, 1, 3], process.exitstatus, error
+        report = JSON.parse(output)
+        assert_equal "report", report.fetch("command")
+        view = report.fetch("contract_report")
+        refute_empty view.fetch("contracts")
+        contract = view.fetch("contracts").first
+        assert_includes contract.fetch("guarantee"), "result >= x"
+        assert contract.key?("counterexample")
+        refute_empty view.fetch("unproved_contracts")
+        assert_equal "NOT_REPORTED", view.fetch("dependency_status")
+        assert_empty view.fetch("trusted_dependencies")
+        assert_empty view.fetch("unproved_dependencies")
+        assert_equal "UNAPPROVED_CHANGE", view.dig("before_after", "status")
+        assert_equal 1, view.dig("before_after", "changes").length
+        assert_includes view.fetch("scope"), "no release trust"
+
+        original = File.read(File.expand_path("../withdraw.rbv", __dir__))
+        mutant = File.join(root, "mutant.rbv")
+        mutant_source = original.sub(/^([ \t]*)balance - amount\r?$/, "\\1balance + amount")
+        refute_equal original, mutant_source
+        File.write(mutant, mutant_source)
+        mutant_out, mutant_error, mutant_process = invoke.call("report", mutant, "--format", "json")
+        assert_equal 1, mutant_process.exitstatus, mutant_error
+        mutant_report = JSON.parse(mutant_out)
+        assert_equal "REFUTED", mutant_report.fetch("status")
+        mutant_contract = mutant_report.dig("contract_report", "contracts", 0)
+        refute_nil mutant_contract.fetch("counterexample")
+        assert_equal mutant_contract.dig("counterexample", "balance") + mutant_contract.dig("counterexample", "amount"),
+          mutant_contract.dig("counterexample", "result")
       end
     end
   end

@@ -80,6 +80,34 @@ inductive IRExpr where
   | return : IRExpr → IRExpr
 deriving Repr, DecidableEq
 
+inductive RubyExpr where
+  | integer : Int → RubyExpr
+  | boolean : Bool → RubyExpr
+  | nil : RubyExpr
+  | variable : String → RubyExpr
+  | bind : String → RubyExpr → RubyExpr → RubyExpr
+  | add : RubyExpr → RubyExpr → RubyExpr
+  | subtract : RubyExpr → RubyExpr → RubyExpr
+  | multiply : RubyExpr → RubyExpr → RubyExpr
+  | negate : RubyExpr → RubyExpr
+  | equal : RubyExpr → RubyExpr → RubyExpr
+  | notEqual : RubyExpr → RubyExpr → RubyExpr
+  | less : RubyExpr → RubyExpr → RubyExpr
+  | lessEqual : RubyExpr → RubyExpr → RubyExpr
+  | greater : RubyExpr → RubyExpr → RubyExpr
+  | greaterEqual : RubyExpr → RubyExpr → RubyExpr
+  | not : RubyExpr → RubyExpr
+  | andThen : RubyExpr → RubyExpr → RubyExpr
+  | orElse : RubyExpr → RubyExpr → RubyExpr
+  | branch : RubyExpr → RubyExpr → RubyExpr → RubyExpr
+  | first : RubyExpr → RubyExpr
+  | second : RubyExpr → RubyExpr
+  | pair : RubyExpr → RubyExpr → RubyExpr
+  | call : String → RubyExpr → RubyExpr
+  | raise : String → RubyExpr
+  | return : RubyExpr → RubyExpr
+deriving Repr, DecidableEq
+
 def lower : KExpr → IRExpr
   | .integer value => .integer value
   | .boolean value => .boolean value
@@ -106,6 +134,35 @@ def lower : KExpr → IRExpr
   | .call name argument => .call name (lower argument)
   | .raise exception => .raise exception
   | .return value => .return (lower value)
+
+def eraseIR : IRExpr → RubyExpr
+  | .integer value => .integer value
+  | .boolean value => .boolean value
+  | .nil => .nil
+  | .variable name => .variable name
+  | .bind name value body => .bind name (eraseIR value) (eraseIR body)
+  | .add left right => .add (eraseIR left) (eraseIR right)
+  | .subtract left right => .subtract (eraseIR left) (eraseIR right)
+  | .multiply left right => .multiply (eraseIR left) (eraseIR right)
+  | .negate value => .negate (eraseIR value)
+  | .equal left right => .equal (eraseIR left) (eraseIR right)
+  | .notEqual left right => .notEqual (eraseIR left) (eraseIR right)
+  | .less left right => .less (eraseIR left) (eraseIR right)
+  | .lessEqual left right => .lessEqual (eraseIR left) (eraseIR right)
+  | .greater left right => .greater (eraseIR left) (eraseIR right)
+  | .greaterEqual left right => .greaterEqual (eraseIR left) (eraseIR right)
+  | .not value => .not (eraseIR value)
+  | .andThen left right => .andThen (eraseIR left) (eraseIR right)
+  | .orElse left right => .orElse (eraseIR left) (eraseIR right)
+  | .branch condition yes no => .branch (eraseIR condition) (eraseIR yes) (eraseIR no)
+  | .first value => .first (eraseIR value)
+  | .second value => .second (eraseIR value)
+  | .pair left right => .pair (eraseIR left) (eraseIR right)
+  | .call name argument => .call name (eraseIR argument)
+  | .raise exception => .raise exception
+  | .return value => .return (eraseIR value)
+
+
 
 mutual
   def evalK (functions : StaticCall) (environment : Environment) : KExpr → Outcome
@@ -306,6 +363,110 @@ mutual
     | .raise exception => .raised exception
     | .return value => evalIR functions environment value
 end
+
+mutual
+  def evalRuby (functions : StaticCall) (environment : Environment) : RubyExpr → Outcome
+    | .integer value => .normal (.integer value)
+    | .boolean value => .normal (.boolean value)
+    | .nil => .normal .nil
+    | .variable name => match lookup environment name with
+      | some value => .normal value
+      | none => .invalid
+    | .bind name value body => match evalRuby functions environment value with
+      | .normal result => evalRuby functions (assign environment name result) body
+      | other => other
+    | .add left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.integer (a + b))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .subtract left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.integer (a - b))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .multiply left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.integer (a * b))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .negate value => match evalRuby functions environment value with
+      | .normal (.integer n) => .normal (.integer (-n))
+      | .raised name => .raised name
+      | _ => .invalid
+    | .equal left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal a, .normal b => .normal (.boolean (a == b))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .notEqual left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal a, .normal b => .normal (.boolean (a != b))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .less left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.boolean (decide (a < b)))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .lessEqual left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.boolean (decide (a <= b)))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .greater left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.boolean (decide (a > b)))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .greaterEqual left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.boolean (decide (a >= b)))
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .not value => match evalRuby functions environment value with
+      | .normal (.boolean result) => .normal (.boolean (!result))
+      | .raised name => .raised name
+      | _ => .invalid
+    | .andThen left right => match evalRuby functions environment left with
+      | .normal (.boolean false) => .normal (.boolean false)
+      | .normal (.boolean true) => evalRuby functions environment right
+      | .raised name => .raised name
+      | _ => .invalid
+    | .orElse left right => match evalRuby functions environment left with
+      | .normal (.boolean true) => .normal (.boolean true)
+      | .normal (.boolean false) => evalRuby functions environment right
+      | .raised name => .raised name
+      | _ => .invalid
+    | .branch condition yes no => match evalRuby functions environment condition with
+      | .normal (.boolean true) => evalRuby functions environment yes
+      | .normal (.boolean false) => evalRuby functions environment no
+      | .raised name => .raised name
+      | _ => .invalid
+    | .first value => match evalRuby functions environment value with
+      | .normal (.pair first _) => .normal first
+      | .raised name => .raised name
+      | _ => .invalid
+    | .second value => match evalRuby functions environment value with
+      | .normal (.pair _ second) => .normal second
+      | .raised name => .raised name
+      | _ => .invalid
+    | .pair left right => match evalRuby functions environment left, evalRuby functions environment right with
+      | .normal a, .normal b => .normal (.pair a b)
+      | .raised name, _ => .raised name
+      | _, .raised name => .raised name
+      | _, _ => .invalid
+    | .call name argument => match evalRuby functions environment argument with
+      | .normal value => functions name value
+      | .raised exception => .raised exception
+      | .invalid => .invalid
+    | .raise exception => .raised exception
+    | .return value => evalRuby functions environment value
+end
+
+theorem erased_preserved (functions : StaticCall) (environment : Environment) (expression : IRExpr) :
+    evalIR functions environment expression = evalRuby functions environment (eraseIR expression) := by
+  induction expression generalizing environment <;> simp [evalIR, evalRuby, eraseIR, *]
 
 theorem eval_preserved (functions : StaticCall) (environment : Environment) (expression : KExpr) :
     evalK functions environment expression = evalIR functions environment (lower expression) := by

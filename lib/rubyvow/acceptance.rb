@@ -195,12 +195,15 @@ module RubyVow
       return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
       return true if %w[cli core integration].include?(name)
       return File.file?(File.expand_path("../../test/named/#{name.tr('-', '_')}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
+      # Candidate end-to-end scenarios remain separate from the protected
+      # release proof required to complete T40.
+      return false if name == "t40"
       # T54 is a fixed-corpus gate. Individual F01/F02/F12 probes do not
       # satisfy it; keep the suite visibly unsupported until every mutation
       # and protected replay requirement is present.
       return false if name == "t54"
-      # T39's complete command family and packaged-evidence replay criteria are
-      # still partial; synthetic CLI tests must not mark it supported.
+      # Installed-gem command families are covered; protected positive-evidence
+      # publication and final replay remain incomplete.
       return false if name == "t39"
       # T48 replays candidate artifacts but release acceptance requires an
       # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
@@ -208,9 +211,9 @@ module RubyVow
       # T37 currently tests the local integrity store only, not the four real
       # dependency families and their verified end-to-end contract routes.
       return false if name == "t37"
-      # T35 has a generic K-to-IR preservation theorem and source checks for
-      # expressions, branches, early return, and local binds. Source lowering
-      # for static calls, records, and declared exception exits is incomplete.
+      # T35 now source-lowers simple nonrecursive static helpers, Pair records,
+      # and declared raise exits. General named immutable records and exception
+      # contracts are not yet tied to frontend declarations and proof closure.
       return false if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
     end
