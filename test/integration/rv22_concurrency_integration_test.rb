@@ -16,11 +16,13 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
     require "rubyvow"
-    expected_gem = File.realpath(ENV.fetch("RUBYVOW_EXPECTED_GEM_ROOT"))
+    expected_gem = ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
+    expected_root = File.realpath(expected_gem || ENV.fetch("RUBYVOW_SOURCE_LIB"))
     rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
     abort "RubyVow feature escaped installed gem: #{rubyvow_features.inspect}" if
-      rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_gem + File::SEPARATOR) }
-    puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{expected_gem} FEATURES=#{rubyvow_features.length}"
+      rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_root + File::SEPARATOR) }
+    label = expected_gem ? "GEM_ROOT=#{expected_root}" : "SOURCE_LIB=#{expected_root}"
+    puts "RUBYVOW_LOAD_AUDIT=PASS #{label} FEATURES=#{rubyvow_features.length}"
     require "thread"
     require "fiber"
     ActiveRecord::Base.establish_connection(pg_url)
@@ -145,7 +147,14 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t34-") do |tmp|
       app = File.join(tmp, "app")
       FileUtils.cp_r(FIXTURE, app)
-      out, err, status = Open3.capture3(ruby, "-e", HARNESS, app, pg_url, schema)
+      ruby_args = [ruby]
+      child_env = {}
+      unless ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
+        source_lib = ROOT.join("lib").realpath.to_s
+        child_env["RUBYVOW_SOURCE_LIB"] = source_lib
+        ruby_args.concat(["-I", source_lib])
+      end
+      out, err, status = Open3.capture3(child_env, *ruby_args, "-e", HARNESS, app, pg_url, schema)
       assert status.success?, "real concurrency harness failed:\n#{err}\n#{out}"
       assert_match(/THREAD_MUTEX=PASS FIBER=PASS RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS LOST_UPDATE=1 DB_CONNECTIONS=2 ATOMIC=2 LOCK_CYCLE=REFUTED SCHEDULES=20 SEARCH=UNKNOWN:SEARCH_TRUNCATED/, out)
       puts out.strip

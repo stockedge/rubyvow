@@ -17,11 +17,13 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
     require "rubyvow"
-    expected_gem = File.realpath(ENV.fetch("RUBYVOW_EXPECTED_GEM_ROOT"))
+    expected_gem = ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
+    expected_root = File.realpath(expected_gem || ENV.fetch("RUBYVOW_SOURCE_LIB"))
     rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
     abort "RubyVow feature escaped installed gem: #{rubyvow_features.inspect}" if
-      rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_gem + File::SEPARATOR) }
-    puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{expected_gem} FEATURES=#{rubyvow_features.length}"
+      rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_root + File::SEPARATOR) }
+    label = expected_gem ? "GEM_ROOT=#{expected_root}" : "SOURCE_LIB=#{expected_root}"
+    puts "RUBYVOW_LOAD_AUDIT=PASS #{label} FEATURES=#{rubyvow_features.length}"
     ActiveRecord::Schema.define do
       create_table(:orders, force: true) do |t|
         t.string :status, null: false
@@ -130,7 +132,14 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t32-") do |tmp|
       app = File.join(tmp, "app")
       FileUtils.cp_r(FIXTURE, app)
-      rails_out, rails_err, rails_status = Open3.capture3(ruby, "-e", HARNESS, app)
+      ruby_args = [ruby]
+      child_env = {}
+      unless ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
+        source_lib = ROOT.join("lib").realpath.to_s
+        child_env["RUBYVOW_SOURCE_LIB"] = source_lib
+        ruby_args.concat(["-I", source_lib])
+      end
+      rails_out, rails_err, rails_status = Open3.capture3(child_env, *ruby_args, "-e", HARNESS, app)
       assert rails_status.success?, "real Rails state grid failed:\n#{rails_err}\n#{rails_out}"
       rails_json = rails_out[/RAILS_RESULTS=(\{.*\})/, 1]
       assert rails_json, "Rails harness omitted its state grid: #{rails_out}"
