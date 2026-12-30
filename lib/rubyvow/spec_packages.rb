@@ -59,6 +59,8 @@ module RubyVow
         manifest = JSON.parse(File.read(path), allow_duplicate_key: false)
         { "package_id" => manifest["package_id"], "family" => manifest["family"], "gem" => manifest["gem"],
           "version_range" => manifest.dig("gem", "version_range"), "dependencies" => manifest["dependencies"],
+          "files" => FILE_FIELDS.to_h { |field| [field, manifest.fetch(field)] },
+          "provenance" => manifest["provenance"],
           "trusted" => false, "verification_scope" => manifest["verification_scope"] }
       end
       { "schema" => 1, "status" => "TESTED", "packages" => packages }
@@ -95,6 +97,54 @@ module RubyVow
         "trusted" => false, "scope" => "integrity only; audit does not approve trust or prove contracts" }
     rescue StandardError => error
       { "schema" => 1, "status" => "ERROR", "errors" => [{ "code" => "PACKAGE_AUDIT_FAILED", "message" => error.message }] }
+    end
+
+    # Resolve a versioned external gem contract to a RBS-backed dynamic monitor
+    # description. Package installation never marks the contract trusted or
+    # individually proved; consumers must keep those assurance levels distinct.
+    def contract_route(package_id:, target:, store: File.expand_path("../../.rubyvow/spec-packages", __dir__))
+      return route_unknown("PACKAGE_ID_INVALID", "package id is required") unless package_id.is_a?(String) && package_id.match?(/\A[A-Za-z0-9_.-]+\z/) && !package_id.include?("..")
+      return route_unknown("TARGET_INVALID", "contract target is required") unless target.is_a?(String) && !target.empty?
+      store_root = File.expand_path(store)
+      package_dir = File.join(store_root, package_id)
+      manifest_path = File.join(package_dir, "package.json")
+      return route_unknown("PACKAGE_NOT_INSTALLED", "spec package is not installed") unless File.file?(manifest_path)
+      manifest = JSON.parse(File.read(manifest_path), allow_duplicate_key: false)
+      validate_manifest!(manifest, package_dir, stored: true)
+      routes_doc = JSON.parse(File.read(safe_child(package_dir, manifest.dig("contracts", "path"))), allow_duplicate_key: false)
+      routes = routes_doc.is_a?(Hash) ? routes_doc["routes"] : nil
+      return route_unknown("CONTRACT_ROUTE_MISSING", "contract sidecar has no routes") unless routes.is_a?(Array)
+      route = routes.find { |item| item.is_a?(Hash) && item["target"] == target }
+      return route_unknown("EXTERNAL_SPEC_MISSING", "no external contract route for #{target}") unless route
+      expected_external = "#{manifest.dig('gem', 'name')}@#{manifest.dig('gem', 'version')}"
+      rbs = File.read(safe_child(package_dir, manifest.dig("rbs", "path")))
+      unless route["external_spec"] == expected_external && rbs.include?("# @rubyvow-external-spec #{expected_external}") &&
+          rbs.include?("# @rubyvow-target #{target}")
+        return route_unknown("EXTERNAL_SPEC_MISSING", "RBS route for #{target} does not bind to #{expected_external}",
+          package_id: package_id, target: target)
+      end
+      monitor = route["dynamic_monitor"]
+      valid_monitor = monitor.is_a?(Hash) && monitor["parameters"].is_a?(Hash) &&
+        monitor["requires"].is_a?(Array) && monitor["ensures"].is_a?(Array)
+      return route_unknown("DYNAMIC_MONITOR_UNSUPPORTED", "route has no supported dynamic monitor clauses", package_id: package_id, target: target) unless valid_monitor
+      {
+        "schema" => 1, "status" => "DYNAMIC_MONITOR_ONLY", "package_id" => package_id,
+        "target" => target, "external_spec" => expected_external,
+        "dynamic_monitoring" => { "available" => true, "parameters" => monitor.fetch("parameters"),
+          "requires" => monitor.fetch("requires"), "ensures" => monitor.fetch("ensures") },
+        "trusted_contract" => { "available" => false, "trusted" => false, "approved" => false },
+        "individual_proof" => { "status" => "UNKNOWN", "verified" => false,
+          "reason_codes" => ["INDIVIDUAL_PROOF_NOT_ATTACHED"] }
+      }
+    rescue JSON::ParserError, KeyError, ArgumentError, Errno::ENOENT, Errno::EACCES => error
+      route_unknown("PACKAGE_ROUTE_INVALID", error.message, package_id: package_id, target: target)
+    end
+
+    def route_unknown(code, message, package_id: nil, target: nil)
+      { "schema" => 1, "status" => "UNKNOWN", "package_id" => package_id, "target" => target,
+        "trusted_contract" => { "available" => false, "trusted" => false },
+        "individual_proof" => { "status" => "UNKNOWN", "verified" => false },
+        "reason_codes" => [code], "message" => message }
     end
 
     def validate_manifest!(manifest, root, stored: false)

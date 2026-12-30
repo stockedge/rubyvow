@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+# encoding: UTF-8
 
 require "minitest/autorun"
 require "stringio"
@@ -90,6 +91,43 @@ class T38LspConsumerTest < Minitest::Test
     assert_equal 11, syntax.dig("range", "end", "character")
   end
 
+  def test_hover_shows_contract_effect_counterexample_scope_and_expiry_reason
+    report = {
+      "schema" => 3, "status" => "UNKNOWN", "target" => ["Account#withdraw"],
+      "contracts" => [{ "target" => "Account#withdraw", "ensures" => "result >= 0" }],
+      "declared_effects" => { "writes" => ["accounts"] },
+      "observed_effects" => { "writes" => ["accounts", "audit"] },
+      "proof_scope" => "bounded arithmetic candidate", "expiry_reasons" => ["source digest changed"],
+      "counterexample" => { "balance" => 10, "amount" => 20, "result" => -10 }, "errors" => []
+    }
+    server = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { report })
+    uri = "file:///tmp/account.rbv"
+    server.handle("textDocument/didOpen", "textDocument" => { "uri" => uri, "version" => 1, "text" => "class Account; end\n" })
+    hover = server.handle("textDocument/hover", "textDocument" => { "uri" => uri }).dig("contents", "value")
+    assert_includes hover, "Contracts:"
+    assert_includes hover, "Effects:"
+    assert_includes hover, "Counterexample:"
+    assert_includes hover, "Proof scope:"
+    assert_includes hover, "Expiry reasons:"
+    assert_includes hover, "source digest changed"
+  end
+
+  def test_utf16_diagnostic_mapping_preserves_rb_rbv_and_rbvs_buffer_extensions
+    source = "日本語😀 value\n"
+    byte_column = "日本語😀 ".bytesize
+    analyzer = lambda do |_path, _text|
+      { "schema" => 3, "status" => "ERROR", "errors" => [{ "code" => "FIXTURE_POSITION", "line" => 1, "byte_column" => byte_column }] }
+    end
+    %w[rb rbv rbvs].each do |extension|
+      server = RubyVow::LSP::Server.new(analyzer: analyzer)
+      uri = "file:///tmp/source.#{extension}"
+      result = server.handle("textDocument/didOpen", "textDocument" => { "uri" => uri, "version" => 1, "text" => source })
+      diagnostic = result.dig("params", "diagnostics").find { |item| item["code"] == "FIXTURE_POSITION" }
+      refute_nil diagnostic, extension
+      assert_equal 6, diagnostic.dig("range", "start", "character"), extension
+    end
+  end
+
   def test_old_inflight_diagnostics_are_discarded_after_newer_version
     entered = Queue.new
     release = Queue.new
@@ -111,6 +149,35 @@ class T38LspConsumerTest < Minitest::Test
     assert_equal "TESTED", current.dig("params", "diagnostics", 0, "code")
     release << true
     assert_nil old.value
+  end
+
+  def test_stdio_drops_stale_async_diagnostics_after_newer_buffer_version
+    release_old = Queue.new
+    analyzer = lambda do |_path, text|
+      if text == "old"
+        release_old.pop
+        code = "STALE_BUFFER"
+      else
+        release_old << true
+        code = "CURRENT_BUFFER"
+      end
+      { "schema" => 3, "status" => "ERROR", "errors" => [{ "code" => code, "line" => 1, "byte_column" => 0 }] }
+    end
+    server = RubyVow::LSP::Server.new(analyzer: analyzer)
+    messages = [
+      { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => "file:///tmp/race.rb", "version" => 1, "text" => "old" } } },
+      { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => "file:///tmp/race.rb", "version" => 2 }, "contentChanges" => [{ "text" => "new" }] } },
+      { "jsonrpc" => "2.0", "id" => 1, "method" => "shutdown", "params" => {} },
+      { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+    ]
+    input = StringIO.new(messages.map do |message|
+      body = JSON.generate(message)
+      "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+    end.join)
+    output = StringIO.new
+    assert_equal 0, RubyVow::LSP.run(input: input, output: output, server: server)
+    assert_includes output.string, "CURRENT_BUFFER"
+    refute_includes output.string, "STALE_BUFFER"
   end
 
   def test_json_rpc_stdio_frames_and_shared_consumer_status

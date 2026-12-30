@@ -6,7 +6,10 @@ require "json"
 require "tmpdir"
 require "stringio"
 require "fileutils"
+require "open3"
+require "rbconfig"
 require_relative "../../lib/rubyvow"
+require_relative "../../lib/rubyvow/runtime/boundary"
 require_relative "../support/installed_rubyvow"
 
 class T37LocalContractPackageSubsetTest < Minitest::Test
@@ -133,6 +136,30 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     end
   end
 
+  def test_contract_route_rejects_an_external_spec_version_substitution
+    fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
+    fixture = JSON.parse(File.read(File.join(fixture_root, "real_families.json")))
+    family = fixture.fetch("families").find { |entry| entry.fetch("family") == "authorization" }
+    Dir.mktmpdir("rubyvow-t37-external-spec") do |root|
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      manifest = JSON.parse(File.read(source))
+      contract_path = File.join(root, manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contract_path))
+      contracts.fetch("routes").first["external_spec"] = "pundit@9.0.0"
+      File.write(contract_path, JSON.generate(contracts))
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contract_path).hexdigest
+      File.write(source, JSON.pretty_generate(manifest))
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      assert_equal "TESTED", installed.fetch("status")
+      route = RubyVow::SpecPackages.contract_route(store: store, package_id: "pundit-2.5.2", target: family.fetch("contract_target"))
+      assert_equal "UNKNOWN", route.fetch("status")
+      assert_equal "EXTERNAL_SPEC_MISSING", route.dig("reason_codes", 0)
+      refute route.dig("trusted_contract", "trusted")
+      refute route.dig("individual_proof", "verified")
+    end
+  end
+
   def test_package_claiming_proved_contract_is_still_not_a_verified_contract_route
     Dir.mktmpdir("rubyvow-t37-contract-claim") do |root|
       source = package(root)
@@ -169,6 +196,100 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
           stdout, stderr, process = invoke.call("specs", action, *([path].compact), "--store", store, "--format", "json")
           assert process.success?, "#{action}: #{stderr} #{stdout}"
           assert_equal "TESTED", JSON.parse(stdout).fetch("status")
+        end
+      end
+    end
+  end
+
+  def test_installed_gem_routes_all_real_families_to_monitor_without_trust_or_proof
+    fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
+    fixture = JSON.parse(File.read(File.join(fixture_root, "real_families.json")))
+    artifact_dir = t37_artifact_dir
+    with_installed_rubyvow do |_invoke, gem_root|
+      Dir.mktmpdir("rubyvow-t37-installed-real") do |root|
+        store = File.join(root, "store")
+        package_inputs = fixture.fetch("families").map do |family|
+          { "family" => family.fetch("family"), "manifest" => real_family_manifest(artifact_dir, family, root),
+            "package_id" => "#{family.fetch('name')}-#{family.fetch('version')}", "target" => family.fetch("contract_target") }
+        end
+        script = <<~'RUBY'
+          require "json"
+          require "stringio"
+          require "rubyvow"
+          require "rubyvow/spec_packages"
+          require "rubyvow/runtime/boundary"
+          store, raw_inputs = ARGV
+          inputs = JSON.parse(raw_inputs)
+          command_results = inputs.map do |item|
+            captured = StringIO.new
+            previous = $stdout
+            begin
+              $stdout = captured
+              code = RubyVow::CLI.run(["specs", "install", item.fetch("manifest"), "--store", store, "--format", "json"])
+            ensure
+              $stdout = previous
+            end
+            { "family" => item.fetch("family"), "exit_code" => code, "result" => JSON.parse(captured.string) }
+          end
+          run = ->(args) do
+            captured = StringIO.new
+            previous = $stdout
+            begin
+              $stdout = captured
+              code = RubyVow::CLI.run(args)
+            ensure
+              $stdout = previous
+            end
+            [code, JSON.parse(captured.string)]
+          end
+          list_code, list = run.call(["specs", "list", "--store", store, "--format", "json"])
+          audit_code, audit = run.call(["specs", "audit", "--store", store, "--format", "json"])
+          routes = inputs.map do |item|
+            route = RubyVow::SpecPackages.contract_route(store: store, package_id: item.fetch("package_id"), target: item.fetch("target"))
+            monitor_data = route.fetch("dynamic_monitoring")
+            monitor = RubyVow::Runtime::BoundaryMonitor.new(name: item.fetch("target"),
+              parameters: monitor_data.fetch("parameters"), requires: monitor_data.fetch("requires"), ensures: monitor_data.fetch("ensures"))
+            accepted = !monitor.call({}) { false }.nil?
+            rejected = begin
+              monitor.call({}) { nil }
+              false
+            rescue RubyVow::Runtime::PostconditionViolation
+              true
+            end
+            missing = RubyVow::SpecPackages.contract_route(store: store, package_id: item.fetch("package_id"), target: "missing.external.Target#call")
+            { "family" => item.fetch("family"), "route" => route, "monitor_accepted" => accepted,
+              "monitor_rejected_bad_result" => rejected, "missing" => missing }
+          end
+          puts JSON.generate("commands" => command_results, "list_exit_code" => list_code, "list" => list,
+            "audit_exit_code" => audit_code, "audit" => audit, "routes" => routes)
+        RUBY
+        output, error, process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e", script,
+          store, JSON.generate(package_inputs))
+        assert process.success?, "installed package CLI failed: #{error} #{output}"
+        evidence = JSON.parse(output)
+        assert evidence.fetch("commands").all? { |item| item.fetch("exit_code").zero? && item.dig("result", "status") == "TESTED" }
+        assert_equal 0, evidence.fetch("list_exit_code")
+        assert_equal 4, evidence.dig("list", "packages").length
+        evidence.dig("list", "packages").each do |listed|
+          assert_equal %w[artifact contracts effects rbs], listed.fetch("files").keys.sort
+          assert listed.fetch("files").values.all? { |file| file.fetch("sha256").match?(/\A[0-9a-f]{64}\z/) }
+          refute_empty listed.fetch("provenance")
+          refute_empty listed.fetch("verification_scope")
+        end
+        assert_equal 0, evidence.fetch("audit_exit_code")
+        assert_equal "TESTED", evidence.dig("audit", "status")
+        assert_equal 4, evidence.dig("audit", "packages").length
+        evidence.fetch("routes").each do |item|
+          family = fixture.fetch("families").find { |entry| entry.fetch("family") == item.fetch("family") }
+          route = item.fetch("route")
+          assert_equal "DYNAMIC_MONITOR_ONLY", route.fetch("status"), family.fetch("family")
+          assert_equal family.fetch("contract_target"), route.fetch("target")
+          assert route.dig("dynamic_monitoring", "available")
+          refute route.dig("trusted_contract", "trusted")
+          assert_equal "UNKNOWN", route.dig("individual_proof", "status")
+          assert item.fetch("monitor_accepted")
+          assert item.fetch("monitor_rejected_bad_result")
+          assert_equal "EXTERNAL_SPEC_MISSING", item.dig("missing", "reason_codes", 0)
         end
       end
     end
@@ -222,10 +343,28 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     artifact_copy = File.join(output_root, family.fetch("artifact"))
     FileUtils.cp(artifact, artifact_copy)
     records = { "artifact" => { "path" => family.fetch("artifact"), "sha256" => family.fetch("sha256") } }
+    target = family.fetch("contract_target")
+    external_spec = "#{family.fetch('name')}@#{family.fetch('version')}"
+    rbs_class, method, return_type, kind = case family.fetch("family")
+                                    when "active_record" then ["ActiveRecord::Base", "new_record?", "bool", "class"]
+                                    when "authorization" then ["Pundit::Authorization", "pundit_user", "untyped", "module"]
+                                    when "job" then ["Sidekiq::Queue", "size", "Integer", "class"]
+                                    when "native_extension" then ["PG::Connection", "finished?", "bool", "class"]
+                                    else raise "unknown real dependency family #{family.fetch('family')}"
+                                    end
+    rbs_namespace = rbs_class.split("::")
+    rbs_text = "# @rubyvow-external-spec #{external_spec}\n# @rubyvow-target #{target}\n" +
+      rbs_namespace.each_with_index.map { |name, index| "#{'  ' * index}#{index == rbs_namespace.length - 1 ? kind : 'module'} #{name}\n" }.join +
+      "#{'  ' * rbs_namespace.length}def #{method}: () -> #{return_type}\n" +
+      rbs_namespace.each_index.to_a.reverse.map { |index| "#{'  ' * index}end\n" }.join
     {
-      "rbs" => ["#{family.fetch('name')}.rbs", "class #{family.fetch('name').capitalize}\n  def call: () -> untyped\nend\n"],
-      "contracts" => ["contracts.json", JSON.generate([{ "target" => "#{family.fetch('name')}#call", "status" => "unverified", "ensures" => "true" }])],
-      "effects" => ["effects.json", JSON.generate({ "#{family.fetch('name')}#call" => { "reads" => [], "writes" => [], "fails" => [] } })]
+      "rbs" => ["#{family.fetch('name')}.rbs", rbs_text],
+      "contracts" => ["contracts.json", JSON.generate({ "schema" => 1, "routes" => [{
+        "id" => "#{family.fetch('family')}.contract.v1", "target" => target, "external_spec" => external_spec,
+        "dynamic_monitor" => { "parameters" => {}, "requires" => ["true"], "ensures" => ["result != nil"] },
+        "trusted_contract" => false, "individual_proof" => { "status" => "UNVERIFIED" }
+      }] })],
+      "effects" => ["effects.json", JSON.generate({ target => { "reads" => [], "writes" => [], "fails" => [] } })]
     }.each do |kind, (name, contents)|
       path = File.join(output_root, "#{family.fetch('family')}-#{name}")
       File.write(path, contents)
@@ -238,7 +377,7 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       "contracts" => records.fetch("contracts"), "effects" => records.fetch("effects"),
       "dependencies" => family.fetch("dependencies"),
       "provenance" => { "source" => "pinned real gem artifact", "declared_by" => "T37 fixture lock" },
-      "verification_scope" => ["artifact hash and gem metadata", "direct runtime dependency declarations", "contract sidecar integrity"]
+      "verification_scope" => ["artifact hash and gem metadata", "direct runtime dependency declarations", "RBS-backed dynamic monitor route", "contract/effect sidecar integrity"]
     }
     path = File.join(output_root, "#{family.fetch('family')}.json")
     File.write(path, JSON.pretty_generate(manifest))

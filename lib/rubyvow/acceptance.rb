@@ -11,8 +11,8 @@ require_relative "consumers"
 module RubyVow
   module Acceptance
     BASE_SUITES = %w[conformance differential rails rubylemma proofs package].freeze
-    NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis lsp translation language11 guarantees models packages soundness checker-mutants].freeze
-    SUITES = (%w[cli core integration packages proof-closure end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
+    NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis lsp translation language11 guarantees models packages soundness checker-mutants proof-closure end-to-end].freeze
+    SUITES = (%w[cli core integration packages end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
 
     def self.repository_root
       File.expand_path("../..", __dir__)
@@ -199,22 +199,18 @@ module RubyVow
       # satisfy it; keep the suite visibly unsupported until every mutation
       # and protected replay requirement is present.
       return false if name == "t54"
-      # T38 still lacks general/semantic repair suggestions and asynchronous
-      # stdio stale-response suppression; the tested syntax edit is narrow.
-      return false if name == "t38"
       # T39's complete command family and packaged-evidence replay criteria are
       # still partial; synthetic CLI tests must not mark it supported.
       return false if name == "t39"
-      # T48 validates dependency-closure structure and rejects incomplete
-      # evidence, but no current producer emits a complete real release proof
-      # report to exercise a positive verified-build replay end to end.
+      # T48 replays candidate artifacts but release acceptance requires an
+      # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
       return false if name == "t48"
       # T37 currently tests the local integrity store only, not the four real
       # dependency families and their verified end-to-end contract routes.
       return false if name == "t37"
-      # T35 is a primitive translation slice, not the complete K semantics
-      # required by RV23; keep its evidence partial until all constructors and
-      # preservation directions are covered.
+      # T35 has a generic K-to-IR preservation theorem and source checks for
+      # expressions, branches, early return, and local binds. Source lowering
+      # for static calls, records, and declared exception exits is incomplete.
       return false if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
     end

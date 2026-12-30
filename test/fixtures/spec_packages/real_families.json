@@ -4,6 +4,7 @@
   "families": [
     {
       "family": "active_record",
+      "contract_target": "ActiveRecord::Base#new_record?",
       "name": "activerecord",
       "version": "8.0.5.2",
       "platform": "ruby",
@@ -17,6 +18,7 @@
     },
     {
       "family": "authorization",
+      "contract_target": "Pundit::Authorization#pundit_user",
       "name": "pundit",
       "version": "2.5.2",
       "platform": "ruby",
@@ -28,6 +30,7 @@
     },
     {
       "family": "job",
+      "contract_target": "Sidekiq::Queue#size",
       "name": "sidekiq",
       "version": "8.1.8",
       "platform": "ruby",
@@ -43,6 +46,7 @@
     },
     {
       "family": "native_extension",
+      "contract_target": "PG::Connection#finished?",
       "name": "pg",
       "version": "1.6.2",
       "platform": "x64-mingw-ucrt",

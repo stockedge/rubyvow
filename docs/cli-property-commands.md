@@ -49,4 +49,4 @@ The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CA
 
 ## Acceptance status
 
-These commands are available through the executable packaged in the gem. The end-to-end CLI conformance tests exercise sampling, shrink-and-replay, finite-search separation, synthesis, the equivalence alias, and incomplete-evidence staging rejection. That partial command coverage does not satisfy the full RV27/T39 gate, which also requires all additional CLI workflows and complete replay criteria.
+These commands are available through the executable packaged in the gem. Installed-gem tests now exercise the command surface across seeded sampling and shrink/replay, finite search, synthesis, equivalence, source-check aliases, effects, spec diff, package install/list/audit, LSP, and guarded build. PBT reports include generator/reject counts; the current generators reject no generated values. A changed contract with no trusted approval returns `UNAPPROVED_CHANGE`. This command coverage still does not satisfy the full RV27/T39 gate: positive protected-evidence publication and complete final replay criteria remain unavailable.

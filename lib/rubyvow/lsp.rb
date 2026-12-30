@@ -95,7 +95,7 @@ module RubyVow
         diagnostics = []
         report = {}
         Dir.mktmpdir("rubyvow-lsp") do |dir|
-          path = File.join(dir, File.extname(uri.to_s).match?(/\.rbv?\z/) ? File.basename(uri) : "buffer.rbv")
+          path = File.join(dir, File.extname(uri_path(uri).to_s).match?(/\.rb(?:v|vs)?\z/) ? File.basename(uri_path(uri)) : "buffer.rbv")
           File.binwrite(path, text)
           report = @analyzer.call(path, text)
           coverage = RubyVow::Consumers.verify_source_report(path, report)
@@ -183,7 +183,7 @@ module RubyVow
         report = nil
         Dir.mktmpdir("rubyvow-lsp-fix") do |directory|
           name = File.basename(URI(uri).path.to_s)
-          name = "buffer.rbv" unless name.match?(/\.(?:rb|rbv)\z/)
+          name = "buffer.rbv" unless name.match?(/\.(?:rb|rbv|rbvs)\z/)
           path = File.join(directory, name)
           File.binwrite(path, text)
           report = @analyzer.call(path, text)
@@ -248,6 +248,36 @@ module RubyVow
         lines = ["RubyVow status: `#{document[:status]}`", "", document[:message].to_s]
         targets = report["target"] || report[:target]
         lines << "" << "Targets: `#{Array(targets).join(', ')}`" if targets
+        contracts = report["contracts"] || report[:contracts] || report["contract"] || report[:contract]
+        contracts ||= obligations.filter_map do |obligation|
+          item = RubyVow::Consumers.stringify(obligation)
+          { "id" => item["id"], "claim" => item["claim"] } if item["claim"]
+        end
+        lines << "" << "Contracts: `#{contracts.empty? ? 'not present' : JSON.generate(contracts)}`"
+        effects = report["effects"] || report[:effects] || report["observed_effects"] || report[:observed_effects]
+        declared_effects = report["declared_effects"] || report[:declared_effects]
+        effect_details = effects || declared_effects ? JSON.generate({ declared: declared_effects, observed: effects }) : "not reported"
+        lines << "" << "Effects: `#{effect_details}`"
+        scopes = obligations.filter_map do |obligation|
+          item = RubyVow::Consumers.stringify(obligation)
+          item["scope"] || item["proof_scope"]
+        end.uniq
+        proof_scope = report["proof_scope"] || report[:proof_scope] || report["scope"] || report[:scope] || scopes
+        lines << "" << "Proof scope: `#{proof_scope.nil? || proof_scope == [] ? 'not reported' : JSON.generate(proof_scope)}`"
+        counterexample = report["counterexample"] || report[:counterexample] || obligations.filter_map do |obligation|
+          RubyVow::Consumers.stringify(obligation)["counterexample"]
+        end.first
+        lines << "" << "Counterexample: `#{counterexample ? JSON.generate(counterexample) : 'none recorded'}`"
+        expiry = report["expiry_reasons"] || report[:expiry_reasons] || report["stale_reasons"] || report[:stale_reasons]
+        expiry ||= Array(report["reason_codes"] || report[:reason_codes]).select { |reason| reason.to_s.match?(/STALE|EXPIRED|DIGEST|INVALIDAT/i) }
+        expiry_summary = if expiry
+                           JSON.generate(expiry)
+                         elsif report.key?("source_digest") || report.key?(:source_digest)
+                           "none reported; freshness was not independently established"
+                         else
+                           "not reported; freshness metadata is absent"
+                         end
+        lines << "" << "Expiry reasons: `#{expiry_summary}`"
         obligations.each do |obligation|
           item = RubyVow::Consumers.stringify(obligation)
           lines << "" << "**#{item['id']}** — `#{item['status']}`" << "Claim: `#{item['claim']}`" if item["id"]
@@ -270,6 +300,12 @@ module RubyVow
         path.tr("/", File::SEPARATOR)
       rescue URI::InvalidURIError
         nil
+      end
+
+      def uri_path(uri)
+        return nil unless uri
+        raw = uri.to_s.sub(/\Afile:\/\/[^\/]*/, "")
+        URI::DEFAULT_PARSER.unescape(raw)
       end
 
       def path_to_uri(path)
@@ -297,9 +333,10 @@ module RubyVow
       end
     end
 
-    def self.run(input: $stdin, output: $stdout)
-      server = Server.new
+    def self.run(input: $stdin, output: $stdout, server: Server.new)
       exit_code = 0
+      output_lock = Mutex.new
+      workers = []
       loop do
         header = input.gets
         break unless header
@@ -311,6 +348,21 @@ module RubyVow
         raise ArgumentError, "truncated JSON-RPC frame" unless body && body.bytesize == length
         request = JSON.parse(body)
         begin
+          if request.fetch("method") == "shutdown"
+            workers.each(&:join)
+            workers.clear
+          end
+          if %w[textDocument/hover textDocument/definition textDocument/codeAction workspace/executeCommand].include?(request.fetch("method"))
+            workers.each(&:join)
+            workers.clear
+          end
+          if %w[textDocument/didOpen textDocument/didChange].include?(request.fetch("method"))
+            workers << Thread.new do
+              notification = server.handle(request.fetch("method"), request["params"] || {})
+              write_frame(output, output_lock, notification) if notification
+            end
+            next
+          end
           result = server.handle(request.fetch("method"), request["params"] || {})
           if result == :exit_success || result == :exit_failure
             exit_code = result == :exit_success ? 0 : 1
@@ -326,13 +378,20 @@ module RubyVow
                        "error" => { "code" => -32601, "message" => error.message } } if request.key?("id")
         end
         next unless response
-        body = JSON.generate(response)
-        output.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
-        output.flush
+        write_frame(output, output_lock, response)
       end
+      workers.each(&:join)
       exit_code
     rescue StandardError
       4
+    end
+
+    def self.write_frame(output, lock, message)
+      body = JSON.generate(message)
+      lock.synchronize do
+        output.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+        output.flush
+      end
     end
   end
 end
