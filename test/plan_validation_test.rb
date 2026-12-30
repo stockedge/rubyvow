@@ -11,6 +11,7 @@ require_relative "../lib/rubyvow/ledger"
 
 class PlanValidationTest < Minitest::Test
   ROOT = File.expand_path("..", __dir__)
+  PLAN_STATES = %w[TODO ACTIVE VERIFYING REVIEW DONE BLOCKED STALE].freeze
 
   def setup
     @plan = JSON.parse(File.read(File.join(ROOT, "work", "plan.json")))
@@ -24,8 +25,10 @@ class PlanValidationTest < Minitest::Test
     assert_match(/\A[0-9a-f]{64}\z/, result.fetch("plan_digest"))
     assert_match(/\A[0-9a-f]{64}\z/, result.fetch("traceability_digest"))
     assert_match(/\A[0-9a-f]{64}\z/, result.fetch("ledger_digest"))
-    assert_equal({ "TODO" => 96, "VERIFYING" => 1, "ACTIVE" => 0, "REVIEW" => 0,
-      "DONE" => 0, "BLOCKED" => 0, "STALE" => 0 }, result.fetch("state_counts"))
+    plan_counts = counts_from_states(@items.to_h { |item| [item.fetch("id"), item.fetch("state")] })
+    ledger_counts = counts_from_ledger
+    assert_equal plan_counts, ledger_counts, "plan and ledger independently describe the same state inventory"
+    assert_equal ledger_counts, result.fetch("state_counts")
     assert_equal "V00", RubyVow::Ledger.choose(@items).fetch("id")
     first = @items.find { |item| item.fetch("id") == "V00" }
     assert_equal ["AGENT-V00"], first.fetch("requirement_ids")
@@ -190,5 +193,23 @@ class PlanValidationTest < Minitest::Test
 
   def duplicate_items
     JSON.parse(JSON.generate(@items))
+  end
+
+  def counts_from_states(states_by_id)
+    PLAN_STATES.to_h { |state| [state, states_by_id.values.count(state)] }
+  end
+
+  def counts_from_ledger
+    ledger = File.read(File.join(ROOT, "WORK_LEDGER.md"))
+    block = ledger[/<!-- RUBYVOW_PLAN_STATES_BEGIN -->(.*?)<!-- RUBYVOW_PLAN_STATES_END -->/m, 1]
+    raise "ledger plan state block missing" unless block
+    rows = block.scan(/^\|\s*((?:V|T)\d{2})\s*\|\s*(TODO|ACTIVE|VERIFYING|REVIEW|DONE|BLOCKED|STALE)\s*\|\s*$/)
+    plan_ids = @items.map { |item| item.fetch("id") }.sort
+    ledger_ids = rows.map(&:first)
+    raise "ledger plan state IDs are duplicated" unless ledger_ids.uniq.length == ledger_ids.length
+    raise "ledger plan state ID is outside current plan" unless (ledger_ids - plan_ids).empty?
+    states_by_id = plan_ids.to_h { |id| [id, "TODO"] }
+    rows.each { |id, state| states_by_id[id] = state }
+    counts_from_states(states_by_id)
   end
 end
