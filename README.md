@@ -25,6 +25,7 @@ bin/rubyvow prove-equivalent before.rb after.rb --left-target Rule.call --right-
 bin/rubyvow build --verified --evidence artifacts/final.json --manifest build-manifest.json --output work/staged-source --format json
 bin/agent-status --format json
 bin/agent-next --target full-spec
+bin/plan-check --format json
 bin/acceptance --all --target full-spec --output artifacts/final.json
 bin/replay-evidence --input artifacts/final.json --clean
 ```
@@ -34,6 +35,8 @@ bin/replay-evidence --input artifacts/final.json --clean
 `pbt`, `counterexample`, `model-check`, `synthesize`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis never approves or edits source. The complete RV27/T39 acceptance gate remains unsupported.
 
 `build --verified` validates evidence and a trusted source manifest through the independent dependency-closure checker before staging a source copy. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
+
+The work plan includes each specification requirement, acceptance criteria, dependencies, and evidence requirements. `bin/plan-check` checks its exact ID inventory, dependency graph, completion evidence, and state snapshot in `WORK_LEDGER.md`. The pull-request CI scaffold and its external trust limits are described in [plan validation and CI](docs/plan-validation-ci.md).
 
 Solver-backed suites use `RUBYVOW_Z3` when explicitly set in the environment. RubyLemma conformance uses `RUBYLEMMA_ROOT` only when explicitly set; the checkout must match the pinned revision and have a clean worktree. The runner does not search for binaries or checkouts on the user's behalf. If a solver result conflicts with an independently replayed counterexample, the CLI exits 4 and records a persistent quarantine for that solver command and binary digest under `.rubyvow/`; subsequent solver calls for that binary return `UNKNOWN` until the local quarantine is reviewed and cleared.
 
@@ -47,7 +50,7 @@ The Ruby source parser and soundness kernel are incomplete. Acceptance suites th
 
 Acceptance totals separate observed test cases from unexecuted gates. Each registered T gate counts as one planned gate; supported suites report actual runs, while unsupported suites report an unexecuted gate. Named suites without an implemented test harness have unknown test counts, which are not invented. A passing conformance suite is `TESTED` evidence and does not by itself complete its specification gate.
 
-`rubyvow lsp` exposes stdio JSON-RPC document open/change/close, diagnostics with UTF-16 positions, hover evidence, cross-buffer method lookup including `.rbvs` contracts, stale response rejection, and shutdown. CLI, LSP, and evidence replay share the isolated source-report check. V26 remains partial because code actions inspect evidence without generating edits and the full editor/protected-job matrix has not passed.
+`rubyvow lsp` exposes stdio JSON-RPC document open/change/close, diagnostics with UTF-16 positions, hover evidence, cross-buffer method lookup including `.rbvs` contracts, stale response rejection, and shutdown. Its quickfix can remove one unmatched closing parenthesis after rechecking the edited buffer; other candidate changes remain evidence-review commands. CLI, LSP, and evidence replay share the isolated source-report check. V26 remains partial because general semantic repairs and the protected editor job have not passed.
 
 `rubyvow specs install|list|audit` manages local contract package manifests. Each package records the gem name/version and allowed range, real `.gem` digest, RBS/contract/effect payload digests, provenance, and verification scope. Install and audit report integrity as `TESTED`; they always keep `trusted: false` and do not approve or prove the package. Use `--store PATH` to select a local package directory. The full RV25/T37 gate remains unsupported until real ActiveRecord, authorization, job, and C-extension dependency routes pass.
 

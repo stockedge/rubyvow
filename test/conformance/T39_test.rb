@@ -26,6 +26,11 @@ class T39InstalledCLITest < Minitest::Test
         assert_equal false, report.fetch("complete")
         assert_operator report.dig("counterexample", "x"), :<, 0
         assert_operator report.dig("counterexample", "x").abs, :<, report.dig("original_input", "x").abs
+        repeated_out, repeated_error, repeated_process = invoke.call("pbt", manifest_path, "--format", "json")
+        assert repeated_process.success? || repeated_process.exitstatus == 1, repeated_error
+        repeated = JSON.parse(repeated_out)
+        assert_equal report.values_at("seed", "search_limit", "generated", "original_input", "counterexample"),
+          repeated.values_at("seed", "search_limit", "generated", "original_input", "counterexample")
 
         report_path = write_json(root, "counterexample.json", report)
         replay_out, replay_err, replay_process = invoke.call("counterexample", report_path, "--format", "json")
@@ -34,6 +39,11 @@ class T39InstalledCLITest < Minitest::Test
         assert_equal "REFUTED", replay.fetch("status")
         assert replay.fetch("reproduced")
         assert_equal report.fetch("counterexample"), replay.fetch("input")
+        tampered = report.merge("property" => "x > 0")
+        tampered_path = write_json(root, "tampered-counterexample.json", tampered)
+        tampered_out, _tampered_error, tampered_process = invoke.call("counterexample", tampered_path, "--format", "json")
+        assert_equal 2, tampered_process.exitstatus
+        assert_equal "ERROR", JSON.parse(tampered_out).fetch("status")
       end
     end
   end

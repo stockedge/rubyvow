@@ -1,0 +1,9 @@
+# rubyvow: 1
+class SoundnessAccount
+  verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
+    pure
+    requires balance >= amount
+    ensures result == balance - amount
+    balance + amount
+  end
+end

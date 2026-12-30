@@ -11,8 +11,8 @@ require_relative "consumers"
 module RubyVow
   module Acceptance
     BASE_SUITES = %w[conformance differential rails rubylemma proofs package].freeze
-    NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis].freeze
-    SUITES = (%w[cli core integration language11 translation packages lsp guarantees models proof-closure soundness checker-mutants end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
+    NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis lsp translation language11 guarantees models packages soundness checker-mutants].freeze
+    SUITES = (%w[cli core integration packages proof-closure end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
 
     def self.repository_root
       File.expand_path("../..", __dir__)
@@ -20,7 +20,7 @@ module RubyVow
 
     def self.source_inventory(root: repository_root)
       root = File.expand_path(root)
-      patterns = %w[.gitignore README.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bootstrap.lock.json bin/* exe/* schemas/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/generate-plan.rb work/resume.md]
+      patterns = %w[.gitignore .gitattributes README.md WORK_LEDGER.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bootstrap.lock.json .github/workflows/* bin/* exe/* tools/* schemas/* examples/**/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/spec-traceability.json work/generate-plan.rb work/resume.md]
       paths = patterns.flat_map { |pattern| Dir[File.join(root, pattern)] }.select do |path|
         File.file?(path) && !path.end_with?(".evidence.json", ".tmp") && !File.basename(path).include?(".tmp-") && !path.end_with?(".lock")
       end.uniq.sort
@@ -126,12 +126,12 @@ module RubyVow
                 base_suite_tests(name)
               else
                 case name
-                when "cli" then ["test/cli_boundary_test.rb"]
+                when "cli" then %w[test/cli_boundary_test.rb test/plan_validation_test.rb]
                 when "core" then ["test/core_test.rb"]
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
                 when *NAMED_SUITES
-                  ["test/named/#{name}_test.rb"]
+                  ["test/named/#{name.tr('-', '_')}_test.rb"]
                 else
                   ["test/conformance/#{name.upcase}_test.rb"]
                 end
@@ -194,14 +194,13 @@ module RubyVow
     def self.supported_suite?(name)
       return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
       return true if %w[cli core integration].include?(name)
-      return File.file?(File.expand_path("../../test/named/#{name}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
+      return File.file?(File.expand_path("../../test/named/#{name.tr('-', '_')}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
       # T54 is a fixed-corpus gate. Individual F01/F02/F12 probes do not
       # satisfy it; keep the suite visibly unsupported until every mutation
       # and protected replay requirement is present.
       return false if name == "t54"
-      # T38 is the complete editor protocol gate; the current LSP subset tests
-      # are useful integration evidence but do not implement definition/fix or
-      # full UTF-16 behavior, so do not auto-promote the conformance ID.
+      # T38 still lacks general/semantic repair suggestions and asynchronous
+      # stdio stale-response suppression; the tested syntax edit is narrow.
       return false if name == "t38"
       # T39's complete command family and packaged-evidence replay criteria are
       # still partial; synthetic CLI tests must not mark it supported.

@@ -26,8 +26,25 @@ module RubyVow
         when :integer then :integer
         when :nil then :nil
         when :var then %w[true false].include?(node[1]) ? :boolean : environment.fetch(node[1], :unknown)
-        when :unary then node[1] == '!' ? :boolean : :integer
-        when :binary then %w[&& || == != < <= > >=].include?(node[1]) ? :boolean : :integer
+        when :unary
+          operand = inferred_type(node[2], environment)
+          if operand == :nullable_unsafe
+            :nullable_unsafe
+          elsif node[1] == '!'
+            :boolean
+          elsif node[1] == '-' && operand == :integer
+            :integer
+          elsif node[1] == '-' && nullable_type?(operand)
+            :nullable_unsafe
+          else
+            :integer
+          end
+        when :binary
+          left = inferred_type(node[2], environment)
+          right = inferred_type(node[3], environment)
+          return :nullable_unsafe if [left, right].include?(:nullable_unsafe)
+          return :nullable_unsafe if %w[+ - * < <= > >=].include?(node[1]) && [left, right].any? { |type| nullable_type?(type) }
+          %w[&& || == != < <= > >=].include?(node[1]) ? :boolean : :integer
         end
       end
 
@@ -40,6 +57,10 @@ module RubyVow
       end
 
       private
+
+      def nullable_type?(type)
+        type == :nullable_integer || type.to_s.end_with?('?')
+      end
 
       def tokenize(text)
         tokens = []

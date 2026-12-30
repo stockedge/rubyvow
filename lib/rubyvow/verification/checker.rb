@@ -31,12 +31,18 @@ module RubyVow
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
         post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{@method[:body]})") }
+        if nullable_operation_in_source?(@method[:body], nullable_guards)
+          return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
+        end
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
         body_expression = parse(@method[:body])
         parameter_types = @method[:params].to_h do |p|
           type = p[:type] == 'Integer?' && nullable_guards.include?(p[:name]) ? 'Integer' : p[:type]
           [p[:name], type == 'Bool' ? :boolean : type == 'Integer' ? :integer : type]
+        end
+        if posts.any? { |post| post.inferred_type(post.tree, parameter_types) == :nullable_unsafe }
+          return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches a contract arithmetic or ordering operation without a non-nil precondition')
         end
         inferred_body_type = body_expression.inferred_type(body_expression.tree, parameter_types)
         expected_ir_type = { 'Integer' => :integer, 'Bool' => :boolean }.fetch(@method[:return_type], @method[:return_type])
@@ -309,6 +315,35 @@ module RubyVow
 
       def nullable_guard_text?(text)
         text.strip.match?(/\A(?:[a-z_]\w*\s*!=\s*nil|nil\s*!=\s*[a-z_]\w*)\z/)
+      end
+
+      def nullable_operation_in_source?(source, nullable_guards)
+        nullable_names = @method[:params].select { |param| param[:type].to_s.end_with?('?') }.map { |param| param[:name] } - nullable_guards
+        return false if nullable_names.empty?
+        parsed = Prism.parse(source.to_s)
+        return true unless parsed.success?
+        unsafe_names = nullable_names.dup
+        read_unsafe = lambda do |node|
+          node && node.respond_to?(:child_nodes) &&
+            (((node.is_a?(Prism::LocalVariableReadNode) || (node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil?)) && unsafe_names.include?(node.name.to_s)) ||
+             node.child_nodes.compact.any? { |child| read_unsafe.call(child) })
+        end
+        unsafe_operation = false
+        visit = lambda do |node|
+          next unless node.respond_to?(:child_nodes)
+          if node.is_a?(Prism::LocalVariableWriteNode) && read_unsafe.call(node.value)
+            unsafe_names << node.name.to_s
+          end
+          if node.is_a?(Prism::CallNode) && %i[+ - * / < <= > >= -@].include?(node.name) &&
+              (read_unsafe.call(node.receiver) || Array(node.arguments&.arguments).any? { |arg| read_unsafe.call(arg) })
+            unsafe_operation = true
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) }
+        end
+        visit.call(parsed.value)
+        unsafe_operation
+      rescue StandardError
+        true
       end
 
       def find_witness(params, pre)

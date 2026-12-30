@@ -2,5 +2,6 @@
 /.rubyvow/
 /*.gem
 /work/gem-home*/
+/work/rubyvow-t37-artifacts/
 /test/conformance/*.evidence.json
 *.tmp

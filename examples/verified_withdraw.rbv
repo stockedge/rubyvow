@@ -1,0 +1,11 @@
+class AccountMath
+  verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
+    pure
+    requires balance >= 0
+    requires amount > 0
+    requires amount <= balance
+    ensures result == balance - amount
+    ensures result >= 0
+    balance - amount
+  end
+end

@@ -1,0 +1,9 @@
+# rubyvow: 1
+class SoundnessControl
+  verified def self.identity(n: Integer) -> Integer
+    pure
+    requires true
+    ensures result == n
+    n
+  end
+end

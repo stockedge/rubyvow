@@ -1,0 +1,1588 @@
+{
+  "schema": 1,
+  "source": "RubyVow-Agent specification, sections 7 and 8",
+  "items": [
+    {
+      "title": "上流固定、環境ロック、台帳、テスト基盤",
+      "acceptance_criteria": "RV37〜42 を先行読解して成功既定を拒否し、上記対照実験、選定した CRuby・Rails の対応表、未変更アプリの基準値を保存",
+      "requirement_ids": [
+        "AGENT-V00"
+      ],
+      "spec_reference": "RubyVow-Agent sections 7 and 8.2",
+      "id": "V00",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "gem、CLI、通常 Ruby 経路、RV01",
+      "acceptance_criteria": "gem build と一時 GEM_HOME への導入、入力不変、既存 Rails 起動、衝突拒否",
+      "requirement_ids": [
+        "RV01"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V01",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "3 種の契約入力、RV02",
+      "acceptance_criteria": "同じ absolute の注釈・.rbv・.rbvs が位置を除き同じ AST。heredoc と孤立注釈の負例",
+      "requirement_ids": [
+        "RV02"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V02",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "型と IR、RV03",
+      "acceptance_criteria": "nil 分岐、異種 ID、篩型、巨大整数、RBS、未知型を検査。独立評価器と CRuby が一致",
+      "requirement_ids": [
+        "RV03"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V03",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "最初の縦断経路、RV04/08/10",
+      "acceptance_criteria": "withdraw をソースから検証し、減算を加算に変えると具体的反例。JSON と元行を確認",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V04",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "全契約、停止性、RV04",
+      "acceptance_criteria": "事前条件、例外、old、直接再帰、矛盾・空虚な成功、監視の各試験が通る",
+      "requirement_ids": [
+        "RV05"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V05",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "効果、provide、RV05",
+      "acceptance_criteria": "未宣言の間接書込、例外伝播、供給復元、並行分離、unknown を検査",
+      "requirement_ids": [
+        "RV06"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V06",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "外部境界と Rails、RV06/07",
+      "acceptance_criteria": "snapshot と外部契約で既存 Policy を検証。実リクエストと DB の統合試験、reload 試験が通る",
+      "requirement_ids": [
+        "RV07"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V07",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "Lean と独立検査、RV08",
+      "acceptance_criteria": "実装 IR に対応する定理を再生成・検査し、公理監査、別定理、改ざん証拠の負例が通る",
+      "requirement_ids": [
+        "RV08"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V08",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "RubyLemma 実連携、RV09",
+      "acceptance_criteria": "既存テスト→候補→識別入力→実測→未承認提案を実行。異なる 2 実装で候補が逆転する",
+      "requirement_ids": [
+        "RV09"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V09",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "spec-diff、equiv、RV09",
+      "acceptance_criteria": "等価な分岐変更は成功。前提強化、保証弱化、戻り値反転、入力域縮小を検出",
+      "requirement_ids": [
+        "RV10"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V10",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "証拠・失効・CLI、RV10〜12",
+      "acceptance_criteria": "JSON Schema、全終了値、依存変更と Rails reload、破損と空集合、承認境界をテスト",
+      "requirement_ids": [
+        "RV11"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V11",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "配布候補と独立受入",
+      "acceptance_criteria": "下記の全ゲートをクリーン環境から再実行。仕様の各項目にテストと証拠を結ぶ",
+      "requirement_ids": [
+        "RV12"
+      ],
+      "spec_reference": "RubyVow-Agent section 7 milestone table",
+      "id": "V12",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V13 enum の生成、分解、網羅性。",
+      "requirement_ids": [
+        "RV13"
+      ],
+      "acceptance_criteria": "enum の生成、分解、網羅性。Payment 全タグを実行。ガード付き枝だけ、重複枝、未知 payload、タグ追加後の古い証明を検出",
+      "test_id": "T25",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V13",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V14 有限コレクションの IR と Lean 定義。",
+      "requirement_ids": [
+        "RV14"
+      ],
+      "acceptance_criteria": "有限コレクションの IR と Lean 定義。空列、重複、欠損キー、範囲外 take を比較。任意の整数列の和の連結則を証明し、重複除去変異を拒否",
+      "test_id": "T26",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V14",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V15 while と each_with_index の sum を任意長で証明。",
+      "requirement_ids": [
+        "RV15"
+      ],
+      "acceptance_criteria": "while と each_with_index の sum を任意長で証明。初期値ずれ、添字超過、減少なし、ghost 流出、循環補題、公理の混入を個別に拒否",
+      "test_id": "T27",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V15",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V16 スカラー口座の正常出金と不足時の状態保存を証明。",
+      "requirement_ids": [
+        "RV16"
+      ],
+      "acceptance_criteria": "スカラー口座の正常出金と不足時の状態保存を証明。更新後 raise、別フィールド更新、外部公開前の不変条件違反を検出",
+      "test_id": "T28",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V16",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V17 参照グラフと貸出解析。",
+      "requirement_ids": [
+        "RV17"
+      ],
+      "acceptance_criteria": "参照グラフと貸出解析。共有読取、例外後の再貸出、深い複製は成功。移動後使用、入れ子別名、二重貸出、閉包への逃避、未検査の外部別名は拒否",
+      "test_id": "T29",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V17",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V18 SQL と関係式の対応を構築。",
+      "requirement_ids": [
+        "RV18"
+      ],
+      "acceptance_criteria": "SQL と関係式の対応を構築。SQLite と PostgreSQL で全指定 API を実行し、NULL、重複 join、順序未指定、遅延評価を比較。任意表のテナント条件を証明し、条件削除で反例",
+      "test_id": "T30",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V18",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V19 コミット、通常例外、明示 rollback、after_commit、送信済み IO の履歴を実 DB と照合。",
+      "requirement_ids": [
+        "RV19"
+      ],
+      "acceptance_criteria": "コミット、通常例外、明示 rollback、after_commit、送信済み IO の履歴を実 DB と照合。ロールバック後に外部送信が消える変異を拒否",
+      "test_id": "T31",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V19",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V20 実 Quint を起動し全 4 状態×3 操作を実 Rails と照合。",
+      "requirement_ids": [
+        "RV20"
+      ],
+      "acceptance_criteria": "実 Quint を起動し全 4 状態×3 操作を実 Rails と照合。未払い発送と取消後発送を別々に注入し最短反例を再生。未探索を成功扱いしない",
+      "test_id": "T32",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V20",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V21 同じ返値で異なる副作用、送信順逆転、二重 yield、例外差異、片側の可能履歴欠落を検出。",
+      "requirement_ids": [
+        "RV21"
+      ],
+      "acceptance_criteria": "同じ返値で異なる副作用、送信順逆転、二重 yield、例外差異、片側の可能履歴欠落を検出。等価な分岐変更も証明",
+      "test_id": "T33",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V21",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V22 Thread、Fiber、Ractor の正負例。",
+      "requirement_ids": [
+        "RV22"
+      ],
+      "acceptance_criteria": "Thread、Fiber、Ractor の正負例。2 接続の lost update をバリアで再現し、同期版との違いを確認。ロック順循環、移動後利用、探索打切りも検査",
+      "test_id": "T34",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V22",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V23 K の構文別 Lean 意味論と意味保存定理を全件再生。",
+      "requirement_ids": [
+        "RV23"
+      ],
+      "acceptance_criteria": "K の構文別 Lean 意味論と意味保存定理を全件再生。短絡逆転、return 消失、結果差替え、例外握り潰しで対応検査が失敗する。ソース由来の証拠を再生成",
+      "test_id": "T35",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V23",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V24 オフラインで withdraw と Bool policy の穴を合成し変異を修正。",
+      "requirement_ids": [
+        "RV24"
+      ],
+      "acceptance_criteria": "オフラインで withdraw と Bool policy の穴を合成し変異を修正。矛盾契約、曖昧な候補、探索上限、仕様改変案を別々に扱い、承認ファイル不変を確認",
+      "test_id": "T36",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V24",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V25 4 種の実依存で install、list、audit を往復。",
+      "requirement_ids": [
+        "RV25"
+      ],
+      "acceptance_criteria": "4 種の実依存で install、list、audit を往復。版偽装、ハッシュ不一致、無承認の信頼、外部仕様欠落を検出",
+      "test_id": "T37",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V25",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V26 エディタに依存しない JSON-RPC 試験。",
+      "requirement_ids": [
+        "RV26"
+      ],
+      "acceptance_criteria": "エディタに依存しない JSON-RPC 試験。日本語と絵文字の位置、外部仕様へのジャンプ、連続変更と旧応答の破棄、終了までを確認",
+      "test_id": "T38",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V26",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V27 追加 CLI 全件を gem から起動。",
+      "requirement_ids": [
+        "RV27"
+      ],
+      "acceptance_criteria": "追加 CLI 全件を gem から起動。反例縮小後も同じ失敗が再生可能。固定 seed と探索限界を保存。有限探索で verify を通す変異を拒否",
+      "test_id": "T39",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V27",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V28 空環境で下記の最終シナリオと全回帰試験を再実行。",
+      "requirement_ids": [
+        "RV28"
+      ],
+      "acceptance_criteria": "空環境で下記の最終シナリオと全回帰試験を再実行。公開前の実 gem だけで再現し、別環境で証拠を独立に照合",
+      "test_id": "T40",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V28",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V29 依存する 3 サービスと 2 ラッパーの取得・解放をイベント列で照合。",
+      "requirement_ids": [
+        "RV29"
+      ],
+      "acceptance_criteria": "依存する 3 サービスと 2 ラッパーの取得・解放をイベント列で照合。重複、循環、権限の新規取得、取得途中の失敗、操作の前提強化を検出",
+      "test_id": "T41",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V29",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V30 線形資源の経路別消費と defer を実装。",
+      "requirement_ids": [
+        "RV30"
+      ],
+      "acceptance_criteria": "線形資源の経路別消費と defer を実装。正常、return、break、next、例外、二重失敗で後始末の回数・順序・主原因を照合。漏れ、二重消費、閉包への流出を拒否",
+      "test_id": "T42",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V30",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V31 Some(nil)、Some(false)、None、Err を区別。",
+      "requirement_ids": [
+        "RV31"
+      ],
+      "acceptance_criteria": "Some(nil)、Some(false)、None、Err を区別。attempt の範囲外例外が伝播し、unwrap! が fails を戻す。未処理 Err、正常時の余分な fallback、誤 rollback を検出",
+      "test_id": "T43",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V31",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V32 fork、await、join、取消、仮想時間を実装。",
+      "requirement_ids": [
+        "RV32"
+      ],
+      "acceptance_criteria": "fork、await、join、取消、仮想時間を実装。子失敗時の兄弟の後始末、join 前の provider 解放、二重 await、実時刻混入、未回収タスクを検査",
+      "test_id": "T44",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V32",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V33 4 性質を別々に検査。",
+      "requirement_ids": [
+        "RV33"
+      ],
+      "acceptance_criteria": "4 性質を別々に検査。仕様に合う履歴と失われた更新、期限直前の打切り、入力改変、末尾イベント追加を判別。実 scheduler と仮想 scheduler の結果を分離",
+      "test_id": "T45",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V33",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V34 停止・障害・例外・通常出口の証拠を分離。",
+      "requirement_ids": [
+        "RV34"
+      ],
+      "acceptance_criteria": "停止・障害・例外・通常出口の証拠を分離。減少再帰の前に無期限待ち、常に自分を呼ぶ関数、宣言済み例外、矛盾する外部保証を入れて誤成功ゼロ",
+      "test_id": "T46",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V34",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V35 異なる内部表現の Stack[T] の push と pop を Seq モデルで照合。",
+      "requirement_ids": [
+        "RV35"
+      ],
+      "acceptance_criteria": "異なる内部表現の Stack[T] の push と pop を Seq モデルで照合。配列漏洩、逆順 append、仮定しただけの比較法則、効果の増加を拒否",
+      "test_id": "T47",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V35",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V36 証明依存の推移閉包、schema 3、build --verified を実装。",
+      "requirement_ids": [
+        "RV36"
+      ],
+      "acceptance_criteria": "証明依存の推移閉包、schema 3、build --verified を実装。間接公理、型差替え、未検証テスト、対象脱落、出力改ざんを検出し、失敗版の配布候補を残さない",
+      "test_id": "T48",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V36",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V37 Lean で仕様・意味論・accept の型を先に固定。",
+      "requirement_ids": [
+        "RV37"
+      ],
+      "acceptance_criteria": "Lean で仕様・意味論・accept の型を先に固定。整数の最小核で健全性と受理正例を導出。V23 後に V42 で全 K に拡張",
+      "test_id": "T49",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V37",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V38 検査側の対象列挙、期待命題、出口の被覆、契約への合成を実装。",
+      "requirement_ids": [
+        "RV38"
+      ],
+      "acceptance_criteria": "検査側の対象列挙、期待命題、出口の被覆、契約への合成を実装。同数の義務入替えでも拒否",
+      "test_id": "T50",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V38",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V39 SMT_VALID、CONDITIONAL、PROVED を判別。",
+      "requirement_ids": [
+        "RV39"
+      ],
+      "acceptance_criteria": "SMT_VALID、CONDITIONAL、PROVED を判別。solver の偽 UNSAT と真の反例が競合したら隔離",
+      "test_id": "T51",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V39",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V40 閉じた項の再検査、公理依存の走査、入口証人と外部出口の実現性を検査。",
+      "requirement_ids": [
+        "RV40"
+      ],
+      "acceptance_criteria": "閉じた項の再検査、公理依存の走査、入口証人と外部出口の実現性を検査。矛盾する仮定を拒否",
+      "test_id": "T52",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V40",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V41 schema 3 の判定器に全利用者を統合。",
+      "requirement_ids": [
+        "RV41"
+      ],
+      "acceptance_criteria": "schema 3 の判定器に全利用者を統合。並行更新、強制終了、不完全な出力、旧キャッシュで配布不可",
+      "test_id": "T53",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V41",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "V42 K 全構文の健全性定理を再生し、下記の全故障注入、正負対照、失効・復旧演習を独立環境で完走",
+      "requirement_ids": [
+        "RV42"
+      ],
+      "acceptance_criteria": "K 全構文の健全性定理を再生し、下記の全故障注入、正負対照、失効・復旧演習を独立環境で完走",
+      "test_id": "T54",
+      "spec_reference": "RubyVow-Agent section 8 milestone table",
+      "id": "V42",
+      "kind": "milestone",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "既存 Ruby の needs、verified というローカル変数、heredoc、__END__",
+      "acceptance_criteria": "入力ハッシュ、出力、例外、観測された副作用が導入前後で一致",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV01"
+      ],
+      "id": "T01",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "同じ定数の二重生成、孤立コメント、誤記 ensuers",
+      "acceptance_criteria": "ファイルと行付きで終了 2",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV02"
+      ],
+      "id": "T02",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "withdraw(100,30)、(100,100)、(2^100,1)",
+      "acceptance_criteria": "70、0、2^100−1。SMT と Lean の両方で確認",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T03",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "withdraw(100,150)、amount=0",
+      "acceptance_criteria": "呼び出し義務違反。境界監視時も拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T04",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "balance + amount へ変更",
+      "acceptance_criteria": "REFUTED。例 100,30 で 130 と 70。別の有効な反例も可",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T05",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "requires x > 0 と x < 0、全経路 raise",
+      "acceptance_criteria": "空虚な成功を拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T06",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "if、短絡、nil、false、早期 return、rescue、ensure",
+      "acceptance_criteria": "CRuby との一致。証明対象外の制御は明示拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T07",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "decreases n、n−1 で再帰、次に n で再帰",
+      "acceptance_criteria": "前者の停止を証明、後者の total を拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T08",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "private 経由の writes users、未解決の send",
+      "acceptance_criteria": "効果違反と解析不能を区別、呼出し列を表示",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV05"
+      ],
+      "id": "T09",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "Clock の入れ子供給、例外、別 Fiber・Thread",
+      "acceptance_criteria": "スコープ復元、漏洩ゼロ、未供給の拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV05"
+      ],
+      "id": "T10",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "同一テナントか、管理者か、所有者かの全 8 通り",
+      "acceptance_criteria": "許可は同一テナントかつ（管理者または所有者）の 3 通りのみ",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV06"
+      ],
+      "id": "T11",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "管理者の判定をテナント確認より先に移す",
+      "acceptance_criteria": "別テナントの管理者が反例。IR と実 Rails の双方で検出",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV06"
+      ],
+      "id": "T12",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "snapshot 取得後に元レコードを変更、nil 混入",
+      "acceptance_criteria": "値の不変性、欠損の拒否、DB 現在値の保証なし",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV06"
+      ],
+      "id": "T13",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "追加 gem、C 拡張、契約なしの外部呼出し",
+      "acceptance_criteria": "通常実行可、未契約の検証成功は禁止",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV07"
+      ],
+      "id": "T14",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "上流の Bool 2 実装、例外実装、Z3 欠落",
+      "acceptance_criteria": "逆の候補、観測失敗、依存欠落を区別。自動承認ゼロ",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV09"
+      ],
+      "id": "T15",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "仕様を result == result に弱める",
+      "acceptance_criteria": "spec-diff で検出、承認ロックを維持",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV09"
+      ],
+      "id": "T16",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "同値な早期 return への書換え、次に論理反転",
+      "acceptance_criteria": "前者は等価、後者は反例",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV09"
+      ],
+      "id": "T17",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "gem 更新、prepend、再読み込み、設定変更、証拠改ざん",
+      "acceptance_criteria": "古い証拠の流用ゼロ。検出不能な変更は固定環境の限界を表示",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV11"
+      ],
+      "id": "T18",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "別命題の Lean 証明、sorry、未承認公理、証明ファイル欠落",
+      "acceptance_criteria": "kernel_checked にしない",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV08"
+      ],
+      "id": "T19",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "空対象、時間切れ、破損 JSON、偽の成功ログ",
+      "acceptance_criteria": "非ゼロ終了と機械可読の原因",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV10"
+      ],
+      "id": "T20",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "trusted な外部契約が間接依存、次に承認取消",
+      "acceptance_criteria": "推移的に仮定を表示し、取消後は成功不可",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV07"
+      ],
+      "id": "T21",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "ID の取り違え、nullable の未絞り込み、篩型違反",
+      "acceptance_criteria": "型エラー。正しい対応例も試験",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV03"
+      ],
+      "id": "T22",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "手書き .rb に対しコメント、.rbv、.rbvs の 3 経路で同一仕様",
+      "acceptance_criteria": "同じ正規化済み契約、同じ判定。二重宣言は拒否",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV02"
+      ],
+      "id": "T23",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "specfun の展開、境界例外、例外時の old と ensures_on",
+      "acceptance_criteria": "宣言通りの出口を検査し、出口違反を検出",
+      "spec_reference": "RubyVow-Agent section 7 test table",
+      "requirement_ids": [
+        "RV04"
+      ],
+      "id": "T24",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T25 enum の生成、分解、網羅性。",
+      "acceptance_criteria": "enum の生成、分解、網羅性。Payment 全タグを実行。ガード付き枝だけ、重複枝、未知 payload、タグ追加後の古い証明を検出",
+      "requirement_ids": [
+        "RV13"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T25",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T26 有限コレクションの IR と Lean 定義。",
+      "acceptance_criteria": "有限コレクションの IR と Lean 定義。空列、重複、欠損キー、範囲外 take を比較。任意の整数列の和の連結則を証明し、重複除去変異を拒否",
+      "requirement_ids": [
+        "RV14"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T26",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T27 while と each_with_index の sum を任意長で証明。",
+      "acceptance_criteria": "while と each_with_index の sum を任意長で証明。初期値ずれ、添字超過、減少なし、ghost 流出、循環補題、公理の混入を個別に拒否",
+      "requirement_ids": [
+        "RV15"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T27",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T28 スカラー口座の正常出金と不足時の状態保存を証明。",
+      "acceptance_criteria": "スカラー口座の正常出金と不足時の状態保存を証明。更新後 raise、別フィールド更新、外部公開前の不変条件違反を検出",
+      "requirement_ids": [
+        "RV16"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T28",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T29 参照グラフと貸出解析。",
+      "acceptance_criteria": "参照グラフと貸出解析。共有読取、例外後の再貸出、深い複製は成功。移動後使用、入れ子別名、二重貸出、閉包への逃避、未検査の外部別名は拒否",
+      "requirement_ids": [
+        "RV17"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T29",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T30 SQL と関係式の対応を構築。",
+      "acceptance_criteria": "SQL と関係式の対応を構築。SQLite と PostgreSQL で全指定 API を実行し、NULL、重複 join、順序未指定、遅延評価を比較。任意表のテナント条件を証明し、条件削除で反例",
+      "requirement_ids": [
+        "RV18"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T30",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T31 コミット、通常例外、明示 rollback、after_commit、送信済み IO の履歴を実 DB と照合。",
+      "acceptance_criteria": "コミット、通常例外、明示 rollback、after_commit、送信済み IO の履歴を実 DB と照合。ロールバック後に外部送信が消える変異を拒否",
+      "requirement_ids": [
+        "RV19"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T31",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T32 実 Quint を起動し全 4 状態×3 操作を実 Rails と照合。",
+      "acceptance_criteria": "実 Quint を起動し全 4 状態×3 操作を実 Rails と照合。未払い発送と取消後発送を別々に注入し最短反例を再生。未探索を成功扱いしない",
+      "requirement_ids": [
+        "RV20"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T32",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T33 同じ返値で異なる副作用、送信順逆転、二重 yield、例外差異、片側の可能履歴欠落を検出。",
+      "acceptance_criteria": "同じ返値で異なる副作用、送信順逆転、二重 yield、例外差異、片側の可能履歴欠落を検出。等価な分岐変更も証明",
+      "requirement_ids": [
+        "RV21"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T33",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T34 Thread、Fiber、Ractor の正負例。",
+      "acceptance_criteria": "Thread、Fiber、Ractor の正負例。2 接続の lost update をバリアで再現し、同期版との違いを確認。ロック順循環、移動後利用、探索打切りも検査",
+      "requirement_ids": [
+        "RV22"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T34",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T35 K の構文別 Lean 意味論と意味保存定理を全件再生。",
+      "acceptance_criteria": "K の構文別 Lean 意味論と意味保存定理を全件再生。短絡逆転、return 消失、結果差替え、例外握り潰しで対応検査が失敗する。ソース由来の証拠を再生成",
+      "requirement_ids": [
+        "RV23"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T35",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T36 オフラインで withdraw と Bool policy の穴を合成し変異を修正。",
+      "acceptance_criteria": "オフラインで withdraw と Bool policy の穴を合成し変異を修正。矛盾契約、曖昧な候補、探索上限、仕様改変案を別々に扱い、承認ファイル不変を確認",
+      "requirement_ids": [
+        "RV24"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T36",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T37 4 種の実依存で install、list、audit を往復。",
+      "acceptance_criteria": "4 種の実依存で install、list、audit を往復。版偽装、ハッシュ不一致、無承認の信頼、外部仕様欠落を検出",
+      "requirement_ids": [
+        "RV25"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T37",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T38 エディタに依存しない JSON-RPC 試験。",
+      "acceptance_criteria": "エディタに依存しない JSON-RPC 試験。日本語と絵文字の位置、外部仕様へのジャンプ、連続変更と旧応答の破棄、終了までを確認",
+      "requirement_ids": [
+        "RV26"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T38",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T39 追加 CLI 全件を gem から起動。",
+      "acceptance_criteria": "追加 CLI 全件を gem から起動。反例縮小後も同じ失敗が再生可能。固定 seed と探索限界を保存。有限探索で verify を通す変異を拒否",
+      "requirement_ids": [
+        "RV27"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T39",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T40 空環境で下記の最終シナリオと全回帰試験を再実行。",
+      "acceptance_criteria": "空環境で下記の最終シナリオと全回帰試験を再実行。公開前の実 gem だけで再現し、別環境で証拠を独立に照合",
+      "requirement_ids": [
+        "RV28"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T40",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T41 依存する 3 サービスと 2 ラッパーの取得・解放をイベント列で照合。",
+      "acceptance_criteria": "依存する 3 サービスと 2 ラッパーの取得・解放をイベント列で照合。重複、循環、権限の新規取得、取得途中の失敗、操作の前提強化を検出",
+      "requirement_ids": [
+        "RV29"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T41",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T42 線形資源の経路別消費と defer を実装。",
+      "acceptance_criteria": "線形資源の経路別消費と defer を実装。正常、return、break、next、例外、二重失敗で後始末の回数・順序・主原因を照合。漏れ、二重消費、閉包への流出を拒否",
+      "requirement_ids": [
+        "RV30"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T42",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T43 Some(nil)、Some(false)、None、Err を区別。",
+      "acceptance_criteria": "Some(nil)、Some(false)、None、Err を区別。attempt の範囲外例外が伝播し、unwrap! が fails を戻す。未処理 Err、正常時の余分な fallback、誤 rollback を検出",
+      "requirement_ids": [
+        "RV31"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T43",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T44 fork、await、join、取消、仮想時間を実装。",
+      "acceptance_criteria": "fork、await、join、取消、仮想時間を実装。子失敗時の兄弟の後始末、join 前の provider 解放、二重 await、実時刻混入、未回収タスクを検査",
+      "requirement_ids": [
+        "RV32"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T44",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T45 4 性質を別々に検査。",
+      "acceptance_criteria": "4 性質を別々に検査。仕様に合う履歴と失われた更新、期限直前の打切り、入力改変、末尾イベント追加を判別。実 scheduler と仮想 scheduler の結果を分離",
+      "requirement_ids": [
+        "RV33"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T45",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T46 停止・障害・例外・通常出口の証拠を分離。",
+      "acceptance_criteria": "停止・障害・例外・通常出口の証拠を分離。減少再帰の前に無期限待ち、常に自分を呼ぶ関数、宣言済み例外、矛盾する外部保証を入れて誤成功ゼロ",
+      "requirement_ids": [
+        "RV34"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T46",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T47 異なる内部表現の Stack[T] の push と pop を Seq モデルで照合。",
+      "acceptance_criteria": "異なる内部表現の Stack[T] の push と pop を Seq モデルで照合。配列漏洩、逆順 append、仮定しただけの比較法則、効果の増加を拒否",
+      "requirement_ids": [
+        "RV35"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T47",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T48 証明依存の推移閉包、schema 3、build --verified を実装。",
+      "acceptance_criteria": "証明依存の推移閉包、schema 3、build --verified を実装。間接公理、型差替え、未検証テスト、対象脱落、出力改ざんを検出し、失敗版の配布候補を残さない",
+      "requirement_ids": [
+        "RV36"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T48",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T49 Lean で仕様・意味論・accept の型を先に固定。",
+      "acceptance_criteria": "Lean で仕様・意味論・accept の型を先に固定。整数の最小核で健全性と受理正例を導出。V23 後に V42 で全 K に拡張",
+      "requirement_ids": [
+        "RV37"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T49",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T50 検査側の対象列挙、期待命題、出口の被覆、契約への合成を実装。",
+      "acceptance_criteria": "検査側の対象列挙、期待命題、出口の被覆、契約への合成を実装。同数の義務入替えでも拒否",
+      "requirement_ids": [
+        "RV38"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T50",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T51 SMT_VALID、CONDITIONAL、PROVED を判別。",
+      "acceptance_criteria": "SMT_VALID、CONDITIONAL、PROVED を判別。solver の偽 UNSAT と真の反例が競合したら隔離",
+      "requirement_ids": [
+        "RV39"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T51",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T52 閉じた項の再検査、公理依存の走査、入口証人と外部出口の実現性を検査。",
+      "acceptance_criteria": "閉じた項の再検査、公理依存の走査、入口証人と外部出口の実現性を検査。矛盾する仮定を拒否",
+      "requirement_ids": [
+        "RV40"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T52",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T53 schema 3 の判定器に全利用者を統合。",
+      "acceptance_criteria": "schema 3 の判定器に全利用者を統合。並行更新、強制終了、不完全な出力、旧キャッシュで配布不可",
+      "requirement_ids": [
+        "RV41"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T53",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    },
+    {
+      "title": "T54 K 全構文の健全性定理を再生し、下記の全故障注入、正負対照、失効・復旧演習を独立環境で完走",
+      "acceptance_criteria": "K 全構文の健全性定理を再生し、下記の全故障注入、正負対照、失効・復旧演習を独立環境で完走",
+      "requirement_ids": [
+        "RV42"
+      ],
+      "spec_reference": "RubyVow-Agent section 8 milestone/test map",
+      "id": "T54",
+      "kind": "test",
+      "required_evidence": [
+        "test output with run/assertion/failure/error/skip counts",
+        "independent check result",
+        "replay command and exit code",
+        "source and evidence SHA-256"
+      ]
+    }
+  ]
+}

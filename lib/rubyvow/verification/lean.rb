@@ -13,6 +13,7 @@ module RubyVow
       }.freeze
 
       def check(source, timeout_seconds: 90)
+        source = source.to_s.gsub(/\r\n?/, "\n")
         declarations = theorem_names(source)
         return { valid: false, output: "RubyVow rejects Lean input with no auditable theorem or lemma" } if declarations.empty?
         type_checks = APPROVED_AXIOM_TYPES.keys.map { |name| "#check #{name}" }

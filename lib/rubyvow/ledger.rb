@@ -3,6 +3,7 @@
 require "json"
 require "digest"
 require "optparse"
+require "pathname"
 
 module RubyVow
   module Ledger
@@ -10,39 +11,70 @@ module RubyVow
     PLAN = File.join(ROOT, "work", "plan.json")
     STATES = %w[TODO ACTIVE VERIFYING REVIEW DONE BLOCKED STALE].freeze
 
-    def self.load_plan
-      data = JSON.parse(File.read(PLAN))
+    def self.load_plan(path: PLAN, root: ROOT)
+      data = JSON.parse(File.read(path))
       raise "plan schema must be 1" unless data["schema"] == 1
+      raise "plan target must be full-spec" unless data["target"] == "full-spec"
       items = data.fetch("items")
       raise "items must be an array" unless items.is_a?(Array)
-      refresh_stale!(items)
-      validate!(items)
+      refresh_stale!(items, root: root)
+      validate!(items, root: root)
       [data, items]
     rescue JSON::ParserError, KeyError => e
       raise "invalid plan: #{e.message}"
     end
 
-    def self.validate!(items)
+    def self.validate!(items, root: ROOT)
+      raise "items must be an array" unless items.is_a?(Array)
+      raise "plan items must be objects" unless items.all? { |item| item.is_a?(Hash) }
       ids = items.map { |x| x.fetch("id") }
       raise "duplicate plan IDs" unless ids.uniq.length == ids.length
-      v = ids.grep(/\AV\d{2}\z/).sort
-      t = ids.grep(/\AT\d{2}\z/).sort
-      raise "V00-V42 plan has gaps" unless v == (0..42).map { |n| format("V%02d", n) }
-      raise "T01-T54 plan has gaps" unless t == (1..54).map { |n| format("T%02d", n) }
+      expected = (0..42).map { |n| format("V%02d", n) } + (1..54).map { |n| format("T%02d", n) }
+      raise "plan ID inventory mismatch: missing=#{(expected - ids).join(',')} extra=#{(ids - expected).join(',')}" unless ids.sort == expected.sort
       by_id = items.to_h { |x| [x.fetch("id"), x] }
+      priorities = []
       items.each do |item|
+        id = item.fetch("id")
+        raise "invalid ID #{id.inspect}" unless id.is_a?(String) && expected.include?(id)
         raise "invalid state for #{item['id']}" unless STATES.include?(item["state"])
+        if item["state"] == "DONE"
+          ev = item["evidence"]
+          required_evidence = %w[path sha256 command exit_code expected_obligations observed_obligations]
+          raise "#{id} DONE without evidence" unless ev.is_a?(Hash) && required_evidence.all? { |key| ev.key?(key) }
+        end
+        raise "#{id} missing title" if item["title"].to_s.strip.empty?
+        raise "#{id} missing kind" unless %w[milestone test].include?(item["kind"])
+        raise "#{id} missing requirement mapping" unless item["requirement_ids"].is_a?(Array) && !item["requirement_ids"].empty?
+        raise "#{id} missing acceptance criteria" if item["acceptance_criteria"].to_s.strip.empty?
+        raise "#{id} missing required evidence description" unless item["required_evidence"].is_a?(Array) && !item["required_evidence"].empty?
         raise "#{item['id']} missing command" if item["command"].to_s.empty?
         raise "#{item['id']} missing independent check" if item["independent_check"].to_s.empty?
         deps = item.fetch("depends_on", [])
+        raise "dependencies must be unique strings in #{id}" unless deps.is_a?(Array) && deps.all? { |d| d.is_a?(String) } && deps.uniq.length == deps.length
+        raise "self dependency in #{id}" if deps.include?(id)
         raise "unknown dependency in #{item['id']}" unless deps.all? { |d| by_id.key?(d) }
+        priority = item["priority"]
+        raise "invalid priority in #{id}" unless priority.is_a?(Integer) && priority >= 0
+        priorities << priority
+        if item["state"] == "DONE" && deps.any? { |dependency| by_id.fetch(dependency)["state"] != "DONE" }
+          raise "#{id} DONE before dependencies are DONE"
+        end
         if item["state"] == "DONE"
           ev = item["evidence"]
-          raise "#{item['id']} DONE without evidence" unless ev.is_a?(Hash) && ev["path"] && ev["sha256"] && ev["command"] && ev["exit_code"] == 0 && ev["expected_obligations"] == ev["observed_obligations"]
-          path = File.expand_path(ev["path"], ROOT)
+          required_evidence = %w[path sha256 command exit_code expected_obligations observed_obligations]
+          raise "#{item['id']} DONE without complete evidence" unless ev.is_a?(Hash) && required_evidence.all? { |key| ev.key?(key) }
+          raise "#{item['id']} evidence counts do not match" unless ev["expected_obligations"].is_a?(Integer) && ev["expected_obligations"].positive? && ev["expected_obligations"] == ev["observed_obligations"]
+          raise "#{item['id']} evidence command did not succeed" unless ev["exit_code"] == 0
+          evidence_path = ev["path"]
+          raise "#{item['id']} evidence path must be repository-relative" unless evidence_path.is_a?(String) && !Pathname.new(evidence_path).absolute? && !Pathname.new(evidence_path).each_filename.any? { |part| part == ".." }
+          path = File.expand_path(evidence_path, root)
+          real_root = File.realpath(root)
+          real_path = File.file?(path) ? File.realpath(path) : path
+          raise "#{item['id']} evidence path escapes repository" unless real_path.start_with?(real_root + File::SEPARATOR)
           item["state"] = "STALE" unless File.file?(path) && Digest::SHA256.file(path).hexdigest == ev["sha256"]
         end
       end
+      raise "plan priorities must be unique" unless priorities.uniq.length == priorities.length
       visiting = {}; visited = {}
       walk = lambda do |id|
         raise "dependency cycle at #{id}" if visiting[id]
@@ -54,14 +86,24 @@ module RubyVow
       ids.each { |id| walk.call(id) }
     end
 
-    def self.refresh_stale!(items)
+    def self.refresh_stale!(items, root: ROOT)
       by_id = items.to_h { |i| [i["id"], i] }
       items.each do |item|
         next unless item["state"] == "DONE"
         ev = item["evidence"]
         next unless ev.is_a?(Hash) && ev["path"] && ev["sha256"]
-        path = File.expand_path(ev["path"], ROOT)
-        item["state"] = "STALE" unless File.file?(path) && Digest::SHA256.file(path).hexdigest == ev["sha256"]
+        relative = ev["path"]
+        unless relative.is_a?(String) && !Pathname.new(relative).absolute? && !Pathname.new(relative).each_filename.any? { |part| part == ".." }
+          item["state"] = "STALE"
+          next
+        end
+        path = File.expand_path(relative, root)
+        real_root = File.realpath(root)
+        unless path.start_with?(File.expand_path(root) + File::SEPARATOR) && File.file?(path) && File.realpath(path).start_with?(real_root + File::SEPARATOR)
+          item["state"] = "STALE"
+          next
+        end
+        item["state"] = "STALE" unless Digest::SHA256.file(path).hexdigest == ev["sha256"]
       end
       loop do
         stale_ids = items.select { |i| i["state"] == "STALE" }.map { |i| i["id"] }
@@ -74,6 +116,56 @@ module RubyVow
         end
         break unless changed
       end
+    end
+
+    def self.validate_ledger!(items, path: File.join(ROOT, "WORK_LEDGER.md"))
+      text = File.read(path)
+      target = text[/^Plan target: ([^\r\n]+)$/i, 1]
+      raise "work ledger target missing or mismatched" unless target == "full-spec"
+      block = text[/<!-- RUBYVOW_PLAN_STATES_BEGIN -->(.*?)<!-- RUBYVOW_PLAN_STATES_END -->/m, 1]
+      raise "work ledger state snapshot missing" unless block
+      rows = block.scan(/^\|\s*([VT]\d{2})\s*\|\s*(#{STATES.join('|')})\s*\|\s*$/)
+      ledger_states = rows.to_h
+      raise "duplicate item rows in work ledger" unless ledger_states.length == rows.length
+      expected_states = items.reject { |item| item["state"] == "TODO" }.to_h { |item| [item.fetch("id"), item.fetch("state")] }
+      raise "work ledger state snapshot does not match plan" unless ledger_states == expected_states
+      true
+    end
+
+    def self.validate_repository(root: ROOT)
+      root = File.expand_path(root)
+      plan_path = File.join(root, "work", "plan.json")
+      traceability_path = File.join(root, "work", "spec-traceability.json")
+      ledger_path = File.join(root, "WORK_LEDGER.md")
+      data, items = load_plan(path: plan_path, root: root)
+      validate_traceability!(items, path: traceability_path)
+      validate_ledger!(items, path: ledger_path)
+      { "status" => "VALID", "target" => data.fetch("target"), "items" => items.length,
+        "plan_digest" => Digest::SHA256.file(plan_path).hexdigest,
+        "traceability_digest" => Digest::SHA256.file(traceability_path).hexdigest,
+        "ledger_digest" => Digest::SHA256.file(ledger_path).hexdigest,
+        "state_counts" => STATES.to_h { |state| [state, items.count { |item| item["state"] == state }] } }
+    end
+
+    def self.validate_traceability!(items, path:)
+      map = JSON.parse(File.read(path))
+      raise "traceability schema must be 1" unless map["schema"] == 1
+      records = map.fetch("items")
+      raise "traceability items must be an array" unless records.is_a?(Array) && records.all? { |record| record.is_a?(Hash) }
+      ids = records.map { |record| record.fetch("id") }
+      expected = items.map { |item| item.fetch("id") }
+      raise "traceability ID inventory mismatch" unless ids.uniq.length == ids.length && ids.sort == expected.sort
+      by_id = records.to_h { |record| [record.fetch("id"), record] }
+      fields = %w[title requirement_ids acceptance_criteria required_evidence spec_reference]
+      items.each do |item|
+        source = by_id.fetch(item.fetch("id"))
+        fields.each do |field|
+          raise "#{item['id']} plan differs from spec traceability field #{field}" unless item[field] == source[field]
+        end
+      end
+      true
+    rescue JSON::ParserError, KeyError => error
+      raise "invalid spec traceability map: #{error.message}"
     end
 
     def self.status(argv)

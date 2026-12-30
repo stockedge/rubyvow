@@ -167,6 +167,99 @@ class T38LspConsumerTest < Minitest::Test
     end
   end
 
+  def test_installed_gem_editor_protocol_covers_unicode_sidecar_hover_actions_changes_and_shutdown
+    with_installed_rubyvow do |invoke, _gem_root|
+      Dir.mktmpdir("rubyvow-t38-protocol") do |root|
+        contract_path = File.join(root, "external.rbvs")
+        source_path = File.join(root, "app.rb")
+        unicode_path = File.join(root, "unicode.rbv")
+        repair_path = File.join(root, "repair.rb")
+        File.write(contract_path, "module ExternalPolicy\n  def self.allowed?(user)\n    user\n  end\nend\n")
+        source = "# 日本語😀\nExternalPolicy.allowed?(true)\n"
+        unicode_source = "verified def f() -> Integer\n  ensures result == 1\n  日本語😀 x = )\nend\n"
+        broken_source = "def repaired\n  value = 1)\n  value\nend\n"
+        repaired_source = "def repaired\n  value = 1\n  value\nend\n"
+        source_uri = file_uri(source_path)
+        contract_uri = file_uri(contract_path)
+        unicode_uri = file_uri(unicode_path)
+        repair_uri = file_uri(repair_path)
+        requests = [
+          { "jsonrpc" => "2.0", "id" => 1, "method" => "initialize", "params" => { "rootUri" => file_uri(root) } },
+          { "jsonrpc" => "2.0", "method" => "initialized", "params" => {} },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => contract_uri, "version" => 1, "text" => File.read(contract_path) } } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => source_uri, "version" => 1, "text" => source } } },
+          { "jsonrpc" => "2.0", "id" => 2, "method" => "textDocument/hover", "params" => { "textDocument" => { "uri" => source_uri }, "position" => { "line" => 1, "character" => 15 } } },
+          { "jsonrpc" => "2.0", "id" => 3, "method" => "textDocument/definition", "params" => { "textDocument" => { "uri" => source_uri }, "position" => { "line" => 1, "character" => 15 } } },
+          { "jsonrpc" => "2.0", "id" => 4, "method" => "textDocument/codeAction", "params" => { "textDocument" => { "uri" => source_uri }, "range" => { "start" => { "line" => 1, "character" => 0 }, "end" => { "line" => 1, "character" => 24 } }, "context" => { "diagnostics" => [] } } },
+          { "jsonrpc" => "2.0", "id" => 5, "method" => "workspace/executeCommand", "params" => { "command" => "rubyvow.inspectEvidence", "arguments" => [source_uri] } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => unicode_uri, "version" => 1, "text" => unicode_source } } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => source_uri, "version" => 2 }, "contentChanges" => [{ "text" => source + "# current\n" }] } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => source_uri, "version" => 1 }, "contentChanges" => [{ "text" => "stale text\n" }] } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didClose", "params" => { "textDocument" => { "uri" => source_uri } } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => repair_uri, "version" => 1, "text" => broken_source } } },
+          { "jsonrpc" => "2.0", "id" => 7, "method" => "textDocument/codeAction", "params" => { "textDocument" => { "uri" => repair_uri }, "range" => { "start" => { "line" => 1, "character" => 11 }, "end" => { "line" => 1, "character" => 12 } }, "context" => { "diagnostics" => [] } } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => repair_uri, "version" => 2 }, "contentChanges" => [{ "text" => repaired_source }] } },
+          { "jsonrpc" => "2.0", "method" => "textDocument/didClose", "params" => { "textDocument" => { "uri" => repair_uri } } },
+          { "jsonrpc" => "2.0", "id" => 6, "method" => "shutdown", "params" => {} },
+          { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+        ]
+        input = requests.map do |request|
+          body = JSON.generate(request)
+          "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+        end.join
+        stdout, stderr, process = invoke.call("lsp", stdin: input)
+        assert process.success?, stderr
+        messages = parse_lsp_frames(stdout)
+        initialized = messages.find { |message| message["id"] == 1 }.fetch("result")
+        assert_equal true, initialized.dig("capabilities", "hoverProvider")
+        assert_equal true, initialized.dig("capabilities", "definitionProvider")
+        hover = messages.find { |message| message["id"] == 2 }.dig("result", "contents", "value")
+        assert_includes hover, "RubyVow status:"
+        definition = messages.find { |message| message["id"] == 3 }.fetch("result").first
+        assert_equal contract_uri, definition.fetch("uri")
+        assert_equal 1, definition.dig("range", "start", "line")
+        assert_equal 11, definition.dig("range", "start", "character")
+        actions = messages.find { |message| message["id"] == 4 }.fetch("result")
+        assert_equal "quickfix", actions.first.fetch("kind")
+        refute actions.first.key?("edit"), "this build opens evidence review; it does not generate a source edit"
+        inspection = messages.find { |message| message["id"] == 5 }.dig("result", "contents", "value")
+        assert_includes inspection, "status"
+        unicode_diagnostics = messages.find do |message|
+          message["method"] == "textDocument/publishDiagnostics" && message.dig("params", "uri") == unicode_uri
+        end.dig("params", "diagnostics")
+        syntax = unicode_diagnostics.find { |diagnostic| diagnostic["code"] == "RUBY_SYNTAX" }
+        refute_nil syntax
+        assert_equal 2, syntax.dig("range", "start", "line")
+        assert_equal 10, syntax.dig("range", "start", "character")
+        source_diagnostics = messages.select do |message|
+          message["method"] == "textDocument/publishDiagnostics" && message.dig("params", "uri") == source_uri
+        end
+        assert_equal 3, source_diagnostics.length, "open and newer change publish; stale change must not publish, close emits an empty diagnostic set"
+        assert_empty source_diagnostics.last.dig("params", "diagnostics")
+        repair_actions = messages.find { |message| message["id"] == 7 }.fetch("result")
+        fix = repair_actions.find { |action| action["edit"] }
+        refute_nil fix, repair_actions.inspect
+        assert_equal "Remove unmatched closing parenthesis (rechecked)", fix.fetch("title")
+        assert_equal true, fix.dig("data", "rechecked")
+        assert_equal 0, fix.dig("data", "syntax_errors_remaining")
+        edit = fix.dig("edit", "documentChanges", 0)
+        assert_equal repair_uri, edit.dig("textDocument", "uri")
+        assert_equal 1, edit.dig("textDocument", "version")
+        assert_equal "", edit.dig("edits", 0, "newText")
+        repair_diagnostics = messages.select do |message|
+          message["method"] == "textDocument/publishDiagnostics" && message.dig("params", "uri") == repair_uri
+        end
+        assert_equal 3, repair_diagnostics.length
+        assert repair_diagnostics.first.dig("params", "diagnostics").any? { |diagnostic| diagnostic["code"] == "RUBY_SYNTAX" }
+        refute repair_diagnostics[1].dig("params", "diagnostics").any? { |diagnostic| diagnostic["code"] == "RUBY_SYNTAX" }
+        assert_empty repair_diagnostics.last.dig("params", "diagnostics")
+        shutdown = messages.find { |message| message["id"] == 6 }
+        assert shutdown
+        assert_nil shutdown["result"]
+      end
+    end
+  end
+
   private
 
   def parse_lsp_frames(output)

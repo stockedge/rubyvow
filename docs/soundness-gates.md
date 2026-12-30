@@ -1,24 +1,28 @@
-# Soundness gate status
+# Soundness and checker mutation controls
 
-The fixed fault corpus below follows the agent specification's F01–F12 list. Existing unit tests cover selected checker and CLI boundaries. This matrix is a gap record, not evidence that T54 passed; `t54` remains unsupported until every required mutation is reached, rejected for the specified reason, and replayed in the protected checker job.
+The T54 fixed mutation inventory is defined in `lib/rubyvow/soundness/mutation_corpus.rb`. The tests run controlled fixtures under `test/soundness/fixtures/` and use public checker, evidence, solver, consumer, and dependency-closure boundaries. They do not edit the live checker or global solver settings. A mutation is counted only when its probe fires and the test observes the expected rejection or non-success result.
 
-| Fault | Current local coverage | Remaining gap |
-|---|---|---|
-| F01 withdraw implementation mutation | T03 executes the subtraction-to-addition mutant through the core and real CRuby; the observed witness result is compared with both arithmetic outcomes | Fixed corpus breadth and protected replay remain incomplete |
-| F02 tenant authorization and deleted exits | Partial T54 mutates the tenant policy so a cross-tenant admin is accepted by real CRuby, derives producer exits from the mutated AST, then rejects that producer inventory against the independent original Prism exit key | Exception-exit mutation and the full protected corpus are not present |
-| F03 duplicate, missing, zero, and new targets | T02 and T50 check malformed inputs, target changes, and equal-count obligation substitution | No protected checker job observes all mutations against fixed AST-derived target inventory |
-| F04 theorem/quantifier/contract substitution | T19 and T50 reject wrong propositions and swapped claims | Full quantifier, dependency-definition, and ignored-result mutation corpus is absent |
-| F05 short circuit, nil/false, fixed-width arithmetic | T03 exercises arbitrary precision; T22 covers selected typed patterns | No complete differential corpus for short circuit, nil/false, and width truncation |
-| F06 contradictory assumptions, cycles, divergence | T21 rejects invalid contract dependency closures; T52 rejects contradictory preconditions | No recursive assumption-cycle and all-path divergence proof corpus |
-| F07 false UNSAT, empty output, timeout | T51 checks false UNSAT against a replayed counterexample, empty output, timeout, and persistent solver quarantine | Quarantine persistence is local to the configured checkout; the protected independent job is not configured |
-| F08 sorry, unapproved, native, and changed-name axioms | T19 and T52 reject indirect axioms, sorry, `native_decide`, and a foreign namespaced `propext` | Full dependency provenance across imported compiled environments is not verified |
-| F09 stale JSON, unknown states, duplicate keys, truncation | T20 checks invalid JSON, duplicate JSON object keys, duplicate/missing suite rows, and unknown status strings | Stale success is not exercised through every consumer; interrupted source/report pairs are not tested across the full publication boundary |
-| F10 post-check source/dependency mutation and mixed runs | T18 checks source, environment, and checker invalidation; T20 checks repository and log digests | No protected promotion step rechecks exact bytes and approval immediately before verified-build publication |
-| F11 CLI/LSP/CI status divergence | CLI and LSP use the shared isolated source-report check and status diagnostics; evidence replay uses the same consumer check. Tests cover shared exit mapping, UTF-16 diagnostic positions, external `.rbvs` lookup, and discarding old in-flight results | Code actions open review evidence rather than generate an edit; the full editor/protected-job suite is incomplete, so T38 stays unsupported |
-| F12 always-true/always-false checker mutants | T54 runs positive and negative controls against the real adjudicator and verifies always-zero and always-one decision mutants fail one side | Mutations are isolated decision lambdas, not a rebuilt protected checker binary; the full fault corpus is absent |
+| ID | Injected fault | Observed control |
+| --- | --- | --- |
+| F01 | `withdraw` adds instead of subtracting | CRuby computes 130 for 100/30; Core reports `REFUTED` for the fixed contract |
+| F02 | Producer exit inventory loses an early return | Independent Prism inventory reports `EXIT_INVENTORY_MISMATCH` and the missing return key |
+| F03 | Duplicate, missing, or unregistered obligations/targets | Independent source checker reports duplicate, coverage, and target-set mismatches |
+| F04 | Contract or same-named theorem is changed | Independent source checking rejects claim mismatch and a replacement theorem claiming `True` |
+| F05 | Boolean translation is changed; nil and false are conflated; big integer is truncated | K correspondence produces concrete source/IR differences; `2^100 + 1` differs from a 64-bit truncation control |
+| F06 | Dependency assumptions are cyclic or contradictory; no obligation provides an entry witness | Dependency closure reports a cycle, rejects external assumptions, and CLI does not accept empty obligations |
+| F07 | Solver returns false UNSAT, empty stdout, or timeout | Concrete contradiction reports `UNKNOWN` with `SMT_DOMAIN_CONTRADICTS_WITNESS`; malformed output and timeout remain `UNKNOWN` |
+| F08 | Unapproved axiom, native evaluation axiom, foreign same-name axiom, or changed proof artifact | Lean/audit controls reject the axiom paths and the tampered artifact digest |
+| F09 | Stale checker digest, duplicate obligations/keys, duplicate JSON keys, or truncated output | Evidence checker and JSON parser reject stale or malformed inputs |
+| F10 | Source changes after hashing or evidence from another source is mixed in | Source digest validation and build-manifest comparison reject promotion inputs |
+| F11 | `CONDITIONAL`, `STALE`, `UNKNOWN`, or `SMT_VALID` is presented to consumers | CLI adjudication remains nonzero; shared consumer diagnostics remain warnings |
+| F12 | Checker is always true or always false | Positive identity/withdraw/TenantIsolation controls and a refuted withdraw mutant are checked together |
 
-## RV41 consistency
+Run the fixed corpus with explicit local tools:
 
-Final proof replay requires the schema 3 run ID, policy/input manifest, expected and checked keys, independently recomputed goal digest, environment and checker digests, artifact-linked proof references, replay result, TCB, reason codes, and obligation metadata. It compares these fields with a fresh isolated checker process. The current Core report does not produce a final `PROVED` envelope, so this gate intentionally rejects it.
+```powershell
+$env:RUBYVOW_Z3 = 'C:\path\to\z3.exe'
+$env:RUBYVOW_LEAN = 'C:\path\to\lean.exe'
+& 'C:\path\to\ruby.exe' -Ilib test/soundness/mutation_corpus_test.rb
+```
 
-Acceptance reports are written with an exclusive lock and same-directory rename. This protects the acceptance snapshot from partial writes and concurrent writers. The `build --verified` command remains unsupported, so no verified artifact is published by this implementation.
+The corpus summary intentionally reports `protected_replay_complete: false` and `general_soundness_theorem_replayed: false`. These tests are finite fault-injection controls, not a replay of the protected K soundness theorem. F05's fixed-width case and F06's divergence case have finite controls but are not yet independently proved across the full source semantics. F10 does not yet exercise a live dependency-gem replacement or concurrent promotion race; F11 does not yet run the real LSP and CI consumer processes. T54 remains guarded until those end-to-end controls and a genuine independent protected replay are available.

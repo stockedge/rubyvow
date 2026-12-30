@@ -57,7 +57,8 @@ module RubyVow
         path = File.join(store, entry, "package.json")
         next unless File.file?(path)
         manifest = JSON.parse(File.read(path), allow_duplicate_key: false)
-        { "package_id" => manifest["package_id"], "gem" => manifest["gem"], "version_range" => manifest.dig("gem", "version_range"),
+        { "package_id" => manifest["package_id"], "family" => manifest["family"], "gem" => manifest["gem"],
+          "version_range" => manifest.dig("gem", "version_range"), "dependencies" => manifest["dependencies"],
           "trusted" => false, "verification_scope" => manifest["verification_scope"] }
       end
       { "schema" => 1, "status" => "TESTED", "packages" => packages }
@@ -81,7 +82,8 @@ module RubyVow
           validate_manifest!(manifest, package_dir, stored: true)
           expected_id = "#{manifest.dig('gem', 'name')}-#{manifest.dig('gem', 'version')}"
           raise ArgumentError, "package identity does not match directory" unless entry == expected_id && manifest["package_id"] == expected_id
-          { "package_id" => manifest.fetch("package_id"), "status" => "TESTED", "trusted" => false,
+          { "package_id" => manifest.fetch("package_id"), "family" => manifest["family"],
+            "status" => "TESTED", "trusted" => false,
             "verified" => false, "scope" => "file integrity and declared metadata only" }
         rescue StandardError => error
           { "package_id" => entry, "status" => "ERROR", "trusted" => false,
@@ -102,6 +104,19 @@ module RubyVow
       version = Gem::Version.new(gem.fetch("version"))
       requirement = Gem::Requirement.new(*gem.fetch("version_range").split(",").map(&:strip))
       raise ArgumentError, "gem version is outside declared range" unless requirement.satisfied_by?(version)
+      raise ArgumentError, "gem platform is required" unless gem["platform"].is_a?(String) && !gem["platform"].empty?
+      dependencies = manifest.fetch("dependencies")
+      raise ArgumentError, "dependencies must be a list" unless dependencies.is_a?(Array)
+      normalized_dependencies = dependencies.map do |dependency|
+        unless dependency.is_a?(Hash) && dependency["name"].is_a?(String) && dependency["requirement"].is_a?(String) && dependency["type"] == "runtime"
+          raise ArgumentError, "runtime dependency name, requirement and type are required"
+        end
+        Gem::Dependency.new(dependency.fetch("name"), dependency.fetch("requirement"), :runtime)
+      end.sort_by { |dependency| [dependency.name, dependency.requirement.to_s] }
+      if dependencies.map { |dependency| [dependency.fetch("name"), dependency.fetch("requirement"), dependency.fetch("type")] } !=
+          normalized_dependencies.map { |dependency| [dependency.name, dependency.requirement.to_s, dependency.type.to_s] }
+        raise ArgumentError, "runtime dependencies must be sorted and unique"
+      end
       raise ArgumentError, "trust cannot be approved by package installation" if manifest["trusted"] == true || manifest["approved"] == true
       raise ArgumentError, "verification_scope must be a nonempty string list" unless manifest["verification_scope"].is_a?(Array) && manifest["verification_scope"].all? { |item| item.is_a?(String) && !item.empty? }
       raise ArgumentError, "provenance is required" unless manifest["provenance"].is_a?(Hash) && !manifest["provenance"].empty?
@@ -120,6 +135,11 @@ module RubyVow
         if field == "artifact" && File.extname(path) == ".gem"
           spec = Gem::Package.new(path).spec
           raise ArgumentError, "gem artifact identity differs from manifest" unless spec.name == gem.fetch("name") && spec.version == version
+          raise ArgumentError, "gem artifact platform differs from manifest" unless spec.platform.to_s == gem.fetch("platform")
+          actual_dependencies = spec.runtime_dependencies.map do |dependency|
+            { "name" => dependency.name, "requirement" => dependency.requirement.to_s, "type" => dependency.type.to_s }
+          end.sort_by { |dependency| [dependency.fetch("name"), dependency.fetch("requirement")] }
+          raise ArgumentError, "gem runtime dependencies differ from manifest" unless actual_dependencies == dependencies
         end
       end
       true

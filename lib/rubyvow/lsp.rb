@@ -5,6 +5,7 @@ require "tmpdir"
 require "uri"
 require "pathname"
 require "thread"
+require "digest"
 require_relative "core"
 require_relative "cli"
 require_relative "consumers"
@@ -61,9 +62,14 @@ module RubyVow
         when "textDocument/codeAction"
           document = @documents[params.dig("textDocument", "uri")]
           return [] unless document
-          [{ "title" => "Review possible contract fix with RubyVow evidence",
+          uri = params.dig("textDocument", "uri")
+          actions = []
+          repair = syntax_repair_action(uri, document)
+          actions << repair if repair
+          actions << { "title" => "Review contract evidence and counterexample",
              "kind" => "quickfix", "command" => { "title" => "Inspect RubyVow evidence and counterexample",
-               "command" => "rubyvow.inspectEvidence", "arguments" => [params.dig("textDocument", "uri")] } }]
+               "command" => "rubyvow.inspectEvidence", "arguments" => [uri] } }
+          actions
         when "workspace/executeCommand"
           return nil unless params["command"] == "rubyvow.inspectEvidence"
           document = @documents[Array(params["arguments"]).first]
@@ -122,6 +128,7 @@ module RubyVow
           if @versions[uri] == version.to_i
             @documents[uri] = { text: text, version: version, status: status, message: message,
                                 report: RubyVow::Consumers.stringify(report),
+                                diagnostics: diagnostics,
                                 inspection: JSON.pretty_generate(RubyVow::Consumers.stringify(report)) }
             true
           else
@@ -130,6 +137,65 @@ module RubyVow
         end
         return nil unless current
         { "method" => "textDocument/publishDiagnostics", "params" => { "uri" => uri, "diagnostics" => diagnostics } }
+      end
+
+      # Offer only a narrow syntax repair that is regenerated and rechecked
+      # against the current buffer. Semantic counterexamples remain review
+      # evidence and never produce a guessed program edit.
+      def syntax_repair_action(uri, document)
+        diagnostic = Array(document[:diagnostics]).find do |item|
+          item["code"].to_s == "RUBY_SYNTAX" && item.dig("range", "start")
+        end
+        return nil unless diagnostic
+        start = diagnostic.dig("range", "start")
+        line_index = start.fetch("line").to_i
+        character = start.fetch("character").to_i
+        lines = document.fetch(:text).lines
+        line = lines[line_index]
+        return nil unless line
+        byte_index = self.class.byte_index_for_utf16(line.chomp, character)
+        line_content = line.chomp
+        return nil unless line_content.byteslice(byte_index, 1) == ")"
+        absolute_byte_index = lines.take(line_index).sum(&:bytesize) + byte_index
+        old_text = document.fetch(:text)
+        candidate = old_text.byteslice(0, absolute_byte_index) + old_text.byteslice(absolute_byte_index + 1..).to_s
+        checked = recheck_buffer(uri, candidate)
+        return nil unless checked
+        {
+          "title" => "Remove unmatched closing parenthesis (rechecked)",
+          "kind" => "quickfix",
+          "edit" => { "documentChanges" => [{
+            "textDocument" => { "uri" => uri, "version" => document.fetch(:version).to_i },
+            "edits" => [{
+              "range" => { "start" => { "line" => line_index, "character" => character },
+                           "end" => { "line" => line_index, "character" => character + 1 } },
+              "newText" => ""
+            }]
+          }] },
+          "data" => { "rechecked" => true, "syntax_errors_remaining" => 0,
+                      "source_digest" => Digest::SHA256.hexdigest(old_text),
+                      "candidate_digest" => Digest::SHA256.hexdigest(candidate),
+                      "recheck_status" => checked.fetch("status") }
+        }
+      end
+
+      def recheck_buffer(uri, text)
+        report = nil
+        Dir.mktmpdir("rubyvow-lsp-fix") do |directory|
+          name = File.basename(URI(uri).path.to_s)
+          name = "buffer.rbv" unless name.match?(/\.(?:rb|rbv)\z/)
+          path = File.join(directory, name)
+          File.binwrite(path, text)
+          report = @analyzer.call(path, text)
+        end
+        return nil unless report.is_a?(Hash)
+        normalized = RubyVow::Consumers.stringify(report)
+        errors = Array(normalized["errors"])
+        return nil if errors.any? { |error| error.is_a?(Hash) && error["code"].to_s == "RUBY_SYNTAX" }
+        return nil if defined?(Prism) && !Prism.parse(text).success?
+        { "status" => normalized["status"].to_s }
+      rescue StandardError
+        nil
       end
 
       def definition(params)
@@ -239,8 +305,11 @@ module RubyVow
         break unless header
         next unless header.downcase.start_with?("content-length:")
         length = Integer(header.split(":", 2).last.strip, 10)
+        raise ArgumentError, "invalid Content-Length" if length.negative?
         input.gets until (line = input.gets) && line.strip.empty?
-        request = JSON.parse(input.read(length))
+        body = input.read(length)
+        raise ArgumentError, "truncated JSON-RPC frame" unless body && body.bytesize == length
+        request = JSON.parse(body)
         begin
           result = server.handle(request.fetch("method"), request["params"] || {})
           if result == :exit_success || result == :exit_failure

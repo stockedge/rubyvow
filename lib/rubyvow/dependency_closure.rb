@@ -12,7 +12,8 @@ module RubyVow
     DIGEST = /\A[0-9a-f]{64}\z/.freeze
     module_function
 
-    def check(report:, manifest:, repository_root: File.expand_path('../..', __dir__))
+    def check(report:, manifest:, repository_root: File.expand_path('../..', __dir__),
+              trusted_checker_digest: ENV['RUBYVOW_TRUSTED_CHECKER_DIGEST'])
       doc = stringify(report)
       lock = stringify(manifest)
       return rejected('DEPENDENCY_INPUT_INVALID', 'report and manifest must be objects') unless doc.is_a?(Hash) && lock.is_a?(Hash)
@@ -21,8 +22,15 @@ module RubyVow
 
       report_state = report_state(doc)
       return report_state if report_state
+      return unknown('TRUSTED_CHECKER_APPROVAL_MISSING', 'verified build requires a checker digest supplied by protected build configuration') unless trusted_checker_digest.to_s.match?(DIGEST)
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'report checker digest differs from protected build approval') unless doc['checker_digest'] == trusted_checker_digest
       manifest_error = validate_manifest(doc, lock, repository_root)
       return manifest_error if manifest_error
+      source_paths = normalize_sources(lock['source_manifest'], File.realpath(repository_root))
+      return unknown('INDEPENDENT_REPLAY_SCOPE_UNSUPPORTED', 'positive release replay currently requires one source file per report') unless source_paths.length == 1
+      require_relative 'evidence_checker'
+      source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
+      return unknown('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
 
       obligations = doc['obligations']
       ids = obligations.map { |item| item['id'] }
@@ -87,6 +95,7 @@ module RubyVow
     end
 
     def report_state(doc)
+      return rejected('REPORT_SCHEMA_UNSUPPORTED', 'checker report must use schema 3') unless doc['schema'] == 3
       return unknown('REPORT_NOT_PROVED', "checker report status is #{doc['status'].inspect}") unless doc['status'] == 'PROVED'
       return unknown('REPORT_INCOMPLETE', 'checker report is not complete') unless doc['complete'] == true
       return unknown('CHECKER_NOT_INDEPENDENT', 'checker report lacks independent checker provenance') unless doc['independent_checker'] == true

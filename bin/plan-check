@@ -1,0 +1,28 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require "optparse"
+require_relative "../lib/rubyvow/ledger"
+
+root = File.expand_path("..", __dir__)
+format = "text"
+OptionParser.new do |options|
+  options.on("--root PATH") { |value| root = File.expand_path(value) }
+  options.on("--format FORMAT", %w[text json]) { |value| format = value }
+end.parse!(ARGV)
+
+begin
+  result = RubyVow::Ledger.validate_repository(root: root)
+  if format == "json"
+    puts(JSON.generate(result))
+  else
+    counts = result.fetch("state_counts").select { |_state, count| count.positive? }.map { |state, count| "#{state}=#{count}" }.join(" ")
+    puts("PLAN_VALID target=#{result.fetch('target')} items=#{result.fetch('items')} #{counts}")
+  end
+  exit 0
+rescue StandardError => error
+  result = { "status" => "ERROR", "code" => "PLAN_INVALID", "message" => error.message }
+  puts(format == "json" ? JSON.generate(result) : "PLAN_INVALID: #{error.message}")
+  exit 2
+end

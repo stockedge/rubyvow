@@ -78,6 +78,9 @@ module RubyVow
                                    end
                      raise ParseError, 'if without an else path is unsupported' unless alternative
                      [:ite, condition, consequent, alternative]
+                   when Prism::LocalVariableWriteNode
+                     value = expression(node.value)
+                     result ? [:let, node.name.to_s, value, result] : [:expr, value]
                    when Prism::UnlessNode
                      condition = expression(node.predicate)
                      consequent = lower_sequence(node.statements, result)
@@ -106,6 +109,10 @@ module RubyVow
         raise ParseError, 'method has no normal result' unless node
         case node[0]
         when :expr then node[1].public_send(language)
+        when :let
+          value = node[2].public_send(language)
+          body = emit(node[3], language)
+          language == :smt ? "(let ((#{node[1]} #{value})) #{body})" : "(let #{node[1]} := #{value}; #{body})"
         when :ite
           cond = node[1].public_send(language)
           yes = emit(node[2], language)
@@ -117,6 +124,9 @@ module RubyVow
       def evaluate_ir(node, env)
         case node[0]
         when :expr then node[1].evaluate(env)
+        when :let
+          value = node[2].evaluate(env)
+          evaluate_ir(node[3], env.merge(node[1] => value))
         when :ite then node[1].evaluate(env) ? evaluate_ir(node[2], env) : evaluate_ir(node[3], env)
         end
       end

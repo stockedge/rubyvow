@@ -104,4 +104,42 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'UNKNOWN', exception[:status], exception.inspect
     assert_includes exception.dig(:errors).map { |error| error[:code] }, 'K_UNSUPPORTED'
   end
+
+  def test_k_value_and_exit_semantics_preservation_theorem_replays_in_lean
+    path = File.expand_path('../../lean/RubyVow/KSemantics.lean', __dir__)
+    source = File.read(path)
+    result = RubyVow::Verification::Lean.new.check(source)
+    assert result[:valid], result[:output]
+    assert_includes result[:output], "'eval_preserved' depends on axioms:"
+    assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+
+    crlf = "import Std\r\nset_option autoImplicit false\r\ntheorem crlf_kernel_check : (1 : Int) = 1 := by rfl\r\n"
+    crlf_result = RubyVow::Verification::Lean.new.check(crlf)
+    assert crlf_result[:valid], crlf_result[:output]
+
+    injected = source + "\naxiom unauthorized_exit : True\ntheorem uses_unauthorized_exit : True := by exact unauthorized_exit\n"
+    rejected = RubyVow::Verification::Lean.new.check(injected)
+    refute rejected[:valid]
+    assert_match(/unapproved theorem axioms: unauthorized_exit/, rejected[:output])
+  end
+
+  def test_local_binding_is_source_lowered_and_a_body_only_mutation_has_a_replayed_witness
+    source = <<~RUBY
+      class Rule
+        def self.bound(x)
+          amount = x + 1
+          amount * 2
+        end
+      end
+    RUBY
+    result = K.new.check(source, target: 'Rule.bound')
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    mutant = K.new.check(source, target: 'Rule.bound', ir_override: '(x + 2) * 2')
+    assert_equal 'REFUTED', mutant[:status], mutant.inspect
+    assert_equal(-3, mutant.dig(:obligations, 0, :counterexample, 'x'))
+    assert_equal(-4, mutant.dig(:obligations, 0, :counterexample, 'source_result'))
+    assert_equal(-2, mutant.dig(:obligations, 0, :counterexample, 'ir_result'))
+  end
 end

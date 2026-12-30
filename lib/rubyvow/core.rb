@@ -38,7 +38,7 @@ module RubyVow
     end
 
     def checker_digest
-      files = %w[core.rb ../evidence_checker.rb ../evidence.rb ../cli.rb dependency_closure.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb ir/relational.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb analysis/services.rb analysis/source_effects.rb analysis/ownership.rb verification/checker.rb verification/loop_checker.rb verification/state_checker.rb verification/termination.rb verification/guarantees.rb verification/stack_model.rb verification/lean.rb verification/z3.rb verification/quarantine.rb verification/process_runner.rb]
+      files = %w[core.rb ../evidence_checker.rb ../evidence.rb ../cli.rb dependency_closure.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb ir/relational.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb analysis/services.rb analysis/source_effects.rb analysis/ownership.rb verification/checker.rb verification/loop_checker.rb verification/state_checker.rb verification/termination.rb verification/guarantees.rb verification/stack_model.rb verification/k_correspondence.rb verification/lean.rb verification/z3.rb verification/quarantine.rb verification/process_runner.rb ../../lean/RubyVow/KSemantics.lean]
       root = File.expand_path(__dir__)
       material = files.map do |rel|
         path = File.join(root, rel)
@@ -58,7 +58,7 @@ module RubyVow
       Digest::SHA256.hexdigest(JSON.generate({ ruby: RUBY_VERSION, prism: Prism::VERSION, settings: settings }))
     end
 
-    def check(path, source_path: nil)
+    def check(path, source_path: nil, replay_candidate: false)
       source = File.binread(path)
       input = Frontend::Source.new(path, source, source_path: source_path).parse
       state_class_source = File.extname(path) == '.rbv' && source.match?(/^\s*verified\s+class\s+/)
@@ -68,7 +68,11 @@ module RubyVow
         implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
         source_parts << [File.expand_path(implementation), File.binread(implementation)] if File.file?(implementation)
       end
-      digest = Digest::SHA256.hexdigest(source_parts.map { |name, bytes| "#{name}\0#{Digest::SHA256.hexdigest(bytes)}" }.join("\n"))
+      digest = if source_parts.length == 1
+                 Digest::SHA256.hexdigest(source_parts.first.last)
+               else
+                 Digest::SHA256.hexdigest(source_parts.map { |name, bytes| "#{name}\0#{Digest::SHA256.hexdigest(bytes)}" }.join("\n"))
+               end
       obligations = []
       source_errors = if state_class_source
                         input.errors.reject { |e| e[:code] == 'UNSUPPORTED_BODY' }
@@ -126,7 +130,7 @@ module RubyVow
         'targets' => obligations.map { |o| o[:id].to_s.sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '') }.uniq.sort,
         'goals' => obligations.map { |o| { 'id' => o[:id], 'claim' => o[:claim] } }.sort_by { |o| o['id'].to_s }
       }
-      {
+      report = {
         schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}")[0, 24],
         target: input.methods.map { |m| m[:target] } + (state_result&.dig(:target) || []) + (loop_result ? ['sum'] : []), policy_digest: digest,
         enum_declarations: (input.enums || {}).transform_values { |declaration| { variants: declaration.variants, digest: declaration.digest } },
@@ -141,6 +145,22 @@ module RubyVow
         checker_digest: checker_digest, tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'],
         replay_result: 'not_applicable'
       }
+      if replay_candidate && File.extname(path) == '.rbv' && !state_result && !loop_result && errors.empty? &&
+          status == 'SMT_VALID' && !obligations.empty? && obligations.all? { |item| item[:status] == 'SMT_VALID' && item.dig(:evidence, :lean_valid) == true }
+        begin
+          require_relative 'evidence_checker'
+          independent_result = EvidenceChecker.verify_isolated(path, report)
+        rescue StandardError => error
+          independent_result = { valid: false, errors: ["INDEPENDENT_CHECKER_ERROR:#{error.class}:#{error.message}"] }
+        end
+        report[:candidate_replay] = {
+          status: independent_result[:valid] ? 'CANDIDATE_REPLAYED' : 'CANDIDATE_REJECTED',
+          valid: independent_result[:valid] == true,
+          checker_digest: Digest::SHA256.file(File.expand_path('evidence_checker.rb', __dir__)).hexdigest,
+          errors: Array(independent_result[:errors])
+        }
+      end
+      report
     rescue Errno::ENOENT => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('INPUT_NOT_FOUND', e.message, nil, nil)], reason_codes: ['INPUT_NOT_FOUND'] }
     rescue StandardError => e

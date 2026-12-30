@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "source_policy": "Exact versioned artifacts are fetched from https://rubygems.org/downloads/<filename> and checked against the SHA-256 values below before use",
+  "families": [
+    {
+      "family": "active_record",
+      "name": "activerecord",
+      "version": "8.0.5.2",
+      "platform": "ruby",
+      "artifact": "activerecord-8.0.5.2.gem",
+      "sha256": "f2abc9288493a2ca9617a2287c229daad425d2eeb74f44027a8cdb3b46055d14",
+      "dependencies": [
+        { "name": "activemodel", "requirement": "= 8.0.5.2", "type": "runtime" },
+        { "name": "activesupport", "requirement": "= 8.0.5.2", "type": "runtime" },
+        { "name": "timeout", "requirement": ">= 0.4.0", "type": "runtime" }
+      ]
+    },
+    {
+      "family": "authorization",
+      "name": "pundit",
+      "version": "2.5.2",
+      "platform": "ruby",
+      "artifact": "pundit-2.5.2.gem",
+      "sha256": "e374152baa24f90b630428293faf4b4c5468fc3cc010165f7d8fcb44ce108bbd",
+      "dependencies": [
+        { "name": "activesupport", "requirement": ">= 3.0.0", "type": "runtime" }
+      ]
+    },
+    {
+      "family": "job",
+      "name": "sidekiq",
+      "version": "8.1.8",
+      "platform": "ruby",
+      "artifact": "sidekiq-8.1.8.gem",
+      "sha256": "27cde03db00d3b683b75225733a37f9b6537ef8067e7b377e216e553d21f9104",
+      "dependencies": [
+        { "name": "connection_pool", "requirement": ">= 3.0.0", "type": "runtime" },
+        { "name": "json", "requirement": ">= 2.16.0", "type": "runtime" },
+        { "name": "logger", "requirement": ">= 1.7.0", "type": "runtime" },
+        { "name": "rack", "requirement": ">= 3.2.0", "type": "runtime" },
+        { "name": "redis-client", "requirement": ">= 0.29.0", "type": "runtime" }
+      ]
+    },
+    {
+      "family": "native_extension",
+      "name": "pg",
+      "version": "1.6.2",
+      "platform": "x64-mingw-ucrt",
+      "artifact": "pg-1.6.2-x64-mingw-ucrt.gem",
+      "sha256": "6952fb74f2289630da5bf2d5454d51195d40862675c5017db02b1c0ac9e92e09",
+      "dependencies": []
+    }
+  ]
+}
