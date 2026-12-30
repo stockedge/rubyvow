@@ -11,6 +11,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
 
   def test_distinct_nominal_ids_cannot_be_substituted
     report = check(<<~RBV)
+      # rubyvow: 1
       newtype TenantId = Positive
       newtype UserId = Positive
       type Positive = Integer where self > 0
@@ -25,6 +26,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
     assert_includes report[:reason_codes], 'TYPE_MISMATCH'
 
     raw_to_nominal = check(<<~RBV)
+      # rubyvow: 1
       type Positive = Integer where self > 0
       newtype TenantId = Positive
       class T22Ids
@@ -38,6 +40,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
     assert_includes raw_to_nominal[:reason_codes], 'TYPE_MISMATCH'
 
     nominal_to_raw = check(<<~RBV)
+      # rubyvow: 1
       type Positive = Integer where self > 0
       newtype TenantId = Positive
       class T22Ids
@@ -53,6 +56,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
 
   def test_unchecked_nullable_value_is_rejected_but_nil_guard_narrows
     report = check(<<~RBV)
+      # rubyvow: 1
       class T22Nullable
         verified def self.identity(value: Integer?) -> Integer
           ensures result == value
@@ -69,6 +73,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
     assert_equal 'Integer?', RubyVow::Analysis::Types.narrow_nullable('Integer?', variable: 'value', predicate: 'other.nil?', branch: :then)
 
     narrowed = check(<<~RBV)
+      # rubyvow: 1
       class T22NullableGuard
         verified def self.identity(value: Integer?) -> Integer
           requires value != nil
@@ -83,6 +88,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
 
   def test_positive_newtype_and_refinement_constraints_are_in_the_solver_domain
     report = check(<<~RBV)
+      # rubyvow: 1
       type Positive = Integer where self > 0
       newtype TenantId = Positive
       class T22Positive
@@ -101,6 +107,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
 
   def test_contradictory_user_clause_conflicts_with_refined_parameter_domain
     report = check(<<~RBV)
+      # rubyvow: 1
       type Positive = Integer where self > 0
       class T22Refinement
         verified def self.copy(value: Positive) -> Positive
@@ -116,6 +123,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
 
   def test_cyclic_and_unknown_aliases_fail_without_recursive_type_resolution
     cycle = check(<<~RBV)
+      # rubyvow: 1
       type First = Second
       type Second = First
       class T22Cycle
@@ -129,6 +137,7 @@ class T22NominalNullableRefinementTest < Minitest::Test
     assert_includes cycle[:reason_codes], 'CYCLIC_TYPE'
 
     unknown = check(<<~RBV)
+      # rubyvow: 1
       type Local = MissingType
       class T22Unknown
         verified def self.id(value: Local) -> Local

@@ -10,6 +10,7 @@ class T18EvidenceInvalidationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t18") do |dir|
       path = File.join(dir, "policy.rbv")
       original = <<~RUBY
+        # rubyvow: 1
         class Policy
           verified def self.value(x: Integer) -> Integer
             pure
@@ -46,6 +47,7 @@ class T18EvidenceInvalidationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t18-config") do |dir|
       path = File.join(dir, "policy.rbv")
       File.write(path, <<~RUBY)
+        # rubyvow: 1
         class Policy
           verified def self.value(x: Integer) -> Integer
             pure
@@ -69,7 +71,7 @@ class T18EvidenceInvalidationTest < Minitest::Test
   def test_runtime_prepend_changes_checker_digest
     Dir.mktmpdir("rubyvow-t18-prepend") do |dir|
       path = File.join(dir, "policy.rbv")
-      File.write(path, "class Policy; verified def self.value(x: Integer) -> Integer; ensures result == x; x; end; end\n")
+      File.write(path, "# rubyvow: 1\nclass Policy; verified def self.value(x: Integer) -> Integer; ensures result == x; x; end; end\n")
       report = valid_report(path)
       injected = Module.new { define_method(:check) { |_path, **_opts| { status: "PROVED" } } }
       RubyVow::Core.singleton_class.prepend(injected)
@@ -83,6 +85,7 @@ class T18EvidenceInvalidationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t18-reload") do |dir|
       path = File.join(dir, "policy.rbv")
       File.write(path, <<~RUBY)
+        # rubyvow: 1
         class Policy
           verified def self.value(x: Integer) -> Integer
             pure

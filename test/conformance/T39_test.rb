@@ -90,6 +90,7 @@ class T39InstalledCLITest < Minitest::Test
 
         source = File.join(root, "proof-input.rbv")
         File.write(source, <<~RBV)
+          # rubyvow: 1
           class ProofInput
             verified def self.call(x: Integer) -> Integer
               ensures result == x
@@ -148,6 +149,7 @@ class T39InstalledCLITest < Minitest::Test
         before = File.join(root, "before.rbv")
         after = File.join(root, "after.rbv")
         File.write(before, <<~RBV)
+          # rubyvow: 1
           class ReportExample
             verified def self.call(x: Integer) -> Integer
               ensures result == x
@@ -245,11 +247,29 @@ class T39InstalledCLITest < Minitest::Test
         source = File.join(root, "sample.rb")
         File.write(source, "class Sample; def self.call(x); x + 1; end; end\n")
 
-        [["init"], ["build"]].each do |arguments|
+        [["init"]].each do |arguments|
           stdout, stderr, process = invoke.call(*arguments, "--format", "json")
           assert_equal 3, process.exitstatus, "#{arguments.first}: #{stderr} #{stdout}"
           assert_equal "UNSUPPORTED", JSON.parse(stdout).fetch("status")
         end
+
+        built_root = File.join(root, "built")
+        build_out, build_error, build_process = invoke.call("build", source, "--output", built_root, "--format", "json")
+        assert_equal 0, build_process.exitstatus, build_error
+        build_report = JSON.parse(build_out)
+        assert_equal "BUILT", build_report.fetch("status")
+        assert_equal "class Sample; def self.call(x); x + 1; end; end\n", File.read(File.join(built_root, "sample.rb"))
+        assert File.file?(File.join(built_root, "rubyvow-map.json"))
+
+        extension = File.join(root, "extension.rbv")
+        File.write(extension, "# rubyvow: 1\nclass Extension\n  verified def self.call(x: Integer) -> Integer\n    ensures result == x\n    x\n  end\nend\n")
+        extension_output = File.join(root, "extension-built")
+        extension_stdout, extension_stderr, extension_process = invoke.call("build", extension,
+          "--output", extension_output, "--format", "json")
+        assert_equal 0, extension_process.exitstatus, extension_stderr
+        assert_equal "BUILT", JSON.parse(extension_stdout).fetch("status")
+        assert_equal "class Extension\n  def self.call(x:)\n    x\n  end\nend\n",
+          File.read(File.join(extension_output, "extension.rb"))
 
         %w[check verify prove infer report assumptions].each do |command|
           stdout, stderr, process = invoke.call(command, source, "--format", "json")
@@ -278,6 +298,7 @@ class T39InstalledCLITest < Minitest::Test
         old_contract = File.join(root, "old-contract.rbv")
         new_contract = File.join(root, "new-contract.rbv")
         File.write(old_contract, <<~RBV)
+          # rubyvow: 1
           class DiffExample
             verified def self.call(x: Integer) -> Integer
               ensures result == x

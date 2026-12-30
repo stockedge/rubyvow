@@ -72,6 +72,7 @@ class T47StackSequenceModelTest < Minitest::Test
 
   def stack_source
     <<~RBV
+      # rubyvow: 1
       verified class Stack[T]
         @items: Array[T]
         model items -> Seq[T] = snapshot(@items)
@@ -94,6 +95,7 @@ class T47StackSequenceModelTest < Minitest::Test
 
   def linked_stack_source
     <<~RBV
+      # rubyvow: 1
       verified class LinkedStack[T]
         @head: Node[T]?
         model items -> Seq[T] = reverse(traverse(@head))

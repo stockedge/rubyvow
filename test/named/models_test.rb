@@ -13,6 +13,7 @@ class NamedModelsTest < Minitest::Test
 
   def test_linked_push_mutation_is_rejected_with_the_model_contract_unchanged
     source = <<~RBV
+      # rubyvow: 1
       verified class LinkedStack[T]
         @head: Node[T]?
         model items -> Seq[T] = reverse(traverse(@head))

@@ -76,6 +76,7 @@ class T16SpecDiffTest < Minitest::Test
   def source(claim, requires: nil)
     requirement = requires ? "          requires #{requires}\n" : ""
     <<~RUBY
+      # rubyvow: 1
       class Example
         verified def self.value(x: Integer) -> Integer
           pure

@@ -1,3 +1,4 @@
+# rubyvow: 1
 class AccountMath
   verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
     pure

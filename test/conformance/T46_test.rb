@@ -12,7 +12,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
 
   def test_blocked_progress_is_unknown_and_unconstrained_recursion_is_refuted
     blocked = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46Blocked
         total def self.wait_for_signal(n: Integer) -> Integer
           requires n >= 0
@@ -27,7 +27,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_includes termination[:reason_codes], 'BLOCKING_PROGRESS_UNPROVEN'
 
     recursive = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46Recursive
         total def self.loop(n: Integer) -> Integer
           requires n >= 0
@@ -45,7 +45,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
 
   def test_finite_primitive_totality_has_a_kernel_checked_ir_proof_and_source_bound_exit_witness
     report = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46Finite
         total def self.increment(value: Integer) -> Integer
           requires value >= 0
@@ -71,7 +71,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
 
   def test_finite_totality_never_accepts_empty_precondition_domain_or_unbounded_call
     contradictory = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46EmptyDomain
         total def self.increment(value: Integer) -> Integer
           requires value > 0 && value < 0
@@ -87,7 +87,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_includes termination[:reason_codes], 'CONTRADICTORY_PRECONDITION'
 
     external = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46ExternalCall
         total def self.wait(value: Integer) -> Integer
           requires value >= 0
@@ -104,7 +104,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
 
   def test_normal_and_exception_guarantees_are_separate_and_no_raise_is_enforced
     exception = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46Exception
         verified def self.reject(value: Integer) -> Integer
           fails ArgumentError
@@ -121,7 +121,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal 'TESTED', exception_witness[:status]
 
     no_raise = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46NoRaise
         verified def self.increment(value: Integer) -> Integer
           no_raise
@@ -135,7 +135,7 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal 'CONDITIONAL', no_raise[:obligations].find { |item| item[:id].end_with?(':no_raise') }[:status]
 
     violation = check(<<~RBV)
-# rubyvow: 1
+      # rubyvow: 1
       class T46NoRaiseViolation
         verified def self.fail(value: Integer) -> Integer
           no_raise

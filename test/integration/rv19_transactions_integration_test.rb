@@ -54,19 +54,26 @@ class T31RailsTransactionsTest < Minitest::Test
     abort "commit callback order mismatch" unless $t31_events == [["after_commit", "committed"]] &&
       $t31_history == ["transaction:begin", "transaction:body_end", "after_commit:committed"]
 
+    exception_observation = nil
     begin
-      LedgerEntry.transaction do
+      RubyVow::Rails::ActiveRecordTrace.capture do
         LedgerEntry.create!(name: "exception-rollback")
         $t31_io << "sent-before-exception-rollback"
         raise "ordinary failure"
       end
     rescue RuntimeError => error
       abort "wrong ordinary exception" unless error.message == "ordinary failure"
+      exception_observation = error.instance_variable_get(:@rubyvow_transaction_observation)
     end
-    LedgerEntry.transaction do
+    abort "exception rollback observation missing" unless exception_observation
+    abort "attempted write disappeared from exception rollback trace" if exception_observation.writes.empty?
+    abort "exception rollback was not observed" unless exception_observation.transactions.any? { |sql| sql.include?("ROLLBACK") }
+    _, explicit_observation = RubyVow::Rails::ActiveRecordTrace.capture do
       LedgerEntry.create!(name: "explicit-rollback")
       raise ActiveRecord::Rollback
     end
+    abort "attempted write disappeared from explicit rollback trace" if explicit_observation.writes.empty?
+    abort "explicit rollback was not observed" unless explicit_observation.transactions.any? { |sql| sql.include?("ROLLBACK") }
     abort "rolled back rows persisted" unless LedgerEntry.where(name: ["exception-rollback", "explicit-rollback"]).count == 0
     abort "after_commit fired for rollback" unless $t31_events == [["after_commit", "committed"]]
     abort "external IO was magically rolled back" unless $t31_io == ["sent-before-commit", "sent-before-exception-rollback"]

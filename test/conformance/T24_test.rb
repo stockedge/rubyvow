@@ -11,6 +11,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
 
   def test_specfun_expands_into_a_source_based_normal_exit_obligation
     report = check(<<~RBV)
+      # rubyvow: 1
       specfun remaining(balance: Integer, amount: Integer) -> Integer
         balance - amount
       end
@@ -29,6 +30,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
 
   def test_exception_exit_checks_old_and_ensures_on_and_replays_violation
     valid = check(<<~RBV)
+      # rubyvow: 1
       class T24Exception
         verified def self.reject(balance: Integer) -> Integer
           fails ArgumentError
@@ -41,6 +43,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
     assert_equal 'SMT_VALID', valid[:obligations].first[:status]
 
     invalid = check(<<~RBV)
+      # rubyvow: 1
       class T24Exception
         verified def self.reject(balance: Integer) -> Integer
           fails ArgumentError
@@ -55,6 +58,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
 
   def test_exception_type_and_missing_ensures_on_are_rejected_at_input
     mismatch = check(<<~RBV)
+      # rubyvow: 1
       class T24Boundary
         verified def self.reject(balance: Integer) -> Integer
           fails ArgumentError
@@ -67,6 +71,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
     assert_includes mismatch[:reason_codes], 'UNDECLARED_EXCEPTION'
 
     missing = check(<<~RBV)
+      # rubyvow: 1
       class T24Boundary
         verified def self.reject(balance: Integer) -> Integer
           fails ArgumentError, TypeError

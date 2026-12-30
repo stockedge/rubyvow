@@ -14,6 +14,7 @@ class NamedLanguage11TypeTest < Minitest::Test
 
   def test_nullable_value_without_a_guard_is_rejected_at_the_source_boundary
     source = <<~RBV
+      # rubyvow: 1
       class NamedLanguage11
         verified def self.increment(value: Integer?) -> Integer
           ensures result == value + 1
@@ -28,6 +29,7 @@ class NamedLanguage11TypeTest < Minitest::Test
 
   def test_nested_contract_and_return_branch_arithmetic_keep_nullable_unsafety
     nested_contract = <<~RBV
+      # rubyvow: 1
       class NamedLanguage11Contract
         verified def self.increment(value: Integer?) -> Integer
           ensures result == (value + 1) * 2
@@ -40,6 +42,7 @@ class NamedLanguage11TypeTest < Minitest::Test
     assert_includes contract_report[:reason_codes], "NULLABLE_NOT_NARROWED"
 
     return_branch = <<~RBV
+      # rubyvow: 1
       class NamedLanguage11Branch
         verified def self.increment(value: Integer?) -> Integer
           ensures result >= 0
@@ -52,6 +55,7 @@ class NamedLanguage11TypeTest < Minitest::Test
     assert_includes branch_report[:reason_codes], "NULLABLE_NOT_NARROWED"
 
     local_alias = <<~RBV
+      # rubyvow: 1
       class NamedLanguage11Local
         verified def self.increment(value: Integer?) -> Integer
           ensures result >= 0
@@ -67,6 +71,7 @@ class NamedLanguage11TypeTest < Minitest::Test
 
   def test_explicit_non_nil_precondition_narrows_before_nested_arithmetic
     source = <<~RBV
+      # rubyvow: 1
       class NamedLanguage11Guarded
         verified def self.increment(value: Integer?) -> Integer
           requires value != nil

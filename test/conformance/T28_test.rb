@@ -29,6 +29,7 @@ class T28ScalarStateTest < Minitest::Test
 
   def test_core_rejects_a_mixed_state_file_instead_of_omitting_another_method
     source = withdraw_source.sub(/\nend\s*\z/, "\n" + <<~RBV.chomp)
+      # rubyvow: 1
       verified def unsafe(amount: Integer) -> Integer
         ensures result == amount + 100
         amount
@@ -116,6 +117,7 @@ class T28ScalarStateTest < Minitest::Test
 
   def withdraw_source
     <<~RBV
+      # rubyvow: 1
       verified class Account
         @balance: Integer
         @reserve: Integer
@@ -134,6 +136,7 @@ class T28ScalarStateTest < Minitest::Test
 
   def exception_source
     <<~RBV
+      # rubyvow: 1
       verified class Account
         @balance: Integer
         invariant @balance >= 0

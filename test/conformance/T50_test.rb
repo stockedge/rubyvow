@@ -8,6 +8,7 @@ require_relative "../../lib/rubyvow/cli"
 
 class T50IndependentCoverageFaultInjectionTest < Minitest::Test
   SOURCE = <<~RBV.freeze
+    # rubyvow: 1
     class T50Account
       verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
         pure

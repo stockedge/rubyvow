@@ -76,6 +76,7 @@ class T27LoopInvariantTest < Minitest::Test
 
   def loop_source
     <<~RBV
+      # rubyvow: 1
       total def sum(xs: Seq[Integer]) -> Integer
         pure
         ensures result == xs.sum

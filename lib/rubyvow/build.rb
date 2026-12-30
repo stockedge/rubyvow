@@ -1,0 +1,268 @@
+# frozen_string_literal: true
+
+require "json"
+require "digest"
+require "fileutils"
+require "pathname"
+require "prism"
+require_relative "frontend/source"
+
+module RubyVow
+  module Build
+    module_function
+
+    def build(inputs:, output:)
+      raise ArgumentError, "build needs at least one source file" if inputs.empty?
+      destination = File.expand_path(output)
+      raise ArgumentError, "build output already exists" if File.exist?(destination) || File.symlink?(destination)
+      parent = File.dirname(destination)
+      raise ArgumentError, "build output parent must exist" unless File.directory?(parent)
+
+      records = inputs.map { |path| input_record(path) }
+      paths = records.map { |entry| entry.fetch(:relative_output) }
+      raise ArgumentError, "build output paths collide" unless paths.uniq.length == paths.length
+      raise ArgumentError, "build output path collides with rubyvow-map.json" if paths.include?("rubyvow-map.json")
+      raise ArgumentError, "build output collides with an input" if records.any? { |entry| File.expand_path(entry.fetch(:relative_output), destination) == entry.fetch(:source_path) }
+      declared = Hash.new { |hash, name| hash[name] = [] }
+      records.each do |entry|
+        bytes, = erase(entry.fetch(:source_path), entry.fetch(:bytes), entry.fetch(:relative_output))
+        parsed = Prism.parse(bytes)
+        class_names(parsed.value).each { |name| declared[name] << entry.fetch(:source_label) }
+      end
+      duplicate = declared.find { |_name, sources| sources.uniq.length > 1 }
+      raise ArgumentError, "constant #{duplicate.first} would be loaded from multiple inputs" if duplicate
+
+      stage = "#{destination}.stage-#{Process.pid}-#{Thread.current.object_id}"
+      raise ArgumentError, "build stage already exists" if File.exist?(stage)
+      FileUtils.mkdir(stage)
+      begin
+        maps = []
+        records.sort_by { |entry| entry.fetch(:relative_output) }.each do |entry|
+          bytes, line_map, diagnostics = erase(entry.fetch(:source_path), entry.fetch(:bytes), entry.fetch(:relative_output))
+          target = File.join(stage, entry.fetch(:relative_output))
+          FileUtils.mkdir_p(File.dirname(target))
+          File.binwrite(target, bytes)
+          maps << { "source" => entry.fetch(:source_label), "source_digest" => entry.fetch(:digest),
+                    "output" => entry.fetch(:relative_output), "output_digest" => Digest::SHA256.hexdigest(bytes),
+                    "line_map" => line_map, "diagnostics" => diagnostics }
+        end
+        map_path = File.join(stage, "rubyvow-map.json")
+        File.binwrite(map_path, JSON.pretty_generate({ "schema" => 1, "files" => maps }) + "\n")
+        File.rename(stage, destination)
+      rescue StandardError
+        FileUtils.rm_rf(stage) if File.exist?(stage)
+        raise
+      end
+      { schema: 1, status: "BUILT", command: "build", output: destination,
+        files: records.length, map: File.join(destination, "rubyvow-map.json"), verified: false }
+    end
+
+    def input_record(path)
+      source_path = File.realpath(path)
+      raise ArgumentError, "build input is not a regular file" unless File.file?(source_path)
+      bytes = File.binread(source_path)
+      extension = File.extname(source_path)
+      raise ArgumentError, "build accepts .rb or .rbv sources" unless %w[.rb .rbv].include?(extension)
+      relative = File.basename(source_path).sub(/\.rbv\z/, ".rb")
+      { source_path: source_path, source_label: File.basename(source_path), bytes: bytes,
+        digest: Digest::SHA256.hexdigest(bytes), relative_output: relative }
+    end
+
+    def erase(path, bytes, output_path)
+      extension = File.extname(path)
+      return [bytes, identity_line_map(bytes), location_diagnostic(bytes)] if extension == ".rb"
+      source = bytes.dup.force_encoding(Encoding::UTF_8)
+      raise ArgumentError, "#{File.basename(path)} is not valid UTF-8" unless source.valid_encoding?
+
+      marker_line = marker_line(source)
+      unless marker_line
+        parsed = Prism.parse(source)
+        unless parsed.success?
+          frontend = Frontend::Source.new(path, source).parse
+          first = frontend.errors.first
+          detail = first ? "#{first[:code]} at #{first[:line]}:#{first[:column]}: #{first[:message]}" : parsed.errors.first.message
+          raise ArgumentError, detail
+        end
+        return [bytes, identity_line_map(bytes), location_diagnostic(source)]
+      end
+
+      lines = source.lines
+      token_by_line = Prism.lex(source).value.map(&:first).group_by { |token| token.location.start_line }
+      scope_by_line = scope_context_by_line(lines.length, token_by_line)
+      remove = {}
+      replace = {}
+      diagnostics = []
+      lines.each_with_index do |line, zero_index|
+        line_number = zero_index + 1
+        if line.strip == "__END__"
+          break
+        end
+        if line_number == marker_line
+          remove[line_number] = true
+          next
+        end
+        tokens = Array(token_by_line[line_number]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+        first = tokens.first
+        next unless first && first.location.start_column == line.index(/\S/).to_i
+        scope = scope_by_line.fetch(line_number, [])
+        text = line.strip
+        if first.type == :IDENTIFIER && %w[verified total typed checked].include?(first.value)
+          match = text.match(/\A(verified|total|typed|checked)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?|\[\], ]+)\s*\z/)
+          class_match = text.match(/\Averified\s+class\s+([A-Z]\w*(?:::[A-Z]\w*)*)(?:\[[^\]]+\])?\s*\z/)
+          if match && match[1] == first.value
+            params = match[4].split(",").reject { |item| item.strip.empty? }.map do |item|
+              parameter = item.strip.match(/\A([a-z_]\w*)\s*:\s*.+\z/) or raise ArgumentError, "unsupported typed parameter at line #{line_number}"
+              "#{parameter[1]}:"
+            end
+            receiver = match[2] ? "self." : ""
+            newline = line.end_with?("\r\n") ? "\r\n" : "\n"
+            replace[line_number] = "#{line[0...line.index(/\S/)]}def #{receiver}#{match[3]}(#{params.join(', ')})#{newline}"
+            cursor = zero_index + 1
+            while cursor < lines.length && lines[cursor].strip != "end"
+              clause_text = lines[cursor].strip
+              if clause_text.empty? || clause_text.start_with?("#")
+                cursor += 1
+                next
+              end
+              clause_word = clause_text[/\A[a-z_]+/]
+              clause_tokens = Array(token_by_line[cursor + 1]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+              directive_shape = if %w[pure no_raise].include?(clause_word)
+                                  clause_tokens.length == 1
+                                else
+                                  clause_tokens.length > 1 && !%i[EQUAL LPAREN DOT].include?(clause_tokens[1].type)
+                                end
+              if %w[pure requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise proof needs reads writes modifies assume].include?(clause_word) &&
+                 clause_tokens.first&.type == :IDENTIFIER && clause_tokens.first.value == clause_word && directive_shape
+                remove[cursor + 1] = true
+                cursor += 1
+              else
+                # Extension clauses precede the Ruby body. Once executable Ruby
+                # starts, keyword-like identifiers belong to that body.
+                break
+              end
+            end
+            raise ArgumentError, "method at line #{line_number} has no closing end" if cursor >= lines.length
+          elsif class_match
+            newline = line.end_with?("\r\n") ? "\r\n" : "\n"
+            replace[line_number] = "#{line[0...line.index(/\S/)]}class #{class_match[1]}#{newline}"
+          else
+            raise ArgumentError, "unsupported RubyVow declaration at line #{line_number}"
+          end
+        elsif class_scope?(scope) && first.type == :INSTANCE_VARIABLE && text.match?(/\A@[a-z_]\w*\s*:\s*[A-Z]\w*(?:\[[^\]]+\])?\??\s*\z/)
+          remove[line_number] = true
+        elsif class_scope?(scope) && first.type == :IDENTIFIER && %w[invariant model].include?(first.value) &&
+              text.match?(/\A(?:invariant\s+.+|model\s+[a-z_]\w*\s*->\s*.+?\s*=\s*.+)\z/)
+          remove[line_number] = true
+        elsif scope.empty? && declaration_line?(first.value, text)
+          remove[line_number] = true
+        end
+      end
+
+      diagnostics.concat(location_diagnostic(source))
+      output_lines = []
+      line_map = []
+      lines.each_with_index do |line, index|
+        number = index + 1
+        next if remove[number]
+        rendered = replace.fetch(number, line)
+        output_lines << rendered
+        line_map << { "generated_line" => output_lines.length, "source_line" => number }
+      end
+      output = output_lines.join
+      parsed_output = Prism.parse(output)
+      unless parsed_output.success?
+        first = parsed_output.errors.first
+        raise ArgumentError, "erased output is not valid Ruby at #{first.location.start_line}:#{first.location.start_column}: #{first.message}"
+      end
+      [output, line_map, diagnostics]
+    end
+
+    def marker_line(source)
+      lines = source.lines
+      index = 0
+      index += 1 if lines[index]&.start_with?("#!")
+      while index < lines.length && lines[index].match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+        index += 1
+      end
+      lines[index]&.match?(/\A[ \t]*# rubyvow: 1[ \t]*(?:\r?\n)?\z/) ? index + 1 : nil
+    end
+
+    def declaration_line?(token_value, text)
+      case token_value
+      when "type", "newtype" then text.match?(/\A(?:type|newtype)\s+[A-Z]\w*\s*=/)
+      when "record" then text.match?(/\Arecord\s+[A-Z]\w*\s*\(/)
+      when "exception" then text.match?(/\Aexception\s+[A-Z]\w*(?:::[A-Z]\w*)*\s*\z/)
+      else false
+      end
+    end
+
+    def class_scope?(stack)
+      stack.any? { |scope| %i[class module].include?(scope) } && stack.all? { |scope| %i[class module].include?(scope) }
+    end
+
+    def scope_context_by_line(line_count, tokens_by_line)
+      stack = []
+      scopes = {}
+      (1..line_count).each do |line_number|
+        tokens = Array(tokens_by_line[line_number]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+        scopes[line_number] = stack.dup
+        first = tokens.first
+        control_block = tokens.any? { |token| %i[KEYWORD_IF KEYWORD_UNLESS KEYWORD_CASE KEYWORD_BEGIN KEYWORD_WHILE KEYWORD_UNTIL KEYWORD_FOR].include?(token.type) }
+        tokens.each do |token|
+          case token.type
+          when :KEYWORD_END then stack.pop unless stack.empty?
+          when :KEYWORD_CLASS then stack << :class
+          when :KEYWORD_MODULE then stack << :module
+          when :KEYWORD_DEF then stack << :def unless endless_method_header?(tokens)
+          when :KEYWORD_IF, :KEYWORD_UNLESS, :KEYWORD_CASE, :KEYWORD_BEGIN, :KEYWORD_WHILE, :KEYWORD_UNTIL, :KEYWORD_FOR
+            stack << :block if token.equal?(first)
+          when :KEYWORD_DO
+            stack << :block unless control_block
+          end
+        end
+      end
+      scopes
+    end
+
+    def endless_method_header?(tokens)
+      depth = 0
+      tokens.each do |token|
+        case token.type
+        when :LPAREN then depth += 1
+        when :RPAREN then depth -= 1 if depth.positive?
+        when :EQUAL then return true if depth.zero?
+        end
+      end
+      false
+    end
+
+    def class_names(root)
+      names = []
+      walk = lambda do |node|
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          path = node.is_a?(Prism::ClassNode) ? node.constant_path : node.constant_path
+          names << path.location.slice if path&.respond_to?(:location)
+        end
+        node.child_nodes.compact.each { |child| walk.call(child) } if node.respond_to?(:child_nodes)
+      end
+      walk.call(root)
+      names
+    end
+
+    def location_diagnostic(source)
+      tokens = Prism.lex(source).value.map(&:first)
+      if tokens.any? { |token| %w[__FILE__ __dir__].include?(token.value) && token.type.to_s.start_with?("KEYWORD") }
+        [{ "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__ or __dir__ may change in the generated output" }]
+      else
+        []
+      end
+    rescue StandardError
+      []
+    end
+
+    def identity_line_map(bytes)
+      count = bytes.split(/\r\n|\n|\r/, -1).length - (bytes.end_with?("\n", "\r") ? 1 : 0)
+      (1..count).map { |line| { "generated_line" => line, "source_line" => line } }
+    end
+  end
+end

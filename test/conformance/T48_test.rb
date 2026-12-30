@@ -209,6 +209,7 @@ class T48DependencyClosureTest < Minitest::Test
     Dir.mktmpdir('rubyvow-obligation-metadata-') do |directory|
       source = File.join(directory, 'policy.rbv')
       File.write(source, <<~RBV)
+        # rubyvow: 1
         class Rule
           verified def self.apply(x: Integer) -> Integer
             requires x >= 0

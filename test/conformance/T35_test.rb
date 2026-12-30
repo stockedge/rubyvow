@@ -257,6 +257,7 @@ class T35KCorrespondenceTest < Minitest::Test
     assert parsed.success?, parsed.errors.map(&:message).join('; ')
 
     source = <<~RBV
+      # rubyvow: 1
       class Rule
         verified def self.apply(x: Integer) -> Integer
           ensures result == x + 1
@@ -525,6 +526,7 @@ class T35KCorrespondenceTest < Minitest::Test
 
   def test_frontend_bound_record_and_exception_declarations_drive_k_lowering
     source = <<~RBV
+      # rubyvow: 1
       record Point(left: Integer, middle: Integer, right: Integer)
       exception RejectionError
       class Rule
@@ -641,6 +643,7 @@ class T35KCorrespondenceTest < Minitest::Test
 
   def test_core_report_carries_k_correspondence_for_the_verified_target
     source = <<~RBV
+      # rubyvow: 1
       class Rule
         verified def self.apply(x: Integer) -> Integer
           ensures result == x + 1
@@ -698,6 +701,7 @@ class T35KCorrespondenceTest < Minitest::Test
 
       record_path = File.join(directory, 'record_policy.rbv')
       File.write(record_path, <<~RBV)
+        # rubyvow: 1
         record Point(left: Integer, right: Integer)
         class Rule
           verified def self.project(x: Integer) -> Integer

@@ -38,6 +38,7 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
 
   def test_entry_witness_is_concrete_and_satisfies_all_requires
     with_source(<<~RBV) do |path|
+      # rubyvow: 1
       class T52Entry
         verified def self.identity(n: Integer) -> Integer
           pure
@@ -60,6 +61,7 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
 
   def test_contradictory_assumptions_are_rejected
     with_source(<<~RBV) do |path|
+      # rubyvow: 1
       class T52Contradiction
         verified def self.identity(n: Integer) -> Integer
           pure
@@ -78,6 +80,7 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
 
   def test_exception_exit_has_a_real_entry_witness_and_checked_external_post
     with_source(<<~RBV) do |path|
+      # rubyvow: 1
       class T52ExternalExit
         verified def self.fail_if_called(n: Integer) -> Integer
           pure

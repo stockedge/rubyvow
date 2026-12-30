@@ -416,6 +416,7 @@ class EndToEndInstalledGemTest < Minitest::Test
   def write_contract(root, name, claim)
     path = File.join(root, name)
     File.write(path, <<~RBV)
+      # rubyvow: 1
       class DiffExample
         verified def self.call(x: Integer) -> Integer
           ensures #{claim}
@@ -765,6 +766,7 @@ class EndToEndInstalledGemTest < Minitest::Test
   def run_gem_update_invalidation(gem_root, root, initial_install_receipt)
     source_path = File.join(root, "stale-evidence.rbv")
     File.write(source_path, <<~RBV)
+      # rubyvow: 1
       class Identity
         verified def self.value(x: Integer) -> Integer
           pure

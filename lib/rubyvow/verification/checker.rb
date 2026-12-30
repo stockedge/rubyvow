@@ -10,6 +10,7 @@ module RubyVow
       def run
         termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
         @termination_obligations = termination_obligations
+        @transaction_obligations = TransactionContract.new(@method, @source_digest).run
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
           return error_result('NO_RAISE_VIOLATION', 'no_raise method has an explicit exception exit') if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
@@ -20,7 +21,7 @@ module RubyVow
                 { code: code, message: obligation[:claim], line: @method[:body_line], column: 0 }
               end
             end
-            return { obligations: termination_obligations + exception_obligations, errors: exception_errors }
+            return { obligations: termination_obligations + exception_obligations + @transaction_obligations, errors: exception_errors }
           end
           return error_result('NO_NORMAL_EXIT', 'Normal postconditions cannot be proved when every path raises')
         end
@@ -110,7 +111,7 @@ module RubyVow
           }
         end
         no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
-        { obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []), errors: [] }
+        { obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []) + @transaction_obligations, errors: [] }
       rescue IR::ParseError => e
         result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
         result[:obligations] << { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
@@ -313,11 +314,11 @@ module RubyVow
       end
 
       def unknown_result(code, message)
-        { obligations: Array(@termination_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        { obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
       end
 
       def error_result(code, message)
-        { obligations: Array(@termination_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        { obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
       end
 
       def parse(text) = IR::Expression.new(text)

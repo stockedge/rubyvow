@@ -48,6 +48,7 @@ class T51SolverStatusAndConflictTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t51") do |dir|
       path = File.join(dir, "mutant.rbv")
       File.write(path, <<~RBV)
+        # rubyvow: 1
         class T51Mutant
           verified def self.increment(n: Integer) -> Integer
             pure

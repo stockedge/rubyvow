@@ -29,6 +29,20 @@ module RubyVow
         end
         return parse_comment_contracts(errors) if File.extname(path) == '.rb'
         return parse_sidecar_contracts(errors) if File.extname(path) == '.rbvs'
+        unless (marker_line = version_marker_line)
+          # An unmarked .rbv is ordinary Ruby. Never feed it to the extension
+          # parser: that could reinterpret a future Ruby keyword as RubyVow.
+          parsed = Prism.parse(source)
+          return Result.new([], []) if parsed.success?
+
+          if unmarked_extension_syntax?
+            return Result.new([], [{ code: 'RUBYVOW_VERSION_REQUIRED',
+              message: 'RubyVow extension syntax requires a leading # rubyvow: 1 marker',
+              line: extension_syntax_line || 1, column: 0 }])
+          end
+          return Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message,
+            line: e.location.start_line, column: e.location.start_column } })
+        end
         methods = []
         lines = source.lines
         @types = parse_type_declarations(lines, errors)
@@ -63,6 +77,45 @@ module RubyVow
       end
 
       private
+
+      # The version directive may follow a shebang and Ruby magic comments,
+      # but it must remain in the leading comment block. This keeps ordinary
+      # Ruby source opaque and makes the opt-in unambiguous.
+      def version_marker_line
+        lines = source.lines
+        index = 0
+        index += 1 if lines[index]&.start_with?('#!')
+        while index < lines.length && magic_comment?(lines[index])
+          index += 1
+        end
+        marker = lines[index]
+        return index + 1 if marker&.match?(/\A[ \t]*# rubyvow: 1[ \t]*(?:\r?\n)?\z/)
+        nil
+      end
+
+      def magic_comment?(line)
+        line.match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+      end
+
+      def unmarked_extension_syntax?
+        tokens = Prism.lex(source).value.map(&:first)
+        tokens.each_with_index.any? do |token, index|
+          next false unless token.type == :IDENTIFIER && %w[verified total typed checked].include?(token.value)
+          following = tokens[(index + 1)..].find { |candidate| !%i[IGNORED_NEWLINE COMMENT].include?(candidate.type) }
+          following&.type == :KEYWORD_DEF && following.location.start_line == token.location.start_line
+        end
+      rescue StandardError
+        false
+      end
+
+      def extension_syntax_line
+        token = Prism.lex(source).value.map(&:first).find do |candidate|
+          candidate.type == :IDENTIFIER && %w[verified total typed checked].include?(candidate.value)
+        end
+        token&.location&.start_line
+      rescue StandardError
+        nil
+      end
 
       def parse_type_declarations(lines, errors)
         types = {}
@@ -385,7 +438,7 @@ module RubyVow
           text = lines[i].strip
           if text == 'end'
             break
-          elsif (c = text.match(/\A(requires|ensures|decreases|fails)\s+(.+)\z/))
+          elsif (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases|fails)\s+(.+)\z/))
             clauses << { kind: c[1], text: c[2], line: i + 1 }
           elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
             clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: i + 1 }
@@ -404,7 +457,7 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures decreases fails ensures_on no_raise]
+        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
         return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' }

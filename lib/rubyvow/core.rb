@@ -13,6 +13,7 @@ require_relative 'ir/expression'
 require_relative 'verification/z3'
 require_relative 'verification/process_runner'
 require_relative 'verification/lean'
+require_relative 'verification/transaction_contract'
 require_relative 'verification/checker'
 require_relative 'verification/termination'
 require_relative 'verification/guarantees'
@@ -48,7 +49,8 @@ module RubyVow
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
-      lib/rubyvow/verification/checker.rb lib/rubyvow/verification/loop_checker.rb
+      lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
+      lib/rubyvow/verification/loop_checker.rb
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
       lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb

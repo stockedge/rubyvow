@@ -14,6 +14,7 @@ class NamedGuaranteesTest < Minitest::Test
 
   def test_no_raise_rejects_a_declared_exception_exit
     source = <<~RBV
+      # rubyvow: 1
       class NamedGuarantees
         verified def self.reject(value: Integer) -> Integer
           no_raise

@@ -17,7 +17,7 @@ class T38LspConsumerTest < Minitest::Test
     assert_equal true, initialized.dig("capabilities", "hoverProvider")
     assert_equal true, initialized.dig("capabilities", "definitionProvider")
     uri = "file:///tmp/日本語😀.rbv"
-    first = server.handle("textDocument/didOpen", "textDocument" => { "uri" => uri, "version" => 1, "text" => "# 日本語😀\nverified def f(x: Integer) -> Integer\n  ensures result == x\n  x\nend\n" })
+    first = server.handle("textDocument/didOpen", "textDocument" => { "uri" => uri, "version" => 1, "text" => "# rubyvow: 1\n# 日本語😀\nverified def f(x: Integer) -> Integer\n  ensures result == x\n  x\nend\n" })
     assert_equal uri, first.dig("params", "uri")
     state = first.dig("params", "diagnostics").first&.fetch("code", "PROVED") || "PROVED"
     assert_includes %w[PROVED SMT_VALID UNKNOWN], state
@@ -82,11 +82,11 @@ class T38LspConsumerTest < Minitest::Test
   def test_japanese_and_emoji_diagnostic_position_is_utf16
     server = RubyVow::LSP::Server.new
     uri = "file:///tmp/unicode.rbv"
-    source = "verified def f() -> Integer\n  ensures result == 1\n  日本語😀 x = )\nend\n"
+    source = "# rubyvow: 1\nverified def f() -> Integer\n  ensures result == 1\n  日本語😀 x = )\nend\n"
     result = server.handle("textDocument/didOpen", "textDocument" => { "uri" => uri, "version" => 1, "text" => source })
     syntax = result.dig("params", "diagnostics").find { |diagnostic| diagnostic["code"] == "RUBY_SYNTAX" }
     refute_nil syntax
-    assert_equal 2, syntax.dig("range", "start", "line")
+    assert_equal 3, syntax.dig("range", "start", "line")
     assert_equal 10, syntax.dig("range", "start", "character")
     assert_equal 11, syntax.dig("range", "end", "character")
   end
@@ -243,7 +243,7 @@ class T38LspConsumerTest < Minitest::Test
         repair_path = File.join(root, "repair.rb")
         File.write(contract_path, "module ExternalPolicy\n  def self.allowed?(user)\n    user\n  end\nend\n")
         source = "# 日本語😀\nExternalPolicy.allowed?(true)\n"
-        unicode_source = "verified def f() -> Integer\n  ensures result == 1\n  日本語😀 x = )\nend\n"
+        unicode_source = "# rubyvow: 1\nverified def f() -> Integer\n  ensures result == 1\n  日本語😀 x = )\nend\n"
         broken_source = "def repaired\n  value = 1)\n  value\nend\n"
         repaired_source = "def repaired\n  value = 1\n  value\nend\n"
         source_uri = file_uri(source_path)
@@ -296,7 +296,7 @@ class T38LspConsumerTest < Minitest::Test
         end.dig("params", "diagnostics")
         syntax = unicode_diagnostics.find { |diagnostic| diagnostic["code"] == "RUBY_SYNTAX" }
         refute_nil syntax
-        assert_equal 2, syntax.dig("range", "start", "line")
+        assert_equal 3, syntax.dig("range", "start", "line")
         assert_equal 10, syntax.dig("range", "start", "character")
         source_diagnostics = messages.select do |message|
           message["method"] == "textDocument/publishDiagnostics" && message.dig("params", "uri") == source_uri

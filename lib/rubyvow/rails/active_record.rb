@@ -50,6 +50,7 @@ module RubyVow
             [value, observation]
           rescue StandardError => error
             observation.exceptions << { "class" => error.class.name, "message" => error.message }
+            error.instance_variable_set(:@rubyvow_transaction_observation, observation)
             raise
           ensure
             ::ActiveSupport::Notifications.unsubscribe(subscription)

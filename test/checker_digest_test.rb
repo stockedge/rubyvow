@@ -89,14 +89,16 @@ class CheckerDigestTest < Minitest::Test
     end
   end
 
-  def test_prism_bridge_files_are_in_checker_receipts_and_invalidate_old_evidence
+  def test_semantic_checker_files_are_in_receipts_and_invalidate_old_evidence
     bridge_files = %w[
+      lib/rubyvow/verification/transaction_contract.rb
       lib/rubyvow/verification/prism_bridge.rb
       lean/RubyVow/PrismBridge.lean
     ]
     assert_equal bridge_files, bridge_files & RubyVow::Core::CHECKER_FILES
 
     source = <<~RBV
+      # rubyvow: 1
       class Rule
         verified def self.apply(x: Integer) -> Integer
           ensures result == x + 1

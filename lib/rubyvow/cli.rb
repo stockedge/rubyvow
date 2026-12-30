@@ -12,6 +12,7 @@ require_relative "consumers"
 require_relative "spec_packages"
 require_relative "analysis/property_cli"
 require_relative "analysis/offline_synthesis"
+require_relative "build"
 
 module RubyVow
   module CLI
@@ -124,7 +125,7 @@ module RubyVow
         end
       end
       if command == "build"
-        return build_verified(opts)
+        return opts[:verified] ? build_verified(opts) : build_plain(args, opts)
       end
       if command == "spec-diff"
         old_path, new_path = args.shift(2)
@@ -392,6 +393,25 @@ module RubyVow
       rescue StandardError => error
         emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
       end
+    end
+
+    def self.build_plain(args, opts)
+      unless opts[:output]
+        return emit({ schema: 1, status: "ERROR", command: "build",
+          errors: [{ code: "BUILD_ARGUMENTS", message: "build requires source paths and --output DIR" }] }, 2, opts[:format])
+      end
+      unless !args.empty? && args.all? { |path| File.file?(path) }
+        return emit({ schema: 1, status: "ERROR", command: "build",
+          errors: [{ code: "BUILD_INPUT_MISSING", message: "build requires existing .rb or .rbv source paths" }] }, 2, opts[:format])
+      end
+      report = RubyVow::Build.build(inputs: args, output: opts[:output])
+      emit(report, 0, opts[:format])
+    rescue ArgumentError => error
+      emit({ schema: 1, status: "ERROR", command: "build",
+        errors: [{ code: "BUILD_INPUT_INVALID", message: error.message }] }, 2, opts[:format])
+    rescue StandardError => error
+      emit({ schema: 1, status: "ERROR", command: "build",
+        errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
     end
 
     def self.stringify_keys(value)

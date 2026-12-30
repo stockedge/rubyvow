@@ -215,6 +215,7 @@ class T20EvidenceFormatTest < Minitest::Test
     Dir.mktmpdir("rubyvow-v41") do |dir|
       path = File.join(dir, "policy.rbv")
       File.write(path, <<~RBV)
+        # rubyvow: 1
         class V41Policy
           verified def self.value() -> Integer
             pure

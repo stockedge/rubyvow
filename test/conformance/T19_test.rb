@@ -66,6 +66,7 @@ class T19LeanEvidenceTest < Minitest::Test
     dir = Dir.mktmpdir("rubyvow-t19")
     path = File.join(dir, "policy.rbv")
     File.write(path, <<~RUBY)
+      # rubyvow: 1
       class Policy
         verified def self.value(x: Integer) -> Integer
           pure
