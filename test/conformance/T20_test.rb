@@ -89,6 +89,23 @@ class T20EvidenceFormatTest < Minitest::Test
     assert_nil result[:status]
   end
 
+  def test_replay_failure_diagnostics_keep_only_relative_test_location
+    result = RubyVow::Evidence.sanitized_failure_diagnostics(
+      failed: 1,
+      output: "1) Failure:\nT39#test_issue [C:/Users/private-user/work/rubyvow/test/conformance/T39_test.rb:42]:\nsecret assertion value\n"
+    )
+
+    assert_equal [{ "kind" => "failure", "file" => "test/conformance/T39_test.rb", "line" => 42 }], result
+    refute_includes JSON.generate(result), "private-user"
+    refute_includes JSON.generate(result), "secret assertion value"
+  end
+
+  def test_replay_failure_diagnostics_have_a_safe_fallback
+    result = RubyVow::Evidence.sanitized_failure_diagnostics(failed: 1, output: "failure contains secrets")
+
+    assert_equal [{ "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }], result
+  end
+
   def test_empty_target_is_an_input_error
     Dir.mktmpdir("rubyvow-t20-empty") do |dir|
       path = File.join(dir, "ordinary.rb")

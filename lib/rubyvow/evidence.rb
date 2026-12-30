@@ -87,7 +87,8 @@ module RubyVow
               saved_failed: saved["failed"], rerun_failed: actual[:failed],
               saved_skipped: saved["skipped"], rerun_skipped: actual[:skipped],
               saved_test_manifest_digest: saved["test_manifest_digest"],
-              rerun_test_manifest_digest: actual[:test_manifest_digest]
+              rerun_test_manifest_digest: actual[:test_manifest_digest],
+              rerun_failure_diagnostics: sanitized_failure_diagnostics(actual)
             }
           end
         ensure
@@ -185,6 +186,32 @@ module RubyVow
     def self.fail_replay(code, message, replayed = [])
       puts(JSON.generate({ schema: 1, status: "REJECTED", replayed_suites: replayed, errors: [{ code: code, message: message }] }))
       3
+    end
+
+    # This is diagnostic-only data from the fresh suite process. Replay status
+    # and acceptance decisions never consume it. Keep only a failure kind and
+    # a repository-relative test file/line; omit raw assertion text, absolute
+    # paths, and process output that may contain secrets or host details.
+    def self.sanitized_failure_diagnostics(result)
+      return [] unless result[:failed].to_i.positive?
+
+      output = result[:output].to_s
+      diagnostics = output.scan(/^\s*\d+\)\s+(Failure|Error):\s*\n[^\n]*?\[([^\]\r\n]+):(\d+)\]:?/m).filter_map do |kind, raw_path, line|
+        normalized = raw_path.tr('\\', '/')
+        relative = normalized[/((?:\A|\/)test\/[A-Za-z0-9_.\/-]+\.rb)\z/, 1]
+        next unless relative
+        relative = relative.delete_prefix('/')
+        next if relative.split('/').include?('..')
+
+        { "kind" => kind.downcase, "file" => relative, "line" => Integer(line, 10) }
+      end
+      diagnostics.uniq.first(20).tap do |items|
+        if items.empty?
+          items << { "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }
+        end
+      end
+    rescue StandardError
+      [{ "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }]
     end
 
     def self.validate_execution_logs!(suites)
