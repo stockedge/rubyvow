@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "digest"
+require "rubyvow/core"
 require_relative "../../lib/rubyvow/verification/prism_bridge"
 
 class PrismBridgeTest < Minitest::Test
@@ -72,5 +73,118 @@ class PrismBridgeTest < Minitest::Test
     result = RubyVow::Verification::PrismBridge.check_rows(duplicate)
     assert_equal "REJECTED", result.fetch(:status)
     assert_equal "PRISM_NODE_CERTIFICATE_INVALID", result.dig(:errors, 0, :code)
+  end
+
+  def test_terminal_assignment_is_lowered_to_its_result_expression
+    source = <<~RUBY
+      class AssignCase
+        def self.run(x)
+          record = x + 1
+        end
+      end
+    RUBY
+    output = <<~RUBY
+      class AssignCase
+        def self.run(x)
+          x + 1
+        end
+      end
+    RUBY
+    target = { class_name: "AssignCase", method_name: "run", singleton: true, parameters: ["x"] }
+    rows = RubyVow::Verification::PrismBridge.rows_for(
+      RubyVow::Verification::PrismBridge.selected_body(source, target))
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: source, emitted_ruby: output, emitted_target: target,
+      translation_node_certificate: rows)
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_early_return_is_replayed_as_a_branch_outcome
+    source = <<~RUBY
+      class ReturnCase
+        def self.run(x)
+          if x > 0
+            return x
+          end
+          0
+        end
+      end
+    RUBY
+    output = <<~RUBY
+      class ReturnCase
+        def self.run(x)
+          if x > 0
+            x
+          else
+            0
+          end
+        end
+      end
+    RUBY
+    target = { class_name: "ReturnCase", method_name: "run", singleton: true, parameters: ["x"] }
+    rows = RubyVow::Verification::PrismBridge.rows_for(
+      RubyVow::Verification::PrismBridge.selected_body(source, target))
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: source, emitted_ruby: output, emitted_target: target,
+      translation_node_certificate: rows)
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_static_helper_is_inlined_with_a_fresh_typed_binding
+    source = <<~RUBY
+      class InlineCase
+        def self.helper(value)
+          value + 1
+        end
+        def self.run(x)
+          helper(x) * 2
+        end
+      end
+    RUBY
+    report = RubyVow::Verification::KCorrespondence.new.check(source, target: "InlineCase.run")
+    assert_equal "CONDITIONAL", report.fetch(:status), report.inspect
+    evidence = report.dig(:obligations, 0, :evidence)
+    target = evidence.fetch(:emitted_target)
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: evidence.fetch(:translation_source_ruby),
+      emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
+      translation_node_certificate: evidence.fetch(:translation_node_certificate))
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_declared_static_raise_is_part_of_the_typed_tree
+    source = <<~RUBY
+      class RaiseCase
+        def self.run(x)
+          raise DeclaredError
+        end
+      end
+    RUBY
+    target = { class_name: "RaiseCase", method_name: "run", singleton: true, parameters: ["x"] }
+    rows = RubyVow::Verification::PrismBridge.rows_for(
+      RubyVow::Verification::PrismBridge.selected_body(source, target), declared_exceptions: ["DeclaredError"])
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: source, emitted_ruby: source, emitted_target: target,
+      translation_node_certificate: rows, declared_exceptions: ["DeclaredError"])
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_declared_data_record_projection_is_reconstructed_as_pair_and_projection
+    source = <<~RUBY
+      Point = Data.define(:left, :right)
+      class RecordCase
+        def self.project(x)
+          Point.new(x, x + 1).right
+        end
+      end
+    RUBY
+    target = { class_name: "RecordCase", method_name: "project", singleton: true, parameters: ["x"] }
+    declarations = { "Point" => %w[left right] }
+    selected = RubyVow::Verification::PrismBridge.selected_body(source, target)
+    rows = RubyVow::Verification::PrismBridge.rows_for(selected, record_declarations: declarations)
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: source, emitted_ruby: source, emitted_target: target,
+      translation_node_certificate: rows, record_declarations: declarations)
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 end

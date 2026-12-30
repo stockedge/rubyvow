@@ -27,7 +27,7 @@ module RubyVow
       DIGEST = /\A[0-9a-f]{64}\z/.freeze
       module_function
 
-      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, timeout_seconds: 90)
+      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, record_declarations: {}, declared_exceptions: [], timeout_seconds: 90)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
@@ -38,12 +38,17 @@ module RubyVow
           return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'target metadata parameters differ from reparsed source') unless source_tree[1] == expected_parameters
         end
         return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'source and generated target parameters differ') unless source_tree[1] == output_tree[1]
-        source_rows = rows_for(source_tree)
-        output_rows = rows_for(output_tree)
+        validate_record_runtime!(source_ruby, generated_ruby, record_declarations)
+        source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions)
+        output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions)
+        source_view = normalize_prism_body(source_tree[0], context: source_context, terminal: true)
+        output_view = normalize_prism_body(output_tree[0], context: output_context, terminal: true)
+        source_rows = rows_for_view(source_view)
+        output_rows = rows_for_view(output_view)
         return rejected('PRISM_NODE_TREE_MISMATCH', 'independently reparsed source and generated Ruby node trees differ') unless source_rows == output_rows
         normalized = normalize_rows(rows)
         return rejected('PRISM_NODE_CERTIFICATE_MISMATCH', 'producer node certificate differs from independently reparsed Prism nodes') unless normalized == source_rows
-        check_trees(normalize_prism_body(source_tree[0]), normalize_prism_body(output_tree[0]), normalized,
+        check_trees(source_view, output_view, normalized,
           source_ruby: source_ruby, generated_ruby: generated_ruby, timeout_seconds: timeout_seconds)
       rescue ArgumentError, KeyError, TypeError => error
         rejected('PRISM_NODE_CERTIFICATE_INVALID', error.message)
@@ -102,7 +107,7 @@ module RubyVow
           when 'boolean' then "BridgeExpr.boolean #{row['payload']}"
           when 'nil' then 'BridgeExpr.nil'
           when 'variable' then "BridgeExpr.variable #{lean_string(row['payload'])}"
-          when 'sequence' then "BridgeExpr.sequence \"_sequence\" #{child.fetch(0)} #{child.fetch(1)}"
+          when 'sequence' then "BridgeExpr.sequence #{lean_string(row['payload'])} #{child.fetch(0)} #{child.fetch(1)}"
           when 'add', 'subtract', 'multiply', 'equal', 'not_equal', 'less', 'less_equal', 'greater', 'greater_equal', 'and_then', 'or_else', 'pair'
             ctor = { 'not_equal' => 'notEqual', 'less_equal' => 'lessEqual', 'greater_equal' => 'greaterEqual', 'and_then' => 'andThen', 'or_else' => 'orElse' }.fetch(tag, tag)
             "BridgeExpr.#{ctor} #{child.fetch(0)} #{child.fetch(1)}"
@@ -125,7 +130,7 @@ module RubyVow
         when 'boolean' then "BridgeExpr.boolean #{view.fetch(:payload)}"
         when 'nil' then 'BridgeExpr.nil'
         when 'variable' then "BridgeExpr.variable #{lean_string(view.fetch(:payload))}"
-        when 'sequence' then "BridgeExpr.sequence \"_sequence\" #{children.fetch(0)} #{children.fetch(1)}"
+        when 'sequence' then "BridgeExpr.sequence #{lean_string(view.fetch(:payload))} #{children.fetch(0)} #{children.fetch(1)}"
         when 'add', 'subtract', 'multiply', 'equal', 'not_equal', 'less', 'less_equal', 'greater', 'greater_equal', 'and_then', 'or_else', 'pair'
           ctor = { 'not_equal' => 'notEqual', 'less_equal' => 'lessEqual', 'greater_equal' => 'greaterEqual', 'and_then' => 'andThen', 'or_else' => 'orElse' }.fetch(tag, tag)
           "BridgeExpr.#{ctor} #{children.fetch(0)} #{children.fetch(1)}"
@@ -214,12 +219,37 @@ module RubyVow
         end
         raise ArgumentError, "target singleton method #{target} is missing" unless method
         params = Array(method.parameters&.requireds).map { |param| param.name.to_s }
-        [method.body, params]
+        [method.body, params, class_node, bytes]
       end
 
-      def rows_for(selected)
+      def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [])
+        methods = find_nodes(class_node&.body).select do |node|
+          node.type == :def_node && node.receiver&.type == :self_node
+        end.to_h { |method| [method.name.to_s, method] }
+        records = record_declarations.to_h { |name, fields| [name.to_s, Array(fields).map(&:to_s)] }
+        exceptions = Array(declared_exceptions).map(&:to_s)
+        { methods: methods, bindings: {}, stack: [], inline_count: 0, source: source.to_s, records: records, declared_exceptions: exceptions }
+      end
+
+      def validate_record_runtime!(source, generated, declarations)
+        declarations = stringify(declarations || {})
+        return true if declarations.empty?
+        raise ArgumentError, 'record declarations must map names to ordered field arrays' unless
+          declarations.is_a?(Hash) && declarations.all? { |name, fields| name.match?(/\A[A-Z]\w*\z/) && fields.is_a?(Array) && fields.all? { |field| field.match?(/\A[a-z_]\w*\z/) } }
+        expected = declarations.map { |name, fields| "#{name} = Data.define(#{fields.map { |field| ":#{field}" }.join(', ')})" }
+        [source.to_s, generated.to_s].each do |bytes|
+          raise ArgumentError, 'canonical record runtime is not bound to source and emitted artifact bytes' unless bytes.lines.first(expected.length).map(&:strip) == expected
+        end
+        true
+      end
+
+      def rows_for(selected, record_declarations: {}, declared_exceptions: [])
         body, = selected
-        semantic = normalize_prism_body(body)
+        semantic = normalize_prism_body(body, context: normalization_context(selected[2], selected[3], record_declarations: record_declarations, declared_exceptions: declared_exceptions), terminal: true)
+        rows_for_view(semantic)
+      end
+
+      def rows_for_view(semantic)
         output = []
         walk = lambda do |node, path|
           children = node.fetch(:children)
@@ -234,69 +264,158 @@ module RubyVow
         output
       end
 
-      def normalize_prism_body(node)
+      def normalize_prism_body(node, context: nil, terminal: false)
         raise ArgumentError, 'method body is empty' unless node
         if node.type == :parentheses_node
-          return normalize_prism_body(node.body)
+          return normalize_prism_body(node.body, context: context, terminal: terminal)
+        elsif node.type == :begin_node
+          return normalize_prism_body(node.statements, context: context, terminal: terminal)
         elsif node.type == :statements_node
           statements = node.body.compact
           raise ArgumentError, 'method body is empty' if statements.empty?
-          return normalize_prism_body(statements.first) if statements.length == 1
-          return view('sequence', '', statements.map { |item| normalize_prism_body(item) })
+          return normalize_statements(statements, context: context, terminal: terminal)
         end
         case node.type
         when :integer_node then view('integer', node.value.to_s, [])
         when :true_node then view('boolean', 'true', [])
         when :false_node then view('boolean', 'false', [])
         when :nil_node then view('nil', 'nil', [])
-        when :local_variable_read_node then view('variable', node.name.to_s, [])
-        when :local_variable_write_node then view('bind', node.name.to_s, [normalize_prism_body(node.value)])
-        when :and_node then view('and_then', '&&', [normalize_prism_body(node.left), normalize_prism_body(node.right)])
-        when :or_node then view('or_else', '||', [normalize_prism_body(node.left), normalize_prism_body(node.right)])
+        when :local_variable_read_node
+          name = context&.dig(:bindings, node.name.to_s) || node.name.to_s
+          view('variable', name, [])
+        when :local_variable_write_node then view('bind', node.name.to_s, [normalize_prism_body(node.value, context: context)])
+        when :and_node then view('and_then', '&&', [normalize_prism_body(node.left, context: context), normalize_prism_body(node.right, context: context)])
+        when :or_node then view('or_else', '||', [normalize_prism_body(node.left, context: context), normalize_prism_body(node.right, context: context)])
         when :if_node
-          yes = node.statements ? normalize_prism_body(node.statements) : view('nil', 'nil', [])
+          yes = node.statements ? normalize_prism_body(node.statements, context: context, terminal: true) : view('nil', 'nil', [])
           no = if node.subsequent
                  if node.subsequent.type == :else_node
-                   normalize_prism_body(node.subsequent.statements)
+                   normalize_prism_body(node.subsequent.statements, context: context, terminal: true)
                  else
-                   normalize_prism_body(node.subsequent)
+                   normalize_prism_body(node.subsequent, context: context, terminal: true)
                  end
                else
                  view('nil', 'nil', [])
                end
-          view('branch', 'if', [normalize_prism_body(node.predicate), yes, no])
+          view('branch', 'if', [normalize_prism_body(node.predicate, context: context), yes, no])
         when :return_node
           args = Array(node.arguments&.arguments)
-          return view('return', 'return', [view('nil', 'nil', [])]) if args.empty?
+          return view('nil', 'nil', []) if args.empty?
           raise ArgumentError, 'return with multiple values is outside K' unless args.length == 1
-          view('return', 'return', [normalize_prism_body(args.first)])
+          normalize_prism_body(args.first, context: context, terminal: true)
         when :call_node
-          normalize_call(node)
+          normalize_call(node, context: context)
         else
           raise ArgumentError, "unsupported Prism node #{node.type}"
         end
       end
 
-      def normalize_call(node)
+      def normalize_statements(statements, context:, terminal:)
+        return normalize_prism_body(statements.first, context: context, terminal: terminal) if statements.length == 1 && !statements.first.is_a?(Prism::LocalVariableWriteNode)
+        if statements.length == 1 && statements.first.is_a?(Prism::LocalVariableWriteNode) && terminal
+          return normalize_prism_body(statements.first.value, context: context, terminal: true)
+        end
+        first, *rest = statements
+        if first.is_a?(Prism::IfNode) && !rest.empty? && (returned?(first.statements) || returned?(first.subsequent))
+          yes = first.statements ? normalize_prism_body(first.statements, context: context, terminal: true) : view('nil', 'nil', [])
+          no = if first.subsequent
+                 normalize_prism_body(first.subsequent, context: context, terminal: true)
+               else
+                 normalize_statements(rest, context: context, terminal: true)
+               end
+          return view('branch', 'if', [normalize_prism_body(first.predicate, context: context), yes, no])
+        end
+        if first.is_a?(Prism::LocalVariableWriteNode)
+          name = first.name.to_s
+          body = normalize_statements(rest, context: context, terminal: terminal)
+          return view('sequence', name, [normalize_prism_body(first.value, context: context), body])
+        end
+        raise ArgumentError, 'non-assignment statement sequencing is outside the closed bridge'
+      end
+
+      def returned?(node)
+        return false unless node
+        return node.body.any? { |child| returned?(child) } if node.type == :statements_node
+        return true if node.type == :return_node
+        return returned?(node.statements) if node.type == :else_node
+        node.type == :if_node && (returned?(node.statements) || returned?(node.subsequent))
+      end
+
+      def normalize_call(node, context: nil)
         name = node.name.to_s
         args = Array(node.arguments&.arguments)
         if OPERATORS.key?(name) && node.receiver && args.length == 1
-          return view(OPERATORS.fetch(name), name, [normalize_prism_body(node.receiver), normalize_prism_body(args.first)])
+          return view(OPERATORS.fetch(name), name, [normalize_prism_body(node.receiver, context: context), normalize_prism_body(args.first, context: context)])
         end
         if name == '-@' && node.receiver && args.empty?
-          return view('negate', '-', [normalize_prism_body(node.receiver)])
+          return view('negate', '-', [normalize_prism_body(node.receiver, context: context)])
         end
         if name == '!' && node.receiver && args.empty?
-          return view('not', '!', [normalize_prism_body(node.receiver)])
+          return view('not', '!', [normalize_prism_body(node.receiver, context: context)])
         end
         if name == 'raise'
+          if args.length == 1 && %i[constant_read_node constant_path_node].include?(args.first.type)
+            exception_name = slice(context.fetch(:source), args.first.location)
+            raise ArgumentError, "raise uses undeclared exception #{exception_name}" unless context.fetch(:declared_exceptions).include?(exception_name)
+            return view('raise', exception_name, [])
+          end
           raise ArgumentError, 'dynamic raise is outside the closed bridge'
+        end
+        if node.receiver&.type == :constant_read_node && name == 'new' && context
+          record_name = node.receiver.name.to_s
+          fields = context[:records][record_name]
+          raise ArgumentError, "record constructor #{record_name} is not declared" unless fields
+          raise ArgumentError, "record constructor #{record_name} arity mismatch" unless args.length == fields.length
+          values = args.map { |arg| normalize_prism_body(arg, context: context) }
+          return encode_record_views(values)
+        end
+        if node.receiver && args.empty? && context
+          constructor = unwrap_node(node.receiver)
+          if constructor&.type == :call_node && constructor.name.to_s == 'new' && constructor.receiver&.type == :constant_read_node
+            record_name = constructor.receiver.name.to_s
+            fields = context[:records][record_name]
+            index = fields&.index(name)
+            if index
+              values = Array(constructor.arguments&.arguments).map { |arg| normalize_prism_body(arg, context: context) }
+              raise ArgumentError, "record constructor #{record_name} arity mismatch" unless values.length == fields.length
+              return project_record(encode_record_views(values), index)
+            end
+          end
+        end
+        if context && node.receiver.nil? && (helper = context[:methods][name])
+          raise ArgumentError, "recursive static helper call #{name} is outside the closed bridge" if context[:stack].include?(name)
+          params = Array(helper.parameters&.requireds).map { |param| param.name.to_s }
+          raise ArgumentError, "helper #{name} must have one argument" unless params.length == 1 && args.length == 1
+          context[:inline_count] += 1
+          fresh = "__rubyvow_inline_#{context[:inline_count]}_#{params.first}"
+          child_context = context.merge(bindings: context[:bindings].merge(params.first => fresh),
+            stack: context[:stack] + [name])
+          argument = normalize_prism_body(args.first, context: context)
+          body = normalize_prism_body(helper.body, context: child_context, terminal: true)
+          return view('sequence', fresh, [argument, body])
         end
         raise ArgumentError, "unsupported call #{name}" unless args.length <= 1
         children = []
-        children << normalize_prism_body(node.receiver) if node.receiver
-        children.concat(args.map { |arg| normalize_prism_body(arg) })
+        children << normalize_prism_body(node.receiver, context: context) if node.receiver
+        children.concat(args.map { |arg| normalize_prism_body(arg, context: context) })
         view('call', name, children)
+      end
+
+      def unwrap_node(node)
+        node = node.body while node&.type == :parentheses_node
+        node
+      end
+
+      def encode_record_views(values)
+        raise ArgumentError, 'record constructor requires fields' if values.empty?
+        return view('pair', 'pair', [values.first, view('nil', 'nil', [])]) if values.length == 1
+        view('pair', 'pair', [values.first, encode_record_views(values.drop(1))])
+      end
+
+      def project_record(record, index)
+        selected = record
+        index.times { selected = view('second', 'second', [selected]) }
+        view('first', 'first', [selected])
       end
 
       def target_parts(target)
