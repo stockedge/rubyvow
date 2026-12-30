@@ -22,13 +22,16 @@ module RubyVow
           return unknown(id, 'EXTERNAL_CONTRACT_UNKNOWN', check[:detail]) unless check[:status] == :sat
           witness = find_witness(domains, all)
           return unknown(id, 'EXTERNAL_CONTRACT_REPLAY_CONFLICT', 'Solver reported a feasible exit without a concrete replay witness') unless witness
-          { exit: text, witness: witness }
+          { exit: text, input: witness.slice(*variables.keys.map(&:to_s)), outcome: witness }
         end
         return unknown(id, 'EXTERNAL_CONTRACT_NO_EXIT', 'No normal or declared exception exit is feasible under the external contract') if feasible.empty?
 
         { id: id, claim: 'external contract admits a feasible declared exit', status: 'TESTED', scope: 'bounded concrete exit witness',
           backend: 'z3_plus_ir_replay', assurance: 'bounded_witness_only', basis: nil, assumptions: [],
-          evidence: { feasible_exits: feasible }, counterexample: nil, reason_codes: ['EXTERNAL_EXIT_WITNESS_ONLY'] }
+          evidence: { feasible_exits: feasible,
+                      spec_digest: Digest::SHA256.hexdigest(JSON.generate(preconditions: preconditions, exits: exits, variables: variables)),
+                      witness_kind: 'bounded concrete replay only' },
+          counterexample: nil, reason_codes: ['EXTERNAL_EXIT_WITNESS_ONLY'] }
       rescue IR::ParseError, KeyError, ArgumentError => error
         unknown(id, 'EXTERNAL_CONTRACT_UNSUPPORTED', error.message)
       end

@@ -9,6 +9,7 @@ module RubyVow
 
       def run
         termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
+        @termination_obligations = termination_obligations
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
           return error_result('NO_RAISE_VIOLATION', 'no_raise method has an explicit exception exit') if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
@@ -74,6 +75,8 @@ module RubyVow
           return unknown_result('WITNESS_NOT_FOUND', 'Could not replay a nonempty-domain witness')
         end
         return unknown_result('SMT_DOMAIN_CONTRADICTS_WITNESS', 'Z3 says the input domain is empty but the independent evaluator found a witness') if domain[:status] == :unsat
+        return unknown_result('ENTRY_DOMAIN_UNKNOWN', domain[:detail]) unless domain[:status] == :sat
+        exit_witness = source_exit_witness('normal', witness, body_expression.evaluate(witness))
 
         checked_posts = posts.each_with_index.map do |post, ix|
           checked = smt.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})\n(assert (not #{post.smt}))")
@@ -102,7 +105,7 @@ module RubyVow
             basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
-            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness },
+            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'SOLVER_OR_PROOF_UNKNOWN'] : []
           }
         end
@@ -110,7 +113,6 @@ module RubyVow
         { obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []), errors: [] }
       rescue IR::ParseError => e
         result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
-        result[:obligations] = (termination_obligations || []) + result[:obligations]
         result[:obligations] << { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
                                   scope: 'source', backend: 'none', assurance: 'unknown', assumptions: [], evidence: nil,
                                   counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] } if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
@@ -171,6 +173,8 @@ module RubyVow
         witness = find_witness(params, pre)
         return [error_obligation('CONTRADICTORY_PRECONDITION', 'No input satisfies the exception contract precondition')] if witness.nil? && domain[:status] == :unsat
         return [unknown_obligation('EXCEPTION_DOMAIN_UNKNOWN', domain[:detail])] unless witness
+        return [unknown_obligation('EXCEPTION_DOMAIN_REPLAY_CONFLICT', 'Solver and concrete replay disagree about the exception entry domain')] unless domain[:status] == :sat
+        exit_witness = source_exit_witness('declared_exception', witness, exception: exception)
         obligations = posts.each_with_index.map do |post, index|
           checked = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})\n(assert (not #{post.smt}))")
           candidate = find_exception_counterexample(params, pre, post)
@@ -194,7 +198,7 @@ module RubyVow
             trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'], dependency_ids: [],
             source_digest: @source_digest, spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
             artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
-            evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness },
+            evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'EXCEPTION_POST_UNKNOWN'] : [] }
         end
         obligations
@@ -221,6 +225,16 @@ module RubyVow
           assumptions: status == 'CONDITIONAL' ? ['source lowers to the total primitive integer/Bool expression kernel'] : [],
           evidence: { body: @method[:body], calls: calls }, counterexample: nil,
           reason_codes: status == 'CONDITIONAL' ? ['NO_RAISE_TRANSLATION_TCB'] : ['NO_RAISE_CALL_UNPROVEN'] }
+      end
+
+      def source_exit_witness(kind, input, value = nil, exception: nil)
+        body = @method[:body].to_s
+        {
+          status: 'TESTED', source_target: @method[:target], source_digest: @source_digest,
+          source_body_digest: Digest::SHA256.hexdigest(body), input: input, exit: kind,
+          value: value, exception: exception,
+          basis: 'bounded concrete replay of the source-derived supported method body'
+        }
       end
 
       def expand_specfuns(text, stack = [])
@@ -299,11 +313,11 @@ module RubyVow
       end
 
       def unknown_result(code, message)
-        { obligations: [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        { obligations: Array(@termination_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
       end
 
       def error_result(code, message)
-        { obligations: [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        { obligations: Array(@termination_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
       end
 
       def parse(text) = IR::Expression.new(text)

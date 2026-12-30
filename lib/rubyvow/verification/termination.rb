@@ -10,6 +10,8 @@ module RubyVow
       def run
         measure = @method[:clauses].find { |c| c[:kind] == 'decreases' }&.dig(:text)&.strip
         unless measure
+          primitive = primitive_expression
+          return [primitive_termination(primitive)] if primitive
           calls = method_calls(@method[:body])
           code = if calls.any? { |name| %w[sleep wait join lock synchronize acquire].include?(name) }
                    'BLOCKING_PROGRESS_UNPROVEN'
@@ -81,6 +83,118 @@ module RubyVow
       end
 
       private
+
+      # A call-free primitive expression is structurally total in Lean. This
+      # proves termination of the exact encoded IR term, not source-to-IR
+      # correspondence; that separate boundary remains an explicit assumption.
+      def primitive_expression
+        parsed = Prism.parse(@method[:body].to_s)
+        return nil unless parsed.success?
+        params = @method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
+        calls = []
+        visit = lambda do |node|
+          if node.is_a?(Prism::CallNode)
+            name = node.name.to_s
+            primitive = %w[+ - * == != < <= > >= && || ! -@].include?(name)
+            local = node.receiver.nil? && node.arguments.nil? && params.key?(name)
+            literal = node.receiver.nil? && node.arguments.nil? && %w[true false nil].include?(name)
+            calls << name unless primitive || local || literal
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+        end
+        visit.call(parsed.value)
+        return nil unless calls.empty?
+        expression = IR::Expression.new(@method[:body].to_s)
+        type = expression.inferred_type(expression.tree, params.transform_values do |value|
+          { 'Integer' => :integer, 'Bool' => :boolean }.fetch(value, :unsupported)
+        end)
+        return nil unless %i[integer boolean].include?(type)
+        [expression, type, calls]
+      rescue IR::ParseError
+        nil
+      end
+
+      def primitive_termination(primitive)
+        expression, type, calls = primitive
+        params = @method[:params]
+        return unknown('PRIMITIVE_TERMINATION_UNSUPPORTED_TYPE', 'Finite termination proof supports only Integer and Bool parameters') unless
+          params.all? { |parameter| %w[Integer Bool].include?(parameter[:type]) }
+        lean_type = type == :boolean ? 'Bool' : 'Int'
+        lean_names = params.each_with_index.to_h { |parameter, index| [parameter[:name], "arg#{index}"] }
+        lean_expression = expression.lean
+        lean_names.sort_by { |name, _| -name.length }.each do |name, lean_name|
+          lean_expression = lean_expression.gsub(/\b#{Regexp.escape(name)}\b/, lean_name)
+        end
+        arguments = params.each_with_index.map do |parameter, index|
+          parameter_type = parameter[:type] == 'Bool' ? 'Bool' : 'Int'
+          "(arg#{index} : #{parameter_type})"
+        end.join(' ')
+        names = params.each_index.map { |index| "arg#{index}" }
+        applied = (['primitiveBody'] + names).join(' ')
+        lean_source = [
+          'import Std',
+          'set_option autoImplicit false',
+          "def primitiveBody #{arguments} : #{lean_type} := #{lean_expression}",
+          "theorem primitive_termination #{arguments} : ∃ result : #{lean_type}, primitiveBody#{names.empty? ? '' : " #{names.join(' ')}"} = result := by",
+          "  exact ⟨#{applied}, rfl⟩"
+        ].join("\n")
+        lean = Lean.new.check(lean_source)
+        pre_texts = @method[:clauses].select { |clause| clause[:kind] == 'requires' }.map { |clause| clause[:text] }
+        pre = IR::Expression.new(pre_texts.empty? ? 'true' : pre_texts.map { |text| "(#{text})" }.join(' && '))
+        declarations = params.map do |parameter|
+          "(declare-const #{parameter[:name]} #{parameter[:type] == 'Bool' ? 'Bool' : 'Int'})"
+        end.join("\n")
+        domain = Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})")
+        return unknown('CONTRADICTORY_PRECONDITION', 'No admissible input for the total method') if domain[:status] == :unsat
+        return unknown('PRIMITIVE_DOMAIN_UNKNOWN', domain[:detail]) unless domain[:status] == :sat
+        witness = find_primitive_witness(params, pre)
+        return unknown('PRIMITIVE_DOMAIN_WITNESS_MISSING', 'No bounded concrete entry witness could be replayed') unless witness
+        result = expression.evaluate(witness)
+        return unknown('PRIMITIVE_LEAN_TERMINATION_FAILED', lean[:output]) unless lean[:valid]
+        {
+          id: "#{@method[:target]}:termination", claim: 'the call-free primitive IR expression terminates for every admitted input',
+          status: 'CONDITIONAL', scope: 'ir', requested_scope: 'source', backend: 'lean',
+          assurance: 'kernel_checked_ir_totality_with_source_lowering_boundary', basis: nil,
+          axioms: lean[:used_axioms] || [],
+          assumptions: ['Prism and the RubyVow frontend lower the exact method body to this call-free primitive expression'],
+          trusted_components: ['Prism', 'RubyVow source parser', 'RubyVow integer/Bool IR', 'Lean kernel'],
+          dependency_ids: [], source_digest: @source_digest,
+          spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + @method[:body].to_s),
+          artifact_digest: Digest::SHA256.hexdigest(lean_source),
+          evidence: {
+            source_target: @method[:target], source_body_digest: Digest::SHA256.hexdigest(@method[:body].to_s),
+            source_method_digest: @source_digest, parameter_types: params.map { |parameter| [parameter[:name], parameter[:type]] },
+            encoded_expression: expression.tree, forbidden_calls: calls, lean_source: lean_source,
+            lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [],
+            domain_check: domain[:detail], lean_parameter_names: lean_names,
+            entry_exit_witness: { status: 'TESTED', input: witness, exit: 'normal', value: result,
+                                  body_digest: Digest::SHA256.hexdigest(@method[:body].to_s) }
+          },
+          counterexample: nil, reason_codes: ['SOURCE_LOWERING_BOUNDARY']
+        }
+      rescue IR::ParseError => error
+        unknown('PRIMITIVE_TERMINATION_UNSUPPORTED', error.message)
+      end
+
+      def find_primitive_witness(params, pre)
+        domains = params.map do |parameter|
+          values = parameter[:type] == 'Bool' ? [false, true] : (-10..10).to_a
+          [parameter[:name], values]
+        end
+        search = lambda do |index, environment|
+          if index == domains.length
+            return environment if pre.evaluate(environment) == true
+            return nil
+          end
+          name, values = domains[index]
+          values.each do |value|
+            found = search.call(index + 1, environment.merge(name => value))
+            return found if found
+          end
+          nil
+        end
+        search.call(0, {})
+      end
 
       def method_calls(source)
         parsed = Prism.parse(source.to_s)
