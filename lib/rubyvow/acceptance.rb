@@ -13,6 +13,15 @@ module RubyVow
   module Acceptance
     BASE_SUITES = %w[conformance differential rails rubylemma proofs package].freeze
     NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis lsp translation language11 guarantees models packages soundness checker-mutants proof-closure end-to-end].freeze
+    T35_TESTS = %w[
+      test/conformance/T35_test.rb
+      test/verification/prism_bridge_test.rb
+      test/verification/t35_bridge_matrix_test.rb
+    ].freeze
+    T35_LEAN_SOURCES = %w[
+      lean/RubyVow/KSemantics.lean
+      lean/RubyVow/PrismBridge.lean
+    ].freeze
     SUITES = (%w[cli core integration packages end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
 
     def self.repository_root
@@ -129,6 +138,7 @@ module RubyVow
                 case name
                 when "cli" then %w[test/cli_boundary_test.rb test/plan_validation_test.rb]
                 when "core" then ["test/core_test.rb"]
+                when "t35" then T35_TESTS
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
                 when *NAMED_SUITES
@@ -181,6 +191,7 @@ module RubyVow
                        else Dir[File.join(source_root, "**/*.rb")].map { |path| path.delete_prefix(source_root + File::SEPARATOR) }
                        end
       manifest_files.concat(shared_sources.map { |rel| "lib/rubyvow/#{rel}" })
+      manifest_files.concat(T35_LEAN_SOURCES) if name == "t35"
       manifest_digest = Digest::SHA256.hexdigest(manifest_files.sort.map { |rel| "#{rel}:#{Digest::SHA256.file(File.expand_path("../../#{rel}", __dir__)).hexdigest}" }.join("\n"))
       result = { name: name, status: code.zero? && runs.positive? && failures.zero? && skipped.zero? ? "TESTED" : "REFUTED", expected: runs, executed: [runs - skipped, 0].max,
         unexecuted_suites: 0, unexecuted_tests: skipped, assertions: assertions, failed: failures,
@@ -218,10 +229,16 @@ module RubyVow
       # T48 replays candidate artifacts but release acceptance requires an
       # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
       return false if name == "t48"
-      # T35 source lowering is still a restricted candidate path: it does not
-      # establish full frontend typing or prove the entire Ruby AST language.
-      return false if name == "t35"
+      return t35_components_available? if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
+    end
+
+    def self.t35_components
+      T35_TESTS + T35_LEAN_SOURCES
+    end
+
+    def self.t35_components_available?(root: File.expand_path("../..", __dir__))
+      t35_components.all? { |rel| File.file?(File.join(root, rel)) }
     end
 
     def self.base_suite_tests(name)

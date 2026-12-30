@@ -46,7 +46,10 @@ module RubyVow
         output_view = normalize_prism_body(output_tree[0], context: output_context, terminal: true)
         source_rows = rows_for_view(source_view)
         output_rows = rows_for_view(output_view)
-        return rejected('PRISM_NODE_TREE_MISMATCH', 'independently reparsed source and generated Ruby node trees differ') unless source_rows == output_rows
+        unless source_rows == output_rows
+          code = mismatch_reason(source_tree[0], source_rows, output_rows)
+          return rejected(code, 'independently reparsed source and generated Ruby node trees differ')
+        end
         normalized = normalize_rows(rows)
         return rejected('PRISM_NODE_CERTIFICATE_MISMATCH', 'producer node certificate differs from independently reparsed Prism nodes') unless normalized == source_rows
         check_trees(source_view, output_view, normalized, source_k_tree: source_k_tree, reparsed_ir_tree: reparsed_ir_tree,
@@ -454,6 +457,26 @@ module RubyVow
         return true if node.type == :return_node
         return returned?(node.statements) if node.type == :else_node
         node.type == :if_node && (returned?(node.statements) || returned?(node.subsequent))
+      end
+
+      # Keep mutation failures actionable for conformance diagnostics. These
+      # reason codes are derived only from the independently reparsed trees.
+      def mismatch_reason(source_ast, source_rows, output_rows)
+        output_at_path = output_rows.to_h { |row| [row['path'], row] }
+        inverted_short_circuit = source_rows.any? do |row|
+          output_tag = output_at_path.dig(row['path'], 'ast_tag')
+          %w[and_then or_else].include?(row['ast_tag']) && %w[and_then or_else].include?(output_tag) &&
+            row['ast_tag'] != output_tag
+        end
+        if inverted_short_circuit
+          'PRISM_SHORT_CIRCUIT_INVERTED'
+        elsif source_rows.any? { |row| row['ast_tag'] == 'raise' } && output_rows.none? { |row| row['ast_tag'] == 'raise' }
+          'PRISM_EXCEPTION_SWALLOWED'
+        elsif find_nodes(source_ast).any? { |node| node.type == :return_node }
+          'PRISM_RETURN_OUTCOME_MISMATCH'
+        else
+          'PRISM_RESULT_SUBSTITUTED'
+        end
       end
 
       def normalize_call(node, context: nil)

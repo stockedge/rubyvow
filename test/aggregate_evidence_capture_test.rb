@@ -78,21 +78,45 @@ class AggregateEvidenceCaptureTest < Minitest::Test
     end
   end
 
+  def test_t35_capture_binds_all_direct_test_files_and_lean_sources
+    tests = RubyVow::Acceptance::T35_TESTS
+    command = tests.map { |path| "ruby -I lib #{path}" }.join(" && ")
+    assert_equal tests, RubyVowAggregateEvidenceCapture.parse_direct_test_command("t35", command)
+    assert_nil RubyVowAggregateEvidenceCapture.parse_direct_test_command("t35", command.sub(" && ", "")),
+      "a partial T35 command must not be captured"
+
+    source_manifest = RubyVowAggregateEvidenceCapture.source_manifest_for_suite("t35", tests, ROOT)
+    assert_equal RubyVow::Acceptance::T35_LEAN_SOURCES.sort,
+      source_manifest.map { |entry| entry.fetch("source_path") }.grep(/\Alean\//).sort
+
+    Dir.mktmpdir("aggregate-t35-capture", File.join(ROOT, "work")) do |directory|
+      report_path = File.join(directory, "report.json")
+      File.write(report_path, JSON.generate(valid_report("t35")))
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], root: ROOT,
+        output_dir: File.join(directory, "evidence"))
+      assert_equal "CAPTURED_UNREVIEWED", result.dig("reports", 0, "status"), result.inspect
+      evidence = JSON.parse(File.read(File.join(directory, "evidence", "T35.json")))
+      assert_equal command, evidence.fetch("observed_command")
+      assert_equal RubyVow::Acceptance::T35_LEAN_SOURCES.sort,
+        evidence.fetch("source_bindings").map { |entry| entry.fetch("source_path") }.grep(/\Alean\//).sort
+    end
+  end
+
   private
 
-  def valid_report
+  def valid_report(name = "t32")
     inventory = RubyVow::Acceptance.source_inventory(root: ROOT)
     manifest_digest = RubyVow::Acceptance.source_inventory_digest(inventory)
-    item = JSON.parse(File.read(File.join(ROOT, "work", "plan.json"))).fetch("items").find { |row| row.fetch("id") == "T32" }
-    test_path = "test/conformance/T32_test.rb"
-    source_manifest = RubyVowAggregateEvidenceCapture.source_manifest_for_suite("t32", [test_path], ROOT)
+    item = JSON.parse(File.read(File.join(ROOT, "work", "plan.json"))).fetch("items").find { |row| row.fetch("id") == name.upcase }
+    test_paths = name == "t35" ? RubyVow::Acceptance::T35_TESTS : ["test/conformance/#{name.upcase}_test.rb"]
+    source_manifest = RubyVowAggregateEvidenceCapture.source_manifest_for_suite(name, test_paths, ROOT)
     test_manifest_digest = Digest::SHA256.hexdigest(source_manifest.map { |row| "#{row.fetch('source_path')}:#{row.fetch('digest')}" }.join("\n"))
     suite = {
-      "name" => "t32", "status" => "TESTED", "expected" => 1, "executed" => 1,
+      "name" => name, "status" => "TESTED", "expected" => 1, "executed" => 1,
       "unexecuted_suites" => 0, "unexecuted_tests" => 0, "assertions" => 4,
       "failed" => 0, "skipped" => 0, "output" => "1 runs, 4 assertions, 0 failures, 0 errors, 0 skips\n",
       "error" => "", "evidence_digest" => nil, "test_manifest_digest" => test_manifest_digest,
-      "command" => "ruby -I lib #{test_path}", "exit_code" => 0
+      "command" => test_paths.map { |path| "ruby -I lib #{path}" }.join(" && "), "exit_code" => 0
     }
     suite["evidence_digest"] = Digest::SHA256.hexdigest(suite.fetch("output") + suite.fetch("error"))
     log = %w[command output error exit_code expected executed failed skipped].to_h { |key| [key, suite.fetch(key)] }

@@ -84,7 +84,7 @@ def payload : BridgeExpr → String
   | .add _ _ => "+"
   | .subtract _ _ => "-"
   | .multiply _ _ => "*"
-  | .negate _ => "-@"
+  | .negate _ => "-"
   | .equal _ _ => "=="
   | .notEqual _ _ => "!="
   | .less _ _ => "<"

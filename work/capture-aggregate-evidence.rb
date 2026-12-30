@@ -145,7 +145,12 @@ module RubyVowAggregateEvidenceCapture
     parts = command.split(" && ")
     return if parts.empty? || parts.any? { |part| !part.match?(/\Aruby -I lib test\/[A-Za-z0-9_\/.\-]+\.rb\z/) }
     paths = parts.map { |part| part.delete_prefix("ruby -I lib ") }
-    return unless paths.length == 1 && paths.first == "test/conformance/#{name.upcase}_test.rb"
+    expected = if name == "t35"
+                 RubyVow::Acceptance::T35_TESTS
+               else
+                 ["test/conformance/#{name.upcase}_test.rb"]
+               end
+    return unless paths == expected
     paths
   end
 
@@ -157,6 +162,7 @@ module RubyVowAggregateEvidenceCapture
     paths.concat(fixtures)
     paths << "upstream.lock.json"
     paths.concat(Dir[File.join(root, "lib/rubyvow/**/*.rb")].select { |path| File.file?(path) }.map { |path| relative_path(path, root) })
+    paths.concat(RubyVow::Acceptance::T35_LEAN_SOURCES) if name == "t35"
     paths.uniq.sort.map do |relative|
       absolute = File.join(root, relative)
       reject!("suite_source_missing") unless File.file?(absolute)

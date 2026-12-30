@@ -39,6 +39,48 @@ class AcceptanceSummaryTest < Minitest::Test
     previous ? ENV["RUBYVOW_T37_ARTIFACT_DIR"] = previous : ENV.delete("RUBYVOW_T37_ARTIFACT_DIR")
   end
 
+  def test_t35_runs_the_bridge_matrix_and_requires_its_kernel_sources
+    expected_tests = %w[
+      test/conformance/T35_test.rb
+      test/verification/prism_bridge_test.rb
+      test/verification/t35_bridge_matrix_test.rb
+    ]
+    expected_sources = %w[lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean]
+    assert_equal expected_tests, RubyVow::Acceptance::T35_TESTS
+    assert_equal expected_sources, RubyVow::Acceptance::T35_LEAN_SOURCES
+    assert_equal(expected_tests + expected_sources, RubyVow::Acceptance.t35_components)
+
+    root = File.expand_path("..", __dir__)
+    assert RubyVow::Acceptance.t35_components_available?(root: root)
+    status = ProcessStatus.new(true)
+    outputs = expected_tests.map { ["1 runs, 1 assertions, 0 failures, 0 errors, 0 skips\n", "", status] }
+    result = RubyVow::Acceptance.summarize_outputs("t35", expected_tests, outputs)
+    source_root = File.join(root, "lib/rubyvow")
+    shared_sources = Dir[File.join(source_root, "**/*.rb")].map do |path|
+      "lib/rubyvow/#{path.delete_prefix(source_root + File::SEPARATOR)}"
+    end
+    fixtures = Dir[File.join(root, "test/conformance/fixtures/T35*")].map do |path|
+      path.delete_prefix(root + File::SEPARATOR)
+    end
+    fixtures.concat(Dir[File.join(root, "test/fixtures/**/*")].select { |path| File.file?(path) }.map do |path|
+      path.delete_prefix(root + File::SEPARATOR)
+    end)
+    manifest = (expected_tests + expected_sources + shared_sources + fixtures + ["upstream.lock.json"]).sort.map do |path|
+      "#{path}:#{Digest::SHA256.file(File.join(root, path)).hexdigest}"
+    end.join("\n")
+    assert_equal Digest::SHA256.hexdigest(manifest), result[:test_manifest_digest]
+
+    Dir.mktmpdir("rubyvow-incomplete-t35") do |directory|
+      expected_tests.each do |path|
+        destination = File.join(directory, path)
+        FileUtils.mkdir_p(File.dirname(destination))
+        File.write(destination, "")
+      end
+      refute RubyVow::Acceptance.t35_components_available?(root: directory),
+        "missing Lean bridge sources must keep T35 unsupported"
+    end
+  end
+
   def test_t37_preflight_requires_pinned_lock_artifacts_and_isolated_gem_home
     prior_artifacts = ENV["RUBYVOW_T37_ARTIFACT_DIR"]
     prior_home = ENV["RUBYVOW_T37_GEM_HOME"]
