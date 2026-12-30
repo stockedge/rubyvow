@@ -1,0 +1,76 @@
+# frozen_string_literal: true
+
+require 'minitest/autorun'
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
+
+class RubyVowIsolatedPackageTest < Minitest::Test
+  ROOT = File.expand_path('../..', __dir__)
+
+  def test_built_gem_installs_and_loads_without_checkout_on_load_path
+    Dir.mktmpdir('rubyvow-package-suite') do |dir|
+      gem_file = File.join(dir, 'rubyvow.gem')
+      gem_home = File.join(dir, 'isolated-gems')
+      Dir.mkdir(gem_home)
+      built, build_error, build_status = Open3.capture3(
+        RbConfig.ruby, '-S', 'gem', 'build', 'rubyvow.gemspec', '--output', gem_file,
+        chdir: ROOT
+      )
+      assert build_status.success?, "gem build failed: #{build_error}\n#{built}"
+      installed, install_error, install_status = Open3.capture3(
+        RbConfig.ruby, '-S', 'gem', 'install', '--local', '--ignore-dependencies', '--no-document',
+        '--install-dir', gem_home, gem_file
+      )
+      assert install_status.success?, "isolated install failed: #{install_error}\n#{installed}"
+
+      script = <<~'RUBY'
+        require 'rubyvow'
+        spec = Gem.loaded_specs.fetch('rubyvow')
+        abort "loaded outside isolated GEM_HOME: #{spec.full_gem_path}" unless
+          File.expand_path(spec.full_gem_path).start_with?(File.expand_path(ENV.fetch('GEM_HOME')))
+        abort 'RubyLemma root unexpectedly present' if ENV['RUBYLEMMA_ROOT']
+        check = RubyVow::Verification::Z3.new.check_unsat("(set-logic ALL)\n(assert false)")
+        abort "missing solver was not kept unknown: #{check.inspect}" unless check[:status] == :unknown
+        puts RubyVow::Core.identity
+      RUBY
+      missing_solver = File.join(dir, 'solver-not-installed.exe')
+      env = { 'GEM_HOME' => gem_home, 'GEM_PATH' => gem_home, 'RUBYVOW_Z3' => missing_solver, 'RUBYLEMMA_ROOT' => nil }
+      stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, '-e', script, chdir: dir)
+      assert status.success?, "installed gem could not load outside checkout: #{stderr}\n#{stdout}"
+      assert_match(/\A[0-9a-f]{64}\s*\z/, stdout)
+
+      installed_root = Dir[File.join(gem_home, 'gems', 'rubyvow-*')].fetch(0)
+      executable = File.join(installed_root, 'exe', 'rubyvow')
+      cli_out, cli_err, cli_status = Open3.capture3(env, RbConfig.ruby, executable, chdir: dir)
+      assert_equal 2, cli_status.exitstatus
+      assert_match(/usage: rubyvow/, cli_err)
+      refute_includes cli_err, ROOT
+
+      z3 = ENV['RUBYVOW_Z3']
+      z3 ||= File.expand_path('../../work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe', ROOT)
+      rubylemma = ENV['RUBYLEMMA_ROOT']
+      rubylemma ||= File.expand_path('../../work/rubylemma/upstream', ROOT)
+      assert File.file?(z3), 'dependency-enabled package case requires the pinned local Z3 executable'
+      assert File.file?(File.join(rubylemma, 'tools', 'version_space_cegis.rb')), 'dependency-enabled package case requires RubyLemma'
+      dependency_script = <<~'RUBY'
+        require 'rubyvow'
+        proof = RubyVow::Verification::Z3.new.check_unsat("(set-logic ALL)\n(assert false)")
+        abort "installed gem could not use Z3: #{proof.inspect}" unless proof[:status] == :unsat
+        root = ENV.fetch('RUBYLEMMA_ROOT')
+        adapter = RubyVow::Adapters::RubyLemma.new(root: root, revision: '415f583d81b16fcb8185e1ba1e2969c956b95342', timeout: 40)
+        spec = File.join(root, 'test/fixtures/version_space/admin_policy.json')
+        implementation = File.join(root, 'test/fixtures/version_space/admin_policy.rb')
+        result = adapter.version_space(spec: spec, impl_file: implementation, klass: 'AdminPolicy', method: 'allowed?')
+        abort "installed gem could not use RubyLemma: #{result.status} #{result.stderr}" unless result.status == :converged
+        abort 'synthesis must not approve the inferred rule' if result.report.fetch('normative_approved')
+        puts 'DEPENDENCIES=Z3+RubyLemma APPROVED=false'
+      RUBY
+      dependency_env = { 'GEM_HOME' => gem_home, 'GEM_PATH' => gem_home,
+                         'RUBYVOW_Z3' => z3, 'Z3_BIN' => z3, 'RUBYLEMMA_ROOT' => rubylemma }
+      dep_out, dep_err, dep_status = Open3.capture3(dependency_env, RbConfig.ruby, '-e', dependency_script, chdir: dir)
+      assert dep_status.success?, "dependency-enabled installed gem failed: #{dep_err}\n#{dep_out}"
+      assert_includes dep_out, 'DEPENDENCIES=Z3+RubyLemma APPROVED=false'
+    end
+  end
+end

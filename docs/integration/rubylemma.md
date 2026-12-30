@@ -29,7 +29,7 @@ approved.
 The primary host Ruby probe is CRuby `4.0.10` (`+PRISM`, x64-mingw-ucrt).
 Bundler 2.4.19 was available through `ruby -S bundle`, but native Rails gems
 could not build there because `make` was absent. A separate preinstalled
-portable RubyInstaller runtime at `C:\Ruby34-x64` provides CRuby `3.4.13`,
+portable RubyInstaller runtime at `<portable-ruby>` provides CRuby `3.4.13`,
 Bundler 2.6.9, Rails 8.0.5.2, sqlite3 2.6.0 x64-mingw-ucrt, and RSpec 8.0.5.
 No global gem installation or modification was performed.
 

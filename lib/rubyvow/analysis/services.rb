@@ -34,7 +34,7 @@ module RubyVow
         Array(normalized["scopes"]).each_with_index do |scope, index|
           check_scope(scope, services, providers, obligations, errors, index)
         end
-        Array(normalized["resource_paths"]).each_with_index do |path, index|
+        resource_cleanup_order = Array(normalized["resource_paths"]).each_with_index.map do |path, index|
           check_resource_path(path, obligations, errors, index)
         end
         Array(normalized["task_scopes"]).each_with_index do |scope, index|
@@ -50,6 +50,7 @@ module RubyVow
                 end
         output = result(obligations, errors, state)
         output["provider_order"] = provider_order
+        output["resource_cleanup_order"] = resource_cleanup_order
         output
       rescue StandardError => error
         result([], [issue("ANALYSIS_ERROR", "#{error.class}: #{error.message}", "UNKNOWN")], "UNKNOWN")
@@ -122,13 +123,16 @@ module RubyVow
         %w[requires ensures].each do |key|
           declared = canonical_formula(contract[key])
           actual = canonical_formula(implementation[key])
-          if declared.nil? || actual.nil?
+          relation = formula_refinement(key, declared, actual)
+          if relation.nil?
             obligations << obligation("#{id}:#{key}", "#{key} refinement", "UNKNOWN")
-          elsif declared != actual
-            obligations << obligation("#{id}:#{key}", "#{key} refinement", "UNKNOWN",
-                                      "implication is not decided by structural equality")
+          elsif relation
+            obligations << obligation("#{id}:#{key}", "#{key} refinement", "TESTED",
+                                      "bounded implication over conjunctions of identical atoms")
           else
-            obligations << obligation("#{id}:#{key}", "#{key} refinement", "TESTED")
+            errors << issue("CONTRACT_REFINEMENT", "#{service}.#{operation} changes the #{key} implication", "REFUTED")
+            obligations << obligation("#{id}:#{key}", "#{key} refinement", "REFUTED",
+                                      "bounded implication counterexample over conjunction atoms")
           end
         end
         expected = normalize_effects(contract["effects"])
@@ -157,6 +161,36 @@ module RubyVow
         end
       end
       private_class_method :compare_operation
+
+      # For conjunctions of opaque atoms, precondition refinement is
+      # contract.requires => implementation.requires, while postcondition
+      # refinement is implementation.ensures => contract.ensures. This decides
+      # equality and subset cases without claiming a general expression proof.
+      def formula_refinement(kind, declared, actual)
+        return nil unless declared && actual
+        declared_parts = conjunction_atoms(declared)
+        actual_parts = conjunction_atoms(actual)
+        return nil unless declared_parts && actual_parts
+        if kind == "requires"
+          (actual_parts - declared_parts).empty?
+        else
+          (declared_parts - actual_parts).empty?
+        end
+      end
+      private_class_method :formula_refinement
+
+      def conjunction_atoms(formula)
+        parts = formula.split(/\s*&&\s*/).map do |part|
+          atom = part.strip
+          while atom.start_with?("(") && atom.end_with?(")")
+            atom = atom[1...-1].strip
+          end
+          return nil if atom.empty? || atom.match?(/[()]/)
+          atom
+        end
+        parts.uniq
+      end
+      private_class_method :conjunction_atoms
 
       def check_provider_graph(providers, obligations, errors)
         providers.each_value do |provider|
@@ -280,6 +314,7 @@ module RubyVow
         error_start = errors.length
         deferred = {}
         defer_order = []
+        cleanup_order = []
         exited = false
         path.fetch("events").each_with_index do |event, event_index|
           unless event.is_a?(Hash) && (event["op"] == "scope_exit" || event["name"].is_a?(String))
@@ -327,6 +362,7 @@ module RubyVow
               next if kind == "errdefer" && !%w[exception cancel].include?(outcome)
               live.delete(deferred_name)
               deferred.delete(deferred_name)
+              cleanup_order << { "resource" => deferred_name, "kind" => kind, "outcome" => outcome }
             end
             exited = true
           when *CONSUMING_EVENTS
@@ -354,6 +390,7 @@ module RubyVow
                   "TESTED"
                 end
         obligations << obligation("resource:path:#{index}", "each acquired resource is consumed exactly once on path #{index}", state)
+        cleanup_order
       end
       private_class_method :check_resource_path
 

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 
 class T27LoopInvariantTest < Minitest::Test
@@ -10,6 +11,17 @@ class T27LoopInvariantTest < Minitest::Test
     assert result[:obligations].first.dig(:evidence, :lean_valid)
     assert_includes result[:obligations].first.dig(:evidence, :lean_source), 'theorem rubyvow_loop_sum'
     refute_includes result[:obligations].first.dig(:evidence, :used_axioms), 'sorryAx'
+  end
+
+  def test_core_check_reports_the_source_derived_conditional_loop_result
+    Dir.mktmpdir('rubyvow-t27') do |dir|
+      path = File.join(dir, 'sum.rbv')
+      File.write(path, loop_source)
+      report = RubyVow::Core.check(path)
+      assert_equal 'CONDITIONAL', report[:status], report.inspect
+      assert_equal ['sum'], report[:target]
+      assert_equal 'CONDITIONAL', report[:obligations].first[:status]
+    end
   end
 
   def test_initial_accumulator_shift_has_a_replayed_counterexample
@@ -22,6 +34,13 @@ class T27LoopInvariantTest < Minitest::Test
   def test_each_with_index_lowering_proves_the_same_arbitrary_length_sum
     source = loop_source.sub("        i = 0\n", '').sub("        while i < xs.size\n", "        xs.each_with_index do |x, i|\n").sub("          invariant 0 <= i && i <= original.size\n", "          invariant 0 <= i && i < original.size\n").sub('          acc = acc + xs[i]', '          acc = acc + x').sub("          i = i + 1\n", '')
     result = RubyVow::Verification::LoopChecker.new.check(source)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert result[:obligations].first.dig(:evidence, :lean_valid)
+  end
+
+  def test_loop_locals_are_derived_from_source_not_hard_coded_names
+    renamed = loop_source.gsub('original', 'snapshot').gsub(/\bi\b/, 'position').gsub(/\bacc\b/, 'total')
+    result = RubyVow::Verification::LoopChecker.new.check(renamed)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
   end
@@ -42,6 +61,15 @@ class T27LoopInvariantTest < Minitest::Test
     assert_includes RubyVow::Verification::LoopChecker.new.check(ghost_escape).dig(:errors).map { |e| e[:code] }, 'GHOST_ESCAPE'
     assert_includes RubyVow::Verification::LoopChecker.new.check("lemma loop_lemma\n  loop_lemma\nend\n#{loop_source}").dig(:errors).map { |e| e[:code] }, 'CYCLIC_LEMMA'
     assert_includes RubyVow::Verification::LoopChecker.new.check("axiom unsafe : True\n#{loop_source}").dig(:errors).map { |e| e[:code] }, 'UNAPPROVED_AXIOM'
+  end
+
+  def test_false_postcondition_and_trailing_or_duplicate_code_cannot_be_dropped
+    wrong_post = loop_source.sub('ensures result == xs.sum', 'ensures result == 0')
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(wrong_post)[:status]
+    trailing = loop_source + "\nraise 'after method'\n"
+    assert_includes RubyVow::Verification::LoopChecker.new.check(trailing).dig(:errors).map { |e| e[:code] }, 'DUPLICATE_OR_TRAILING_CODE'
+    duplicate = loop_source + loop_source
+    assert_includes RubyVow::Verification::LoopChecker.new.check(duplicate).dig(:errors).map { |e| e[:code] }, 'DUPLICATE_OR_TRAILING_CODE'
   end
 
   private

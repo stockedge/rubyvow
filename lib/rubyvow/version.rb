@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
 module RubyVow
-  VERSION = "2.0.0"
+  INTERNAL_PACKAGE_VERSION = "0".freeze
+  private_constant :INTERNAL_PACKAGE_VERSION
 end

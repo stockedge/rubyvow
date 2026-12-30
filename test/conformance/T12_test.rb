@@ -124,7 +124,7 @@ class T12Test < Minitest::Test
     Dir.mktmpdir("rubyvow-t12-rails") do |root|
       app_root = File.join(root, "rails-app")
       FileUtils.cp_r(FIXTURE.to_s, app_root)
-      gem_path = File.join(root, "rubyvow-2.0.0.gem")
+      gem_path = File.join(root, "rubyvow.gem")
       gem_home = File.join(root, "gem-home")
       Dir.mkdir(gem_home)
 

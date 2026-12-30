@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "target": "2.0",
+  "target": "full-spec",
   "language_spec": "2.0 revision 3",
   "items": [
     {
@@ -10,7 +10,7 @@
       "state": "TODO",
       "priority": 0,
       "depends_on": [],
-      "command": "bin/acceptance --suite v00 --target 2.0",
+      "command": "bin/acceptance --suite v00 --target full-spec",
       "independent_check": "Independent review of V00 artifacts and obligations",
       "evidence": null
     },
@@ -23,7 +23,7 @@
       "depends_on": [
         "V00"
       ],
-      "command": "bin/acceptance --suite v01 --target 2.0",
+      "command": "bin/acceptance --suite v01 --target full-spec",
       "independent_check": "Independent review of V01 artifacts and obligations",
       "evidence": null
     },
@@ -36,7 +36,7 @@
       "depends_on": [
         "V01"
       ],
-      "command": "bin/acceptance --suite v02 --target 2.0",
+      "command": "bin/acceptance --suite v02 --target full-spec",
       "independent_check": "Independent review of V02 artifacts and obligations",
       "evidence": null
     },
@@ -49,7 +49,7 @@
       "depends_on": [
         "V02"
       ],
-      "command": "bin/acceptance --suite v03 --target 2.0",
+      "command": "bin/acceptance --suite v03 --target full-spec",
       "independent_check": "Independent review of V03 artifacts and obligations",
       "evidence": null
     },
@@ -63,7 +63,7 @@
         "V03",
         "V37"
       ],
-      "command": "bin/acceptance --suite v04 --target 2.0",
+      "command": "bin/acceptance --suite v04 --target full-spec",
       "independent_check": "Independent review of V04 artifacts and obligations",
       "evidence": null
     },
@@ -76,7 +76,7 @@
       "depends_on": [
         "V04"
       ],
-      "command": "bin/acceptance --suite v05 --target 2.0",
+      "command": "bin/acceptance --suite v05 --target full-spec",
       "independent_check": "Independent review of V05 artifacts and obligations",
       "evidence": null
     },
@@ -89,7 +89,7 @@
       "depends_on": [
         "V05"
       ],
-      "command": "bin/acceptance --suite v06 --target 2.0",
+      "command": "bin/acceptance --suite v06 --target full-spec",
       "independent_check": "Independent review of V06 artifacts and obligations",
       "evidence": null
     },
@@ -102,7 +102,7 @@
       "depends_on": [
         "V06"
       ],
-      "command": "bin/acceptance --suite v07 --target 2.0",
+      "command": "bin/acceptance --suite v07 --target full-spec",
       "independent_check": "Independent review of V07 artifacts and obligations",
       "evidence": null
     },
@@ -116,7 +116,7 @@
         "V07",
         "V38"
       ],
-      "command": "bin/acceptance --suite v08 --target 2.0",
+      "command": "bin/acceptance --suite v08 --target full-spec",
       "independent_check": "Independent review of V08 artifacts and obligations",
       "evidence": null
     },
@@ -129,7 +129,7 @@
       "depends_on": [
         "V08"
       ],
-      "command": "bin/acceptance --suite v09 --target 2.0",
+      "command": "bin/acceptance --suite v09 --target full-spec",
       "independent_check": "Independent review of V09 artifacts and obligations",
       "evidence": null
     },
@@ -142,7 +142,7 @@
       "depends_on": [
         "V09"
       ],
-      "command": "bin/acceptance --suite v10 --target 2.0",
+      "command": "bin/acceptance --suite v10 --target full-spec",
       "independent_check": "Independent review of V10 artifacts and obligations",
       "evidence": null
     },
@@ -157,7 +157,7 @@
         "V39",
         "V40"
       ],
-      "command": "bin/acceptance --suite v11 --target 2.0",
+      "command": "bin/acceptance --suite v11 --target full-spec",
       "independent_check": "Independent review of V11 artifacts and obligations",
       "evidence": null
     },
@@ -171,7 +171,7 @@
         "V11",
         "V41"
       ],
-      "command": "bin/acceptance --suite v12 --target 2.0",
+      "command": "bin/acceptance --suite v12 --target full-spec",
       "independent_check": "Independent review of V12 artifacts and obligations",
       "evidence": null
     },
@@ -184,7 +184,7 @@
       "depends_on": [
         "V03"
       ],
-      "command": "bin/acceptance --suite v13 --target 2.0",
+      "command": "bin/acceptance --suite v13 --target full-spec",
       "independent_check": "Independent review of V13 artifacts and obligations",
       "evidence": null
     },
@@ -197,7 +197,7 @@
       "depends_on": [
         "V13"
       ],
-      "command": "bin/acceptance --suite v14 --target 2.0",
+      "command": "bin/acceptance --suite v14 --target full-spec",
       "independent_check": "Independent review of V14 artifacts and obligations",
       "evidence": null
     },
@@ -210,7 +210,7 @@
       "depends_on": [
         "V14"
       ],
-      "command": "bin/acceptance --suite v15 --target 2.0",
+      "command": "bin/acceptance --suite v15 --target full-spec",
       "independent_check": "Independent review of V15 artifacts and obligations",
       "evidence": null
     },
@@ -223,7 +223,7 @@
       "depends_on": [
         "V15"
       ],
-      "command": "bin/acceptance --suite v16 --target 2.0",
+      "command": "bin/acceptance --suite v16 --target full-spec",
       "independent_check": "Independent review of V16 artifacts and obligations",
       "evidence": null
     },
@@ -236,7 +236,7 @@
       "depends_on": [
         "V16"
       ],
-      "command": "bin/acceptance --suite v17 --target 2.0",
+      "command": "bin/acceptance --suite v17 --target full-spec",
       "independent_check": "Independent review of V17 artifacts and obligations",
       "evidence": null
     },
@@ -249,7 +249,7 @@
       "depends_on": [
         "V17"
       ],
-      "command": "bin/acceptance --suite v18 --target 2.0",
+      "command": "bin/acceptance --suite v18 --target full-spec",
       "independent_check": "Independent review of V18 artifacts and obligations",
       "evidence": null
     },
@@ -262,7 +262,7 @@
       "depends_on": [
         "V18"
       ],
-      "command": "bin/acceptance --suite v19 --target 2.0",
+      "command": "bin/acceptance --suite v19 --target full-spec",
       "independent_check": "Independent review of V19 artifacts and obligations",
       "evidence": null
     },
@@ -275,7 +275,7 @@
       "depends_on": [
         "V19"
       ],
-      "command": "bin/acceptance --suite v20 --target 2.0",
+      "command": "bin/acceptance --suite v20 --target full-spec",
       "independent_check": "Independent review of V20 artifacts and obligations",
       "evidence": null
     },
@@ -288,7 +288,7 @@
       "depends_on": [
         "V20"
       ],
-      "command": "bin/acceptance --suite v21 --target 2.0",
+      "command": "bin/acceptance --suite v21 --target full-spec",
       "independent_check": "Independent review of V21 artifacts and obligations",
       "evidence": null
     },
@@ -301,7 +301,7 @@
       "depends_on": [
         "V21"
       ],
-      "command": "bin/acceptance --suite v22 --target 2.0",
+      "command": "bin/acceptance --suite v22 --target full-spec",
       "independent_check": "Independent review of V22 artifacts and obligations",
       "evidence": null
     },
@@ -314,7 +314,7 @@
       "depends_on": [
         "V22"
       ],
-      "command": "bin/acceptance --suite v23 --target 2.0",
+      "command": "bin/acceptance --suite v23 --target full-spec",
       "independent_check": "Independent review of V23 artifacts and obligations",
       "evidence": null
     },
@@ -327,7 +327,7 @@
       "depends_on": [
         "V23"
       ],
-      "command": "bin/acceptance --suite v24 --target 2.0",
+      "command": "bin/acceptance --suite v24 --target full-spec",
       "independent_check": "Independent review of V24 artifacts and obligations",
       "evidence": null
     },
@@ -340,7 +340,7 @@
       "depends_on": [
         "V24"
       ],
-      "command": "bin/acceptance --suite v25 --target 2.0",
+      "command": "bin/acceptance --suite v25 --target full-spec",
       "independent_check": "Independent review of V25 artifacts and obligations",
       "evidence": null
     },
@@ -353,7 +353,7 @@
       "depends_on": [
         "V25"
       ],
-      "command": "bin/acceptance --suite v26 --target 2.0",
+      "command": "bin/acceptance --suite v26 --target full-spec",
       "independent_check": "Independent review of V26 artifacts and obligations",
       "evidence": null
     },
@@ -366,7 +366,7 @@
       "depends_on": [
         "V26"
       ],
-      "command": "bin/acceptance --suite v27 --target 2.0",
+      "command": "bin/acceptance --suite v27 --target full-spec",
       "independent_check": "Independent review of V27 artifacts and obligations",
       "evidence": null
     },
@@ -380,7 +380,7 @@
         "V27",
         "V42"
       ],
-      "command": "bin/acceptance --suite v28 --target 2.0",
+      "command": "bin/acceptance --suite v28 --target full-spec",
       "independent_check": "Independent review of V28 artifacts and obligations",
       "evidence": null
     },
@@ -393,7 +393,7 @@
       "depends_on": [
         "V27"
       ],
-      "command": "bin/acceptance --suite v29 --target 2.0",
+      "command": "bin/acceptance --suite v29 --target full-spec",
       "independent_check": "Independent review of V29 artifacts and obligations",
       "evidence": null
     },
@@ -406,7 +406,7 @@
       "depends_on": [
         "V29"
       ],
-      "command": "bin/acceptance --suite v30 --target 2.0",
+      "command": "bin/acceptance --suite v30 --target full-spec",
       "independent_check": "Independent review of V30 artifacts and obligations",
       "evidence": null
     },
@@ -419,7 +419,7 @@
       "depends_on": [
         "V30"
       ],
-      "command": "bin/acceptance --suite v31 --target 2.0",
+      "command": "bin/acceptance --suite v31 --target full-spec",
       "independent_check": "Independent review of V31 artifacts and obligations",
       "evidence": null
     },
@@ -432,7 +432,7 @@
       "depends_on": [
         "V31"
       ],
-      "command": "bin/acceptance --suite v32 --target 2.0",
+      "command": "bin/acceptance --suite v32 --target full-spec",
       "independent_check": "Independent review of V32 artifacts and obligations",
       "evidence": null
     },
@@ -445,7 +445,7 @@
       "depends_on": [
         "V32"
       ],
-      "command": "bin/acceptance --suite v33 --target 2.0",
+      "command": "bin/acceptance --suite v33 --target full-spec",
       "independent_check": "Independent review of V33 artifacts and obligations",
       "evidence": null
     },
@@ -458,7 +458,7 @@
       "depends_on": [
         "V33"
       ],
-      "command": "bin/acceptance --suite v34 --target 2.0",
+      "command": "bin/acceptance --suite v34 --target full-spec",
       "independent_check": "Independent review of V34 artifacts and obligations",
       "evidence": null
     },
@@ -471,7 +471,7 @@
       "depends_on": [
         "V34"
       ],
-      "command": "bin/acceptance --suite v35 --target 2.0",
+      "command": "bin/acceptance --suite v35 --target full-spec",
       "independent_check": "Independent review of V35 artifacts and obligations",
       "evidence": null
     },
@@ -484,7 +484,7 @@
       "depends_on": [
         "V35"
       ],
-      "command": "bin/acceptance --suite v36 --target 2.0",
+      "command": "bin/acceptance --suite v36 --target full-spec",
       "independent_check": "Independent review of V36 artifacts and obligations",
       "evidence": null
     },
@@ -497,7 +497,7 @@
       "depends_on": [
         "V03"
       ],
-      "command": "bin/acceptance --suite v37 --target 2.0",
+      "command": "bin/acceptance --suite v37 --target full-spec",
       "independent_check": "Independent review of V37 artifacts and obligations",
       "evidence": null
     },
@@ -511,7 +511,7 @@
         "V02",
         "V37"
       ],
-      "command": "bin/acceptance --suite v38 --target 2.0",
+      "command": "bin/acceptance --suite v38 --target full-spec",
       "independent_check": "Independent review of V38 artifacts and obligations",
       "evidence": null
     },
@@ -524,7 +524,7 @@
       "depends_on": [
         "V04"
       ],
-      "command": "bin/acceptance --suite v39 --target 2.0",
+      "command": "bin/acceptance --suite v39 --target full-spec",
       "independent_check": "Independent review of V39 artifacts and obligations",
       "evidence": null
     },
@@ -538,7 +538,7 @@
         "V08",
         "V38"
       ],
-      "command": "bin/acceptance --suite v40 --target 2.0",
+      "command": "bin/acceptance --suite v40 --target full-spec",
       "independent_check": "Independent review of V40 artifacts and obligations",
       "evidence": null
     },
@@ -553,7 +553,7 @@
         "V39",
         "V40"
       ],
-      "command": "bin/acceptance --suite v41 --target 2.0",
+      "command": "bin/acceptance --suite v41 --target full-spec",
       "independent_check": "Independent review of V41 artifacts and obligations",
       "evidence": null
     },
@@ -572,7 +572,7 @@
         "V40",
         "V41"
       ],
-      "command": "bin/acceptance --suite v42 --target 2.0",
+      "command": "bin/acceptance --suite v42 --target full-spec",
       "independent_check": "Independent review of V42 artifacts and obligations",
       "evidence": null
     },
@@ -585,7 +585,7 @@
       "depends_on": [
         "V01"
       ],
-      "command": "bin/acceptance --suite t01 --target 2.0",
+      "command": "bin/acceptance --suite t01 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T01",
       "evidence": null
     },
@@ -598,7 +598,7 @@
       "depends_on": [
         "V01"
       ],
-      "command": "bin/acceptance --suite t02 --target 2.0",
+      "command": "bin/acceptance --suite t02 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T02",
       "evidence": null
     },
@@ -611,7 +611,7 @@
       "depends_on": [
         "V01"
       ],
-      "command": "bin/acceptance --suite t03 --target 2.0",
+      "command": "bin/acceptance --suite t03 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T03",
       "evidence": null
     },
@@ -624,7 +624,7 @@
       "depends_on": [
         "V02"
       ],
-      "command": "bin/acceptance --suite t04 --target 2.0",
+      "command": "bin/acceptance --suite t04 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T04",
       "evidence": null
     },
@@ -637,7 +637,7 @@
       "depends_on": [
         "V02"
       ],
-      "command": "bin/acceptance --suite t05 --target 2.0",
+      "command": "bin/acceptance --suite t05 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T05",
       "evidence": null
     },
@@ -650,7 +650,7 @@
       "depends_on": [
         "V03"
       ],
-      "command": "bin/acceptance --suite t06 --target 2.0",
+      "command": "bin/acceptance --suite t06 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T06",
       "evidence": null
     },
@@ -663,7 +663,7 @@
       "depends_on": [
         "V03"
       ],
-      "command": "bin/acceptance --suite t07 --target 2.0",
+      "command": "bin/acceptance --suite t07 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T07",
       "evidence": null
     },
@@ -676,7 +676,7 @@
       "depends_on": [
         "V04"
       ],
-      "command": "bin/acceptance --suite t08 --target 2.0",
+      "command": "bin/acceptance --suite t08 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T08",
       "evidence": null
     },
@@ -689,7 +689,7 @@
       "depends_on": [
         "V04"
       ],
-      "command": "bin/acceptance --suite t09 --target 2.0",
+      "command": "bin/acceptance --suite t09 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T09",
       "evidence": null
     },
@@ -702,7 +702,7 @@
       "depends_on": [
         "V05"
       ],
-      "command": "bin/acceptance --suite t10 --target 2.0",
+      "command": "bin/acceptance --suite t10 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T10",
       "evidence": null
     },
@@ -715,7 +715,7 @@
       "depends_on": [
         "V05"
       ],
-      "command": "bin/acceptance --suite t11 --target 2.0",
+      "command": "bin/acceptance --suite t11 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T11",
       "evidence": null
     },
@@ -728,7 +728,7 @@
       "depends_on": [
         "V06"
       ],
-      "command": "bin/acceptance --suite t12 --target 2.0",
+      "command": "bin/acceptance --suite t12 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T12",
       "evidence": null
     },
@@ -741,7 +741,7 @@
       "depends_on": [
         "V06"
       ],
-      "command": "bin/acceptance --suite t13 --target 2.0",
+      "command": "bin/acceptance --suite t13 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T13",
       "evidence": null
     },
@@ -754,7 +754,7 @@
       "depends_on": [
         "V07"
       ],
-      "command": "bin/acceptance --suite t14 --target 2.0",
+      "command": "bin/acceptance --suite t14 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T14",
       "evidence": null
     },
@@ -767,7 +767,7 @@
       "depends_on": [
         "V07"
       ],
-      "command": "bin/acceptance --suite t15 --target 2.0",
+      "command": "bin/acceptance --suite t15 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T15",
       "evidence": null
     },
@@ -780,7 +780,7 @@
       "depends_on": [
         "V08"
       ],
-      "command": "bin/acceptance --suite t16 --target 2.0",
+      "command": "bin/acceptance --suite t16 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T16",
       "evidence": null
     },
@@ -793,7 +793,7 @@
       "depends_on": [
         "V08"
       ],
-      "command": "bin/acceptance --suite t17 --target 2.0",
+      "command": "bin/acceptance --suite t17 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T17",
       "evidence": null
     },
@@ -806,7 +806,7 @@
       "depends_on": [
         "V09"
       ],
-      "command": "bin/acceptance --suite t18 --target 2.0",
+      "command": "bin/acceptance --suite t18 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T18",
       "evidence": null
     },
@@ -819,7 +819,7 @@
       "depends_on": [
         "V09"
       ],
-      "command": "bin/acceptance --suite t19 --target 2.0",
+      "command": "bin/acceptance --suite t19 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T19",
       "evidence": null
     },
@@ -832,7 +832,7 @@
       "depends_on": [
         "V10"
       ],
-      "command": "bin/acceptance --suite t20 --target 2.0",
+      "command": "bin/acceptance --suite t20 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T20",
       "evidence": null
     },
@@ -845,7 +845,7 @@
       "depends_on": [
         "V10"
       ],
-      "command": "bin/acceptance --suite t21 --target 2.0",
+      "command": "bin/acceptance --suite t21 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T21",
       "evidence": null
     },
@@ -858,7 +858,7 @@
       "depends_on": [
         "V11"
       ],
-      "command": "bin/acceptance --suite t22 --target 2.0",
+      "command": "bin/acceptance --suite t22 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T22",
       "evidence": null
     },
@@ -871,7 +871,7 @@
       "depends_on": [
         "V11"
       ],
-      "command": "bin/acceptance --suite t23 --target 2.0",
+      "command": "bin/acceptance --suite t23 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T23",
       "evidence": null
     },
@@ -884,7 +884,7 @@
       "depends_on": [
         "V12"
       ],
-      "command": "bin/acceptance --suite t24 --target 2.0",
+      "command": "bin/acceptance --suite t24 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T24",
       "evidence": null
     },
@@ -897,7 +897,7 @@
       "depends_on": [
         "V13"
       ],
-      "command": "bin/acceptance --suite t25 --target 2.0",
+      "command": "bin/acceptance --suite t25 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T25",
       "evidence": null
     },
@@ -910,7 +910,7 @@
       "depends_on": [
         "V14"
       ],
-      "command": "bin/acceptance --suite t26 --target 2.0",
+      "command": "bin/acceptance --suite t26 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T26",
       "evidence": null
     },
@@ -923,7 +923,7 @@
       "depends_on": [
         "V15"
       ],
-      "command": "bin/acceptance --suite t27 --target 2.0",
+      "command": "bin/acceptance --suite t27 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T27",
       "evidence": null
     },
@@ -936,7 +936,7 @@
       "depends_on": [
         "V16"
       ],
-      "command": "bin/acceptance --suite t28 --target 2.0",
+      "command": "bin/acceptance --suite t28 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T28",
       "evidence": null
     },
@@ -949,7 +949,7 @@
       "depends_on": [
         "V17"
       ],
-      "command": "bin/acceptance --suite t29 --target 2.0",
+      "command": "bin/acceptance --suite t29 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T29",
       "evidence": null
     },
@@ -962,7 +962,7 @@
       "depends_on": [
         "V18"
       ],
-      "command": "bin/acceptance --suite t30 --target 2.0",
+      "command": "bin/acceptance --suite t30 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T30",
       "evidence": null
     },
@@ -975,7 +975,7 @@
       "depends_on": [
         "V19"
       ],
-      "command": "bin/acceptance --suite t31 --target 2.0",
+      "command": "bin/acceptance --suite t31 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T31",
       "evidence": null
     },
@@ -988,7 +988,7 @@
       "depends_on": [
         "V20"
       ],
-      "command": "bin/acceptance --suite t32 --target 2.0",
+      "command": "bin/acceptance --suite t32 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T32",
       "evidence": null
     },
@@ -1001,7 +1001,7 @@
       "depends_on": [
         "V21"
       ],
-      "command": "bin/acceptance --suite t33 --target 2.0",
+      "command": "bin/acceptance --suite t33 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T33",
       "evidence": null
     },
@@ -1014,7 +1014,7 @@
       "depends_on": [
         "V22"
       ],
-      "command": "bin/acceptance --suite t34 --target 2.0",
+      "command": "bin/acceptance --suite t34 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T34",
       "evidence": null
     },
@@ -1027,7 +1027,7 @@
       "depends_on": [
         "V23"
       ],
-      "command": "bin/acceptance --suite t35 --target 2.0",
+      "command": "bin/acceptance --suite t35 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T35",
       "evidence": null
     },
@@ -1040,7 +1040,7 @@
       "depends_on": [
         "V24"
       ],
-      "command": "bin/acceptance --suite t36 --target 2.0",
+      "command": "bin/acceptance --suite t36 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T36",
       "evidence": null
     },
@@ -1053,7 +1053,7 @@
       "depends_on": [
         "V25"
       ],
-      "command": "bin/acceptance --suite t37 --target 2.0",
+      "command": "bin/acceptance --suite t37 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T37",
       "evidence": null
     },
@@ -1066,7 +1066,7 @@
       "depends_on": [
         "V26"
       ],
-      "command": "bin/acceptance --suite t38 --target 2.0",
+      "command": "bin/acceptance --suite t38 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T38",
       "evidence": null
     },
@@ -1079,7 +1079,7 @@
       "depends_on": [
         "V27"
       ],
-      "command": "bin/acceptance --suite t39 --target 2.0",
+      "command": "bin/acceptance --suite t39 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T39",
       "evidence": null
     },
@@ -1092,7 +1092,7 @@
       "depends_on": [
         "V28"
       ],
-      "command": "bin/acceptance --suite t40 --target 2.0",
+      "command": "bin/acceptance --suite t40 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T40",
       "evidence": null
     },
@@ -1105,7 +1105,7 @@
       "depends_on": [
         "V29"
       ],
-      "command": "bin/acceptance --suite t41 --target 2.0",
+      "command": "bin/acceptance --suite t41 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T41",
       "evidence": null
     },
@@ -1118,7 +1118,7 @@
       "depends_on": [
         "V30"
       ],
-      "command": "bin/acceptance --suite t42 --target 2.0",
+      "command": "bin/acceptance --suite t42 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T42",
       "evidence": null
     },
@@ -1131,7 +1131,7 @@
       "depends_on": [
         "V31"
       ],
-      "command": "bin/acceptance --suite t43 --target 2.0",
+      "command": "bin/acceptance --suite t43 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T43",
       "evidence": null
     },
@@ -1144,7 +1144,7 @@
       "depends_on": [
         "V32"
       ],
-      "command": "bin/acceptance --suite t44 --target 2.0",
+      "command": "bin/acceptance --suite t44 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T44",
       "evidence": null
     },
@@ -1157,7 +1157,7 @@
       "depends_on": [
         "V33"
       ],
-      "command": "bin/acceptance --suite t45 --target 2.0",
+      "command": "bin/acceptance --suite t45 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T45",
       "evidence": null
     },
@@ -1170,7 +1170,7 @@
       "depends_on": [
         "V34"
       ],
-      "command": "bin/acceptance --suite t46 --target 2.0",
+      "command": "bin/acceptance --suite t46 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T46",
       "evidence": null
     },
@@ -1183,7 +1183,7 @@
       "depends_on": [
         "V35"
       ],
-      "command": "bin/acceptance --suite t47 --target 2.0",
+      "command": "bin/acceptance --suite t47 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T47",
       "evidence": null
     },
@@ -1196,7 +1196,7 @@
       "depends_on": [
         "V36"
       ],
-      "command": "bin/acceptance --suite t48 --target 2.0",
+      "command": "bin/acceptance --suite t48 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T48",
       "evidence": null
     },
@@ -1209,7 +1209,7 @@
       "depends_on": [
         "V37"
       ],
-      "command": "bin/acceptance --suite t49 --target 2.0",
+      "command": "bin/acceptance --suite t49 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T49",
       "evidence": null
     },
@@ -1222,7 +1222,7 @@
       "depends_on": [
         "V38"
       ],
-      "command": "bin/acceptance --suite t50 --target 2.0",
+      "command": "bin/acceptance --suite t50 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T50",
       "evidence": null
     },
@@ -1235,7 +1235,7 @@
       "depends_on": [
         "V39"
       ],
-      "command": "bin/acceptance --suite t51 --target 2.0",
+      "command": "bin/acceptance --suite t51 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T51",
       "evidence": null
     },
@@ -1248,7 +1248,7 @@
       "depends_on": [
         "V40"
       ],
-      "command": "bin/acceptance --suite t52 --target 2.0",
+      "command": "bin/acceptance --suite t52 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T52",
       "evidence": null
     },
@@ -1261,7 +1261,7 @@
       "depends_on": [
         "V41"
       ],
-      "command": "bin/acceptance --suite t53 --target 2.0",
+      "command": "bin/acceptance --suite t53 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T53",
       "evidence": null
     },
@@ -1274,7 +1274,7 @@
       "depends_on": [
         "V42"
       ],
-      "command": "bin/acceptance --suite t54 --target 2.0",
+      "command": "bin/acceptance --suite t54 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T54",
       "evidence": null
     }

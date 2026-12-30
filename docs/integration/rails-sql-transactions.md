@@ -10,7 +10,11 @@ PostgreSQL `where` with
 `NULL`, inner joins with duplicate rows, `merge`, `find_by` with multiple
 matches and no match, `exists?`, `count`, `pluck`, `to_a`, and the point at
 which a lazy relation emits a SELECT. Its tenant-filter mutation removes the
-tenant predicate and has an explicit outsider-row counterexample.
+tenant predicate and has an explicit outsider-row counterexample. The same
+fixture records are loaded into `RubyVow::IR::Relational`; the test compares
+the typed IR’s results with both ActiveRecord adapters. It includes range
+predicates, primary/unique/foreign-key and NOT NULL controls, and constant
+`update_all` assignments.
 
 `test/integration/rv19_transactions_integration_test.rb` covers a real commit, rollback
 from an ordinary exception, explicit `ActiveRecord::Rollback`, `after_commit`
@@ -25,6 +29,13 @@ fixture cases; they do not establish all required SQL semantics for every table
 schema, collation, implicit cast, default scope, concurrent transaction, or
 ActiveRecord adapter. The integration suite must not label RV18 or RV19 fully
 verified from these finite fixtures.
+
+The conformance gates `test/conformance/T30_test.rb` and `T31_test.rb` require a
+local PostgreSQL URL plus explicit Ruby and gem paths. They fail if PostgreSQL
+configuration is missing, and reject non-loopback hosts or database names
+outside the `rubyvow_*` scratch prefix. The lower-level integration tests can
+still be run for SQLite-only development. Do not use the conformance gate until
+the configured database was created in a disposable local cluster.
 
 `test/integration/rv18_relational_model_test.rb` proves a generic list/filter
 tenant property in Lean and proves an omitted-tenant-filter counterexample. It

@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 
 class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
@@ -40,5 +43,36 @@ class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
     end
     lean = RubyVow::Verification::Lean.new.check((['import Std', 'set_option autoImplicit false'] + lean_terms).join("\n"))
     assert lean[:valid], lean[:output]
+  end
+
+  def test_f01_subtraction_to_addition_mutant_matches_real_cruby_counterexample
+    original_path = File.expand_path('../withdraw.rbv', __dir__)
+    mutant_source = File.read(original_path).sub(/^([ \t]*)balance - amount\r?$/, '\\1balance + amount')
+    refute_equal File.read(original_path), mutant_source, 'mutation probe did not change the arithmetic body'
+    Dir.mktmpdir('rubyvow-f01') do |dir|
+      mutant_path = File.join(dir, 'withdraw-mutant.rbv')
+      File.write(mutant_path, mutant_source)
+      report = RubyVow::Core.check(mutant_path)
+      assert_equal 'REFUTED', report[:status]
+      obligation = report[:obligations].find { |item| item[:status] == 'REFUTED' }
+      refute_nil obligation
+      counterexample = obligation.fetch(:counterexample)
+      balance = counterexample.fetch('balance')
+      amount = counterexample.fetch('amount')
+      ruby_source = <<~RUBY
+        class RuntimeWithdrawMutant
+          def self.call(balance, amount)
+            balance + amount
+          end
+        end
+        puts RuntimeWithdrawMutant.call(#{balance}, #{amount})
+      RUBY
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-e', ruby_source)
+      assert status.success?, stderr
+      runtime_result = Integer(stdout.strip, 10)
+      assert_equal balance + amount, runtime_result
+      refute_equal balance - amount, runtime_result
+      assert_equal runtime_result, obligation.dig(:counterexample, 'result')
+    end
   end
 end

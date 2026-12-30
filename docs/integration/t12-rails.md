@@ -27,7 +27,7 @@ between the production Rails policy and the separate contract fixture.
 To run with the preinstalled portable Ruby 3.4 stack:
 
 ```powershell
-$env:RUBYVOW_RUBY = 'C:\Ruby34-x64\bin\ruby.exe'
+$env:RUBYVOW_RUBY = '<portable-ruby>\bin\ruby.exe'
 $env:RUBYVOW_Z3 = (Resolve-Path '..\..\work\z3_solver\z3_solver-5.3.3.0.data\data\bin\z3.exe').Path
 ruby test/conformance/T12_test.rb
 ```

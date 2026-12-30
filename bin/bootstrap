@@ -1,0 +1,162 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require "optparse"
+require "open3"
+require "digest"
+require "rbconfig"
+require "rubygems"
+
+module RubyVowBootstrap
+  module_function
+
+  def run(argv)
+    options = { profile: "base", format: "text", lock: File.expand_path("../bootstrap.lock.json", __dir__) }
+    OptionParser.new do |parser|
+      parser.banner = "usage: bin/bootstrap [--profile base|full] [--format text|json] [--lock PATH]"
+      parser.on("--profile PROFILE", %w[base full]) { |value| options[:profile] = value }
+      parser.on("--format FORMAT", %w[text json]) { |value| options[:format] = value }
+      parser.on("--lock PATH") { |value| options[:lock] = value }
+    end.parse!(argv)
+    return emit({ "schema" => 1, "status" => "ERROR", "errors" => [{ "code" => "BOOTSTRAP_ARGUMENT", "message" => "unexpected arguments: #{argv.join(' ')}" }] }, 2, options[:format]) unless argv.empty?
+
+    lock = JSON.parse(File.read(options[:lock]), allow_duplicate_key: false)
+    raise "bootstrap lock schema must be 1" unless lock["schema"] == 1
+    @runtime_probe = probe_selected_ruby
+    checks = []
+    checks << check_runtime(lock.dig("runtime", "ruby"))
+    checks << check_prism(lock.dig("runtime", "prism"))
+    checks.concat(check_verification(lock.fetch("verification")))
+    checks.concat(check_rails(lock.fetch("rails_fixture")))
+    missing = checks.select { |entry| %w[MISSING VERSION_MISMATCH UNVERIFIED].include?(entry["status"]) }
+    base_bad = checks.select { |entry| entry["name"] == "ruby" || entry["name"] == "prism" }.any? { |entry| entry["status"] != "OK" }
+    status = base_bad || (options[:profile] == "full" && !missing.empty?) ? "ERROR" : (missing.empty? ? "READY" : "PARTIAL")
+    report = { "schema" => 1, "status" => status, "profile" => options[:profile],
+      "lock_path" => File.expand_path(options[:lock]), "lock_digest" => Digest::SHA256.file(options[:lock]).hexdigest,
+      "checks" => checks, "missing" => missing }
+    emit(report, status == "READY" ? 0 : (status == "ERROR" ? 2 : 3), options[:format])
+  rescue JSON::ParserError, Errno::ENOENT, ArgumentError, KeyError => error
+    emit({ "schema" => 1, "status" => "ERROR", "errors" => [{ "code" => "BOOTSTRAP_LOCK_INVALID", "message" => error.message }] }, 2, options[:format])
+  rescue StandardError => error
+    emit({ "schema" => 1, "status" => "ERROR", "errors" => [{ "code" => "BOOTSTRAP_FAILURE", "message" => "#{error.class}: #{error.message}" }] }, 2, options[:format])
+  end
+
+  def check_runtime(record)
+    requirement = Gem::Requirement.new(*record.fetch("requirement").split(",").map(&:strip))
+    actual = @runtime_probe && @runtime_probe["ruby"]
+    valid = actual && requirement.satisfied_by?(Gem::Version.new(actual))
+    { "name" => "ruby", "status" => valid ? "OK" : (actual ? "VERSION_MISMATCH" : "MISSING"),
+      "actual" => actual, "selected_executable" => @runtime_probe && @runtime_probe["executable"],
+      "required" => requirement.to_s, "action" => "Set RUBYVOW_RUBY to an installed CRuby meeting #{requirement}, then rerun bin/bootstrap." }
+  end
+
+  def check_prism(record)
+    actual = @runtime_probe && @runtime_probe["prism"]
+    supported = record.fetch("validated_versions")
+    valid = actual && supported.include?(actual)
+    { "name" => "prism", "status" => valid ? "OK" : (actual ? "VERSION_MISMATCH" : "MISSING"),
+      "actual" => actual, "validated_versions" => supported,
+      "action" => "Use the Prism version validated for your selected Ruby runtime (#{supported.join(', ')}), or run its conformance suite before adding another version." }
+  end
+
+  def check_verification(records)
+    records.map do |name, record|
+      if name == "rubylemma"
+        path = ENV[record.fetch("environment")]
+        if path && File.directory?(path)
+          begin
+            head_out, head_err, head_status = Open3.capture3("git", "-C", path, "rev-parse", "HEAD")
+            clean_out, clean_err, clean_status = Open3.capture3("git", "-C", path, "status", "--porcelain")
+            actual = head_out.strip
+            clean = clean_status.success? && clean_out.empty?
+            ok = head_status.success? && actual == record.fetch("revision") && clean
+            { "name" => name, "status" => ok ? "OK" : "VERSION_MISMATCH", "actual" => actual,
+              "clean" => clean, "git_error" => [head_err, clean_err].reject(&:empty?).join("; "),
+              "required" => record.fetch("revision"), "action" => "Use a clean checkout at the locked revision #{record.fetch('revision')} and rerun." }
+          rescue Errno::ENOENT => error
+            { "name" => name, "status" => "MISSING", "actual" => error.message,
+              "required" => record.fetch("revision"), "action" => "Install Git to verify the RubyLemma revision and checkout cleanliness." }
+          end
+        else
+          { "name" => name, "status" => "MISSING", "actual" => path, "required" => record.fetch("revision"),
+            "action" => "Set #{record.fetch('environment')} to a local checkout at revision #{record.fetch('revision')}." }
+        end
+      else
+        env = record.fetch("environment")
+        executable = ENV[env]
+        next({ "name" => name, "status" => "MISSING", "actual" => nil, "required" => record.fetch("version"),
+          "action" => "Install the locked #{name} release, then set #{env} to its executable." }) unless executable && File.file?(executable)
+        output, error, status = Open3.capture3(executable, name == "z3" ? "-version" : "--version")
+        text = "#{output}\n#{error}"
+        expected = record.fetch("version")
+        actual = text[/\b#{Regexp.escape(expected)}(?:\.\d+)*\b/]
+        { "name" => name, "status" => status.success? && actual ? (actual == expected ? "OK" : "VERSION_MISMATCH") : "VERSION_MISMATCH",
+          "actual" => actual || text.lines.first.to_s.strip, "required" => expected,
+          "action" => status.success? ? "Select the locked #{name} #{expected} executable in #{env}." : "Run the #{name} version command manually and repair #{env}." }
+      end
+    end
+  end
+
+  def check_rails(records)
+    records.map do |name, record|
+      if name == "make"
+        executable = ENV["MAKE"] || ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).map { |dir| File.join(dir, Gem.win_platform? ? "make.exe" : "make") }.find { |path| File.file?(path) }
+        { "name" => name, "status" => executable ? "OK" : "NOT_REQUIRED", "actual" => executable,
+          "required" => "only when rebuilding native dependencies", "action" => "Install make or set MAKE only if native dependencies must be rebuilt." }
+      else
+        actual = Array(@runtime_probe && @runtime_probe.dig("gems", name))
+        expected = record.fetch("version")
+        { "name" => name, "status" => actual.include?(expected) ? "OK" : (actual.empty? ? "MISSING" : "VERSION_MISMATCH"),
+          "actual" => actual, "required" => expected,
+          "action" => "Use the selected Ruby's Bundler and run bundle install --gemfile test/fixtures/t12_rails_policy/Gemfile; expected #{name} #{expected}." }
+      end
+    end
+  end
+
+  def probe_selected_ruby
+    selected = ENV["RUBYVOW_RUBY"]
+    executable = selected && !selected.empty? ? selected : RbConfig.ruby
+    return nil unless File.file?(executable)
+    probe = <<~'RUBY'
+      require "json"
+      require "rubygems"
+      prism = begin
+        require "prism"
+        Gem.loaded_specs["prism"]&.version&.to_s || Prism::VERSION
+      rescue LoadError
+        nil
+      end
+      names = %w[rails sqlite3 rspec-rails]
+      names << "bundler"
+      gems = names.to_h { |name| [name, Gem::Specification.find_all_by_name(name).map { |spec| spec.version.to_s }.uniq.sort] }
+      puts JSON.generate("ruby" => RUBY_VERSION, "prism" => prism, "gems" => gems)
+    RUBY
+    stdout, _stderr, status = Open3.capture3(executable, "-e", probe)
+    return nil unless status.success?
+    JSON.parse(stdout).merge("executable" => executable)
+  rescue StandardError
+    nil
+  end
+
+  def result(name, actual, required, valid, action)
+    { "name" => name, "status" => valid ? "OK" : "VERSION_MISMATCH", "actual" => actual,
+      "required" => required, "action" => action }
+  end
+
+  def emit(report, code, format)
+    if format == "json"
+      puts JSON.generate(report)
+    else
+      puts "RubyVow bootstrap #{report['status']} (#{report['profile'] || 'configuration'})"
+      Array(report["checks"]).each do |check|
+        puts "#{check['status']} #{check['name']}: #{check['actual'] || 'missing'} (required #{check['required']})"
+        puts "  #{check['action']}" unless check["status"] == "OK"
+      end
+      Array(report["errors"]).each { |error| puts "#{error['code']}: #{error['message']}" }
+    end
+    code
+  end
+end
+
+exit RubyVowBootstrap.run(ARGV)

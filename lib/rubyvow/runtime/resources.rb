@@ -15,15 +15,17 @@ module RubyVow
     # invokes release for each successful acquisition in reverse order. This is
     # a runtime cleanup helper; it cannot prevent aliases from escaping.
     class ResourceScope
-      Definition = Struct.new(:name, :needs, :acquire, :release, keyword_init: true)
+      Definition = Struct.new(:name, :needs, :acquire, :release, :service, :wrapper_for, :root, keyword_init: true)
 
-      def initialize(definitions)
+      def initialize(definitions, allowed_roots: nil)
         raise ArgumentError, "definitions must be an Array" unless definitions.is_a?(Array)
+        @allowed_roots = allowed_roots&.map(&:to_s)
         @definitions = definitions.map { |d| normalize(d) }
         names = @definitions.map(&:name)
         raise ArgumentError, "duplicate resource name" unless names.uniq == names
-        missing = @definitions.flat_map(&:needs).uniq - names
+        missing = @definitions.flat_map { |definition| definition.needs + Array(definition.wrapper_for) }.uniq - names
         raise ArgumentError, "missing resource dependencies: #{missing.join(', ')}" unless missing.empty?
+        validate_services!
         @order = topological_order
         @instances = {}
         @events = []
@@ -36,7 +38,12 @@ module RubyVow
         begin
           @order.each do |definition|
             @events << ["acquire", definition.name]
-            @instances[definition.name] = definition.acquire.call(dependency_view(definition))
+            dependencies = dependency_view(definition)
+            if definition.wrapper_for
+              @instances[definition.name] = definition.acquire.call(@instances.fetch(definition.wrapper_for), dependencies)
+            else
+              @instances[definition.name] = definition.acquire.call(dependencies)
+            end
           end
           yield self
         rescue StandardError => error
@@ -58,6 +65,17 @@ module RubyVow
         @instances.fetch(key)
       end
 
+      def service(name)
+        key = name.to_s
+        candidates = @order.select { |definition| definition.service == key }
+        raise KeyError, "service not acquired: #{key}" if candidates.empty?
+        outermost = candidates.find do |candidate|
+          candidates.none? { |wrapper| wrapper.wrapper_for == candidate.name }
+        end
+        raise ArgumentError, "ambiguous provider chain for #{key}" unless outermost
+        @instances.fetch(outermost.name)
+      end
+
       def release_errors_for(error)
         error.instance_variable_get(:@rubyvow_resource_release_errors) || []
       end
@@ -70,14 +88,39 @@ module RubyVow
         needs = Array(d.needs).map(&:to_s)
         raise ArgumentError, "invalid resource name: #{name}" unless name.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
         raise ArgumentError, "resource acquire and release must be callable" unless d.acquire.respond_to?(:call) && d.release.respond_to?(:call)
-        Definition.new(name: name, needs: needs.freeze, acquire: d.acquire, release: d.release)
+        service = (d.service || name).to_s
+        wrapper_for = d.wrapper_for&.to_s
+        root = d.root&.to_s
+        raise ArgumentError, "invalid service name: #{service}" unless service.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
+        Definition.new(name: name, needs: needs.freeze, acquire: d.acquire, release: d.release,
+                       service: service, wrapper_for: wrapper_for, root: root)
+      end
+
+      def validate_services!
+        @definitions.group_by(&:service).each do |service, providers|
+          if @allowed_roots
+            unauthorized = providers.find { |provider| provider.root && !@allowed_roots.include?(provider.root) }
+            raise ArgumentError, "provider #{unauthorized.name} cannot acquire authority root #{unauthorized.root}" if unauthorized
+          end
+          base = providers.reject(&:wrapper_for)
+          raise ArgumentError, "duplicate provider for #{service} without a wrapper" if base.length > 1
+          if providers.length > 1 && base.empty?
+            raise ArgumentError, "provider chain for #{service} needs a base provider"
+          end
+          providers.select(&:wrapper_for).each do |wrapper|
+            target = @definitions.find { |provider| provider.name == wrapper.wrapper_for }
+            raise ArgumentError, "wrapper #{wrapper.name} has missing target #{wrapper.wrapper_for}" unless target
+            raise ArgumentError, "wrapper #{wrapper.name} targets another service" unless target.service == service
+            raise ArgumentError, "wrapper #{wrapper.name} must list its target in needs" unless wrapper.needs.include?(target.name)
+          end
+        end
       end
 
       def topological_order
         pending = @definitions.dup
         result = []
         until pending.empty?
-          ready = pending.select { |d| (d.needs - result.map(&:name)).empty? }
+          ready = pending.select { |d| (d.needs + Array(d.wrapper_for) - result.map(&:name)).empty? }
           raise ArgumentError, "cyclic resource dependencies" if ready.empty?
           result.concat(ready)
           pending -= ready

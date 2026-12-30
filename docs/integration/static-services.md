@@ -8,11 +8,11 @@ does not show that source declarations, call edges, or control-flow paths were
 lowered completely. Its schema 3 result sets `complete` to false and uses
 `TESTED`, `REFUTED`, or `UNKNOWN`; it never emits `PROVED`.
 
-Service operation comparison checks that the operation sets match, accepts
-only byte-normalized identical preconditions and postconditions, and compares
-declared effect sets by inclusion. A different formula returns `UNKNOWN`
-because this layer has no implication solver. Provider dependency edges are
-checked for unknown names and cycles. A supply scope removes needs for
+Service operation comparison checks that operation sets match and decides
+precondition and postcondition implication for conjunctions of identical
+opaque atoms. Unsupported formulas remain `UNKNOWN`; the checker does not
+claim a general expression solver. Declared effect sets are compared by
+inclusion. Provider dependency edges are checked for unknown names and cycles. A supply scope removes needs for
 services that it supplies, then propagates transitive provider reads, writes,
 failures, unknown effects, and remaining needs. The effect declaration at that
 supply point must include those propagated effects. Authority roots are
@@ -30,4 +30,32 @@ that runtime effects match the trace.
 Negative fixtures under `test/fixtures/services_analysis/` cover a transitive
 undeclared write, double release, and child-task escape. Unit tests also cover
 provider cycles, acquire/release pairing, move/defer handling, and task limit
-and await violations.
+and await violations. T41 adds a runtime provider chain with two wrappers and
+checks authority-root and precondition-refinement controls. T42 checks cleanup
+on normal, return, break, next, exception, and cancellation traces. The
+runtime `ResourceScope` runs every registered release in reverse acquisition
+order and keeps release failures as evidence beside a primary exception.
+
+`Runtime::ResourceScope` accepts provider definitions with `name`, optional
+`service`, `needs`, `acquire`, `release`, optional `wrapper_for`, and optional
+authority `root`. A wrapper must name its target in `needs`; it receives the
+target instance and the dependency view in `acquire`. `service(name)` returns
+the outermost provider in that explicit wrapper chain. `allowed_roots` rejects
+providers that introduce an undeclared authority root. Scope exit releases
+only successful acquisitions, in reverse topological order.
+
+T44 exercises `TaskScope` cancellation, await-once behavior, joins before
+provider release, and `VirtualScheduler`. The scheduler records logical input,
+service, and task events with virtual time, seed, and program digest. Its
+bounded queue and explicit external-event path return `UNKNOWN` when a trace
+cannot be replayed deterministically. This fixture does not model arbitrary
+OS scheduling, real clocks, or external I/O.
+
+`RubyVow::Analysis::TraceProperties` checks the four finite history properties
+used by T45. Safety checks submitted states and reports an incomplete depth as
+`UNKNOWN`; progress checks a finite response deadline; conformance compares
+the submitted model and observed event lists in both directions; and
+linearizability enumerates sequential orders that respect real-time precedence
+for up to eight completed calls. Missing completions and search-bound hits are
+`UNKNOWN`. These checks are trace-scoped and do not prove fairness, unbounded
+progress, or universal source-to-model correspondence.

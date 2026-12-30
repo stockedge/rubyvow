@@ -1,0 +1,269 @@
+# frozen_string_literal: true
+
+require "json"
+require "tmpdir"
+require "uri"
+require "pathname"
+require "thread"
+require_relative "core"
+require_relative "cli"
+require_relative "consumers"
+
+module RubyVow
+  module LSP
+    class Server
+      def initialize(analyzer: nil)
+        @documents = {}
+        @versions = {}
+        @roots = []
+        @lock = Mutex.new
+        @analyzer = analyzer || ->(path, _text) { RubyVow::Core.check(path) }
+      end
+
+      def handle(method, params = {})
+        case method
+        when "initialize"
+          root_uri = params["rootUri"] || params.dig("workspaceFolders", 0, "uri")
+          @roots = [uri_to_path(root_uri)].compact
+          { "capabilities" => { "textDocumentSync" => { "openClose" => true, "change" => 1 },
+                                "hoverProvider" => true, "definitionProvider" => true,
+                                "codeActionProvider" => true,
+                                "executeCommandProvider" => { "commands" => ["rubyvow.inspectEvidence"] } },
+            "serverInfo" => { "name" => "RubyVow" } }
+        when "initialized", "exit", "$/cancelRequest"
+          method == "exit" ? (@shutdown_requested ? :exit_success : :exit_failure) : nil
+        when "shutdown"
+          @documents.clear
+          @versions.clear
+          @shutdown_requested = true
+          nil
+        when "textDocument/didOpen"
+          item = params.fetch("textDocument")
+          publish(item.fetch("uri"), item.fetch("text"), item.fetch("version", 0))
+        when "textDocument/didChange"
+          item = params.fetch("textDocument")
+          previous = @documents[item.fetch("uri")]
+          return nil if previous && item.fetch("version", 0) <= previous.fetch(:version)
+          changes = params.fetch("contentChanges")
+          text = changes.last.fetch("text")
+          publish(item.fetch("uri"), text, item.fetch("version", 0))
+        when "textDocument/didClose"
+          uri = params.fetch("textDocument").fetch("uri")
+          @documents.delete(uri)
+          @versions.delete(uri)
+          { "method" => "textDocument/publishDiagnostics", "params" => { "uri" => uri, "diagnostics" => [] } }
+        when "textDocument/hover"
+          doc = @documents[params.dig("textDocument", "uri")]
+          return nil unless doc
+          { "contents" => { "kind" => "markdown", "value" => hover_content(doc) } }
+        when "textDocument/definition"
+          definition(params)
+        when "textDocument/codeAction"
+          document = @documents[params.dig("textDocument", "uri")]
+          return [] unless document
+          [{ "title" => "Review possible contract fix with RubyVow evidence",
+             "kind" => "quickfix", "command" => { "title" => "Inspect RubyVow evidence and counterexample",
+               "command" => "rubyvow.inspectEvidence", "arguments" => [params.dig("textDocument", "uri")] } }]
+        when "workspace/executeCommand"
+          return nil unless params["command"] == "rubyvow.inspectEvidence"
+          document = @documents[Array(params["arguments"]).first]
+          return nil unless document
+          { "contents" => { "kind" => "markdown", "value" => document.fetch(:inspection) } }
+        else
+          raise ArgumentError, "unsupported LSP method: #{method}"
+        end
+      end
+
+      private
+
+      def publish(uri, text, version)
+        accepted = @lock.synchronize do
+          current = @versions[uri]
+          next false if current && version.to_i <= current
+          @versions[uri] = version.to_i
+          true
+        end
+        return nil unless accepted
+        status = "UNKNOWN"
+        message = "analysis incomplete"
+        diagnostics = []
+        report = {}
+        Dir.mktmpdir("rubyvow-lsp") do |dir|
+          path = File.join(dir, File.extname(uri.to_s).match?(/\.rbv?\z/) ? File.basename(uri) : "buffer.rbv")
+          File.binwrite(path, text)
+          report = @analyzer.call(path, text)
+          coverage = RubyVow::Consumers.verify_source_report(path, report)
+          report = coverage.fetch("report")
+          status = report[:status].to_s
+          status = report["status"].to_s if status.empty?
+          errors = report["errors"] || report[:errors]
+          message = Array(errors).map { |error| error[:message] || error["message"] }.compact.join("; ")
+          message = status if message.empty?
+          diagnostics = Array(errors).filter_map do |error|
+            line = error[:line] || error["line"]
+            next unless line
+            column = error[:byte_column] || error["byte_column"] || error[:column] || error["column"] || 0
+            line_text = text.lines[[line.to_i - 1, 0].max].to_s.chomp
+            character = self.class.utf16_column(line_text, column.to_i)
+            { "range" => { "start" => { "line" => [line.to_i - 1, 0].max, "character" => character },
+                           "end" => { "line" => [line.to_i - 1, 0].max, "character" => character + 1 } },
+              "severity" => 1, "source" => "rubyvow", "code" => error[:code] || error["code"],
+              "message" => error[:message] || error["message"] }
+          end
+          consumer = RubyVow::Consumers.diagnostic(status, message)
+          unless %w[PROVED REFUTED ERROR].include?(status)
+            diagnostics << { "range" => { "start" => { "line" => 0, "character" => 0 },
+                                           "end" => { "line" => 0, "character" => 1 } },
+              "severity" => consumer.fetch("severity") == "warning" ? 2 : 3,
+              "source" => "rubyvow", "code" => status, "message" => message }
+          end
+        end
+        current = @lock.synchronize do
+          if @versions[uri] == version.to_i
+            @documents[uri] = { text: text, version: version, status: status, message: message,
+                                report: RubyVow::Consumers.stringify(report),
+                                inspection: JSON.pretty_generate(RubyVow::Consumers.stringify(report)) }
+            true
+          else
+            false
+          end
+        end
+        return nil unless current
+        { "method" => "textDocument/publishDiagnostics", "params" => { "uri" => uri, "diagnostics" => diagnostics } }
+      end
+
+      def definition(params)
+        uri = params.dig("textDocument", "uri")
+        document = @documents[uri]
+        return nil unless document
+        position = params.fetch("position")
+        lines = document.fetch(:text).lines
+        line_index = position.fetch("line").to_i
+        line = lines[line_index].to_s.chomp
+        byte_index = self.class.byte_index_for_utf16(line, position.fetch("character").to_i)
+        prefix = line.byteslice(0, byte_index).to_s.force_encoding(Encoding::UTF_8)
+        suffix = line.byteslice(byte_index..).to_s.force_encoding(Encoding::UTF_8)
+        name = suffix[/\A[\p{Alnum}_!?]+/] || prefix[/[\p{Alnum}_!?]+\z/]
+        return nil unless name
+        @documents.each do |other_uri, other|
+          next if other_uri == uri
+          other.fetch(:text).lines.each_with_index do |source_line, index|
+            next unless source_line.match?(/\bdef\s+(?:self\.)?#{Regexp.escape(name)}(?=\s|\(|$)/)
+            start = source_line.index(name) || 0
+            start_character = self.class.utf16_column(source_line, start)
+            return [{ "uri" => other_uri, "range" => { "start" => { "line" => index, "character" => start_character },
+                                                        "end" => { "line" => index, "character" => start_character + name.encode("UTF-16LE").bytesize / 2 } } }]
+          end
+        end
+        @roots.each do |root|
+          next unless File.directory?(root)
+          Dir.glob(File.join(root, "**", "*.{rb,rbv,rbvs}")).sort.each do |path|
+            next unless File.file?(path)
+            begin
+              File.readlines(path, chomp: true).each_with_index do |source_line, index|
+                next unless source_line.match?(/\b(?:def\s+(?:self\.)?#{Regexp.escape(name)}(?=\s|\(|$)|spec\s+[\w:]+[.#]#{Regexp.escape(name)}\b)/)
+                start = source_line.index(name) || 0
+                start_character = self.class.utf16_column(source_line, start)
+                return [{ "uri" => path_to_uri(Pathname(path).realpath.to_s),
+                          "range" => { "start" => { "line" => index, "character" => start_character },
+                                       "end" => { "line" => index, "character" => start_character + name.encode("UTF-16LE").bytesize / 2 } } }]
+              end
+            rescue SystemCallError, EncodingError
+              next
+            end
+          end
+        end
+        nil
+      end
+
+      def hover_content(document)
+        report = document.fetch(:report, {})
+        obligations = Array(report["obligations"] || report[:obligations])
+        lines = ["RubyVow status: `#{document[:status]}`", "", document[:message].to_s]
+        targets = report["target"] || report[:target]
+        lines << "" << "Targets: `#{Array(targets).join(', ')}`" if targets
+        obligations.each do |obligation|
+          item = RubyVow::Consumers.stringify(obligation)
+          lines << "" << "**#{item['id']}** — `#{item['status']}`" << "Claim: `#{item['claim']}`" if item["id"]
+          lines << "Scope: `#{item['scope']}`; basis: `#{item['basis']}`" if item["scope"] || item["basis"]
+          lines << "Assumptions: #{Array(item['assumptions']).map { |entry| "`#{entry}`" }.join(', ')}" unless Array(item["assumptions"]).empty?
+          lines << "Reason: #{Array(item['reason_codes']).join(', ')}" unless Array(item["reason_codes"]).empty?
+          lines << "Counterexample: `#{JSON.generate(item['counterexample'])}`" if item["counterexample"]
+        end
+        errors = report["errors"] || report[:errors]
+        lines << "" << "Errors: #{Array(errors).map { |error| error[:code] || error['code'] }.compact.join(', ')}" unless Array(errors).empty?
+        lines.join("\n")
+      end
+
+      def uri_to_path(uri)
+        return nil unless uri
+        parsed = URI.parse(uri)
+        return nil unless parsed.scheme == "file"
+        path = URI::DEFAULT_PARSER.unescape(parsed.path.to_s)
+        path = path.delete_prefix("/") if path.match?(/\A\/[A-Za-z]:\//)
+        path.tr("/", File::SEPARATOR)
+      rescue URI::InvalidURIError
+        nil
+      end
+
+      def path_to_uri(path)
+        normalized = path.to_s.tr("\\", "/")
+        URI::File.build(path: normalized.start_with?("/") ? normalized : "/#{normalized}").to_s
+      end
+
+      def self.utf16_column(line, byte_column)
+        prefix = line.to_s.b.byteslice(0, [byte_column.to_i, line.to_s.bytesize].min).to_s.force_encoding(Encoding::UTF_8)
+        prefix.scrub.encode("UTF-16LE").bytesize / 2
+      end
+
+      def self.byte_index_for_utf16(line, character)
+        text = line.to_s
+        used = 0
+        byte_index = 0
+        text.each_char do |char|
+          width = char.encode("UTF-16LE").bytesize / 2
+          return byte_index if used + width > character
+          used += width
+          byte_index += char.bytesize
+          return byte_index if used >= character
+        end
+        text.bytesize
+      end
+    end
+
+    def self.run(input: $stdin, output: $stdout)
+      server = Server.new
+      exit_code = 0
+      loop do
+        header = input.gets
+        break unless header
+        next unless header.downcase.start_with?("content-length:")
+        length = Integer(header.split(":", 2).last.strip, 10)
+        input.gets until (line = input.gets) && line.strip.empty?
+        request = JSON.parse(input.read(length))
+        begin
+          result = server.handle(request.fetch("method"), request["params"] || {})
+          if result == :exit_success || result == :exit_failure
+            exit_code = result == :exit_success ? 0 : 1
+            break
+          end
+          response = if result.is_a?(Hash) && result["method"]
+                       result.merge("jsonrpc" => "2.0")
+                     elsif request.key?("id")
+                       { "jsonrpc" => "2.0", "id" => request["id"], "result" => result }
+                     end
+        rescue ArgumentError => error
+          response = { "jsonrpc" => "2.0", "id" => request["id"],
+                       "error" => { "code" => -32601, "message" => error.message } } if request.key?("id")
+        end
+        next unless response
+        body = JSON.generate(response)
+        output.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+        output.flush
+      end
+      exit_code
+    rescue StandardError
+      4
+    end
+  end
+end

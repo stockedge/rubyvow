@@ -6,10 +6,12 @@ require "digest"
 require "fileutils"
 require "open3"
 require "securerandom"
+require_relative "consumers"
 
 module RubyVow
   module Acceptance
     SUITES = (%w[cli core integration language11 ownership sql transactions quint concurrency translation synthesis packages lsp layers linear results tasks history guarantees models proof-closure soundness checker-mutants end-to-end] + (1..54).map { |n| format("t%02d", n) }).freeze
+    BASE_SUITES = %w[conformance differential rails rubylemma proofs package].freeze
 
     def self.repository_root
       File.expand_path("../..", __dir__)
@@ -17,7 +19,7 @@ module RubyVow
 
     def self.source_inventory(root: repository_root)
       root = File.expand_path(root)
-      patterns = %w[.gitignore README.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bin/* exe/* schemas/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/generate-plan.rb work/resume.md]
+      patterns = %w[.gitignore README.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bootstrap.lock.json bin/* exe/* schemas/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/generate-plan.rb work/resume.md]
       paths = patterns.flat_map { |pattern| Dir[File.join(root, pattern)] }.select do |path|
         File.file?(path) && !path.end_with?(".evidence.json", ".tmp") && !File.basename(path).include?(".tmp-") && !path.end_with?(".lock")
       end.uniq.sort
@@ -36,17 +38,21 @@ module RubyVow
     end
 
     def self.run(argv)
-      suite = nil; all = false; target = "2.0"; output = nil
+      suite = nil; all = false; target = "full-spec"; output = nil; profile = nil
       OptionParser.new do |o|
         o.on("--suite NAME") { |v| suite = v }
         o.on("--all") { all = true }
+        o.on("--profile NAME") { |v| profile = v }
         o.on("--target VERSION") { |v| target = v }
         o.on("--output PATH") { |v| output = v }
       end.parse!(argv)
-      raise "target must be 2.0" unless target == "2.0"
-      names = all ? SUITES : [suite].compact
+      raise "profile must be base" if profile && profile != "base"
+      raise "--profile base requires --all and cannot be combined with --suite" if profile == "base" && (!all || suite)
+      raise "unknown target compatibility value" unless %w[full-spec 2.0].include?(target)
+      all = true if suite.nil? && !all
+      names = profile == "base" ? BASE_SUITES : (all ? SUITES : [suite].compact)
       raise "select --suite or --all" if names.empty?
-      unknown = names - SUITES
+      unknown = names - (SUITES + BASE_SUITES)
       raise "unknown suite(s): #{unknown.join(', ')}" unless unknown.empty?
       results = names.map do |name|
         if supported_suite?(name)
@@ -60,14 +66,14 @@ module RubyVow
       end
       code = if results.any? { |r| r[:failed].to_i.positive? }
                1
-             elsif all
+             elsif all && profile != "base"
                results.all? { |r| r[:status] == "PROVED" } ? 0 : 3
              else
                results.all? { |r| %w[TESTED PROVED].include?(r[:status]) } ? 0 : 3
              end
       aggregate = code == 1 ? "REFUTED" : (results.all? { |r| r[:status] == "PROVED" } ? "PROVED" : (code.zero? ? "TESTED" : "UNKNOWN"))
       inventory = source_inventory
-      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: target, status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
+      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: "full-spec", status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
         totals: {
           suites_expected: results.length,
           suites_executed: results.count { |r| r[:skipped].to_i.zero? },
@@ -79,6 +85,7 @@ module RubyVow
           tests_failed: results.sum { |r| r[:failed].to_i },
           unknown_test_count_suites: results.count { |r| r[:status] == "UNSUPPORTED" && r[:expected].nil? }
         } }
+      report[:profile] = "base" if profile == "base"
       if output
         atomic_write(output, JSON.pretty_generate(report) + "\n")
       end
@@ -114,13 +121,17 @@ module RubyVow
     end
 
     def self.run_test_suite(name)
-      tests = case name
-              when "cli" then ["test/cli_boundary_test.rb"]
-              when "core" then ["test/core_test.rb"]
-              when "integration"
-                Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
+      tests = if BASE_SUITES.include?(name)
+                base_suite_tests(name)
               else
-                ["test/conformance/#{name.upcase}_test.rb"]
+                case name
+                when "cli" then ["test/cli_boundary_test.rb"]
+                when "core" then ["test/core_test.rb"]
+                when "integration"
+                  Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
+                else
+                  ["test/conformance/#{name.upcase}_test.rb"]
+                end
               end
       outputs = tests.map do |rel|
         Open3.capture3({}, RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), File.expand_path("../../#{rel}", __dir__))
@@ -169,6 +180,7 @@ module RubyVow
         skipped: skipped, output: stdout, error: stderr,
         evidence_digest: Digest::SHA256.hexdigest(stdout + stderr), test_manifest_digest: manifest_digest,
         command: tests.map { |t| "ruby -I lib #{t}" }.join(" && "), exit_code: code }
+      result[:consumer_diagnostic] = Consumers.diagnostic(result[:status], "suite #{name}: #{runs} runs, #{failures} failures, #{skipped} skips")
       result[:execution_log_digest] = Digest::SHA256.hexdigest(JSON.generate({
         command: result[:command], output: result[:output], error: result[:error], exit_code: result[:exit_code],
         expected: result[:expected], executed: result[:executed], failed: result[:failed], skipped: result[:skipped]
@@ -177,8 +189,36 @@ module RubyVow
     end
 
     def self.supported_suite?(name)
+      return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
       return true if %w[cli core integration].include?(name)
+      # T54 is a fixed-corpus gate. Individual F01/F02/F12 probes do not
+      # satisfy it; keep the suite visibly unsupported until every mutation
+      # and protected replay requirement is present.
+      return false if name == "t54"
+      # T38 is the complete editor protocol gate; the current LSP subset tests
+      # are useful integration evidence but do not implement definition/fix or
+      # full UTF-16 behavior, so do not auto-promote the conformance ID.
+      return false if name == "t38"
+      # T37 currently tests the local integrity store only, not the four real
+      # dependency families and their verified end-to-end contract routes.
+      return false if name == "t37"
+      # T35 is a primitive translation slice, not the complete K semantics
+      # required by RV23; keep its evidence partial until all constructors and
+      # preservation directions are covered.
+      return false if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
+    end
+
+    def self.base_suite_tests(name)
+      case name
+      when "conformance" then (1..24).map { |n| format("test/conformance/T%02d_test.rb", n) }
+      when "differential" then ["test/conformance/T01_test.rb"]
+      when "rails" then ["test/conformance/T12_test.rb", "test/integration/active_record_boundary_test.rb", "test/integration/rails_snapshot_test.rb"]
+      when "rubylemma" then ["test/conformance/T15_test.rb"]
+      when "proofs" then %w[test/conformance/T03_test.rb test/conformance/T08_test.rb test/conformance/T19_test.rb]
+      when "package" then ["test/base_suites/package_test.rb"]
+      else []
+      end
     end
   end
 end

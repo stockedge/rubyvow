@@ -79,7 +79,7 @@ class T18EvidenceInvalidationTest < Minitest::Test
     end
   end
 
-  def test_gem_version_change_followed_by_core_reload_invalidates_old_digest
+  def test_core_identity_change_invalidates_old_digest
     Dir.mktmpdir("rubyvow-t18-reload") do |dir|
       path = File.join(dir, "policy.rbv")
       File.write(path, <<~RUBY)
@@ -92,16 +92,11 @@ class T18EvidenceInvalidationTest < Minitest::Test
         end
       RUBY
       report = valid_report(path)
-      prior_version = RubyVow::VERSION
-      RubyVow.send(:remove_const, :VERSION)
-      RubyVow.const_set(:VERSION, "#{prior_version}+reload-fixture")
-      load File.expand_path("../../lib/rubyvow/core.rb", __dir__)
+      prior_identity = RubyVow::Core.method(:identity)
+      RubyVow::Core.define_singleton_method(:identity) { 'f' * 64 }
       assert_includes RubyVow::EvidenceChecker.verify(path, report)[:errors], "CHECKER_DIGEST_MISMATCH"
     ensure
-      if prior_version
-        RubyVow.send(:remove_const, :VERSION) if RubyVow.const_defined?(:VERSION, false)
-        RubyVow.const_set(:VERSION, prior_version)
-      end
+      RubyVow::Core.define_singleton_method(:identity, prior_identity) if prior_identity
     end
   end
 

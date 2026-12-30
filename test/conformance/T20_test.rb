@@ -28,6 +28,22 @@ class T20EvidenceFormatTest < Minitest::Test
     end
   end
 
+  def test_duplicate_json_object_keys_are_rejected
+    Dir.mktmpdir("rubyvow-t20-duplicate-json") do |dir|
+      path = File.join(dir, "duplicate.json")
+      File.write(path, '{"schema":3,"schema":3}')
+      output = StringIO.new
+      old = $stdout
+      $stdout = output
+      code = RubyVow::Evidence.replay(["--input", path, "--clean"])
+      report = JSON.parse(output.string)
+      assert_equal 3, code
+      assert_equal "JSON_DUPLICATE_KEY", report.dig("errors", 0, "code")
+    ensure
+      $stdout = old
+    end
+  end
+
   def test_missing_and_duplicated_suite_rows_are_rejected
     names = RubyVow::Acceptance::SUITES
     base = names.map { |name| { "name" => name, "status" => "UNSUPPORTED", "expected" => nil, "executed" => 0, "failed" => 0, "skipped" => 1 } }
@@ -35,6 +51,15 @@ class T20EvidenceFormatTest < Minitest::Test
     duplicated = replay_doc(base + [base.first.dup], clean: true)
     assert_match(/suite inventory mismatch|missing evidence fields/, omitted.fetch(:message))
     assert_match(/duplicate suite entries/, duplicated.fetch(:message))
+  end
+
+  def test_base_profile_accepts_six_named_suites_with_full_spec_scope
+    suites = RubyVow::Acceptance::BASE_SUITES.map do |name|
+      { "name" => name, "status" => "TESTED", "expected" => 1, "executed" => 1, "failed" => 0, "skipped" => 0 }
+    end
+    result = replay_doc(suites, profile: "base")
+    refute_match(/suite inventory mismatch/, result.fetch(:message))
+    assert_equal 3, result.fetch(:code)
   end
 
   def test_nested_clean_replay_is_rejected_before_starting_suite
@@ -47,6 +72,15 @@ class T20EvidenceFormatTest < Minitest::Test
     assert_match(/nested clean replay is forbidden/, result.fetch(:message))
   ensure
     prior ? ENV["RUBYVOW_REPLAY_ACTIVE"] = prior : ENV.delete("RUBYVOW_REPLAY_ACTIVE")
+  end
+
+  def test_unknown_suite_status_is_rejected
+    suites = RubyVow::Acceptance::SUITES.map do |name|
+      { "name" => name, "status" => "UNSUPPORTED", "expected" => nil, "executed" => 0, "failed" => 0, "skipped" => 1 }
+    end
+    suites.first["status"] = "TESTD"
+    result = replay_doc(suites, clean: true)
+    assert_match(/unknown suite status/, result.fetch(:message))
   end
 
   def test_timeout_is_unknown_and_never_a_success
@@ -160,6 +194,46 @@ class T20EvidenceFormatTest < Minitest::Test
     end
   end
 
+  def test_v41_checker_report_requires_matching_goal_and_key_coverage
+    Dir.mktmpdir("rubyvow-v41") do |dir|
+      path = File.join(dir, "policy.rbv")
+      File.write(path, <<~RBV)
+        class V41Policy
+          verified def self.value() -> Integer
+            pure
+            ensures result == 7
+            7
+          end
+        end
+      RBV
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      ids = expected[:obligations].map { |item| item["id"] }
+      goal_material = { "targets" => expected[:obligations].map { |item| item["target"] }.uniq.sort,
+        "goals" => expected[:obligations].map { |item| { "id" => item["id"], "claim" => item["claim"] } }.sort_by { |item| item["id"] } }
+      artifact = "c" * 64
+      report = { "run_id" => "v41-test-run", "policy_digest" => expected[:digest], "input_manifest" => [],
+        "expected_keys" => ids, "checked_keys" => ids,
+        "goal_digest" => Digest::SHA256.hexdigest(JSON.generate(goal_material)),
+        "environment_digest" => "a" * 64, "checker_digest" => "b" * 64,
+        "proof_ref" => ids.map { |id| { "obligation_id" => id, "artifact_digest" => artifact } },
+        "replay_result" => "PROVED", "tcb" => ["Lean kernel"], "reason_codes" => [],
+        "obligations" => ids.map { |id| { "id" => id, "artifact_digest" => artifact,
+          "reason_codes" => [], "assumptions" => [], "trusted_components" => ["Lean kernel"], "dependency_ids" => [] } } }
+      assert RubyVow::Evidence.validate_v41_report!(report, path)
+      report["checked_keys"] = []
+      error = assert_raises(RuntimeError) { RubyVow::Evidence.validate_v41_report!(report, path) }
+      assert_match(/expected\/checked key coverage mismatch/, error.message)
+      report["checked_keys"] = ids
+      report["goal_digest"] = "d" * 64
+      error = assert_raises(RuntimeError) { RubyVow::Evidence.validate_v41_report!(report, path) }
+      assert_match(/goal digest mismatch/, error.message)
+      report["goal_digest"] = Digest::SHA256.hexdigest(JSON.generate(goal_material))
+      report["proof_ref"][0]["artifact_digest"] = "e" * 64
+      error = assert_raises(RuntimeError) { RubyVow::Evidence.validate_v41_report!(report, path) }
+      assert_match(/proof reference digest mismatch/, error.message)
+    end
+  end
+
   private
 
   def passed_suite(name)
@@ -174,7 +248,7 @@ class T20EvidenceFormatTest < Minitest::Test
     row
   end
 
-  def replay_doc(suites, status: "UNKNOWN", complete: false, independent_checker: false, clean: false,
+  def replay_doc(suites, status: "UNKNOWN", complete: false, independent_checker: false, clean: false, profile: nil,
                  source_manifest: nil, source_manifest_digest: nil, sources: nil,
                  repository_manifest: nil, repository_manifest_digest: nil,
                  source_digest: nil,
@@ -184,10 +258,11 @@ class T20EvidenceFormatTest < Minitest::Test
       repository_manifest ||= RubyVow::Acceptance.source_inventory
       repository_manifest_digest ||= Digest::SHA256.hexdigest(JSON.generate(repository_manifest.sort_by { |entry| entry["source_path"] }))
       source_digest ||= RubyVow::Acceptance.source_inventory_digest
-      doc = { schema: 3, run_id: "fixture-run", target: "2.0", status: status, complete: complete,
+      doc = { schema: 3, run_id: "fixture-run", target: "full-spec", status: status, complete: complete,
         independent_checker: independent_checker,
         source_digest: source_digest, repository_manifest: repository_manifest,
         repository_manifest_digest: repository_manifest_digest, plan_digest: plan_digest, suites: suites }
+      doc[:profile] = profile if profile
       doc[:source_manifest] = source_manifest if source_manifest
       doc[:source_manifest_digest] = source_manifest_digest if source_manifest_digest
       doc[:sources] = sources if sources

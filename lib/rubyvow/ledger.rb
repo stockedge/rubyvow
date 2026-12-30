@@ -89,11 +89,12 @@ module RubyVow
     end
 
     def self.next_item(argv)
-      target = "2.0"; format = "text"
+      target = "full-spec"; format = "text"
       OptionParser.new do |o|
         o.on("--target VERSION") { |v| target = v }
         o.on("--format FORMAT", %w[text json]) { |v| format = v }
       end.parse!(argv)
+      target = "full-spec" if target == "2.0"
       data, items = load_plan
       raise "requested target #{target} does not match #{data['target']}" unless target == data["target"]
       item = choose(items)

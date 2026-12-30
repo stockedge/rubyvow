@@ -25,13 +25,13 @@ items = (0..42).map do |n|
   id = format("V%02d", n)
   { "id" => id, "title" => "Verification milestone #{id}", "kind" => "milestone", "state" => "TODO", "priority" => n,
     "depends_on" => vdeps.fetch(id, n.zero? ? [] : [format("V%02d", n - 1)]),
-    "command" => "bin/acceptance --suite #{id.downcase} --target 2.0", "independent_check" => "Independent review of #{id} artifacts and obligations", "evidence" => nil }
+    "command" => "bin/acceptance --suite #{id.downcase} --target full-spec", "independent_check" => "Independent review of #{id} artifacts and obligations", "evidence" => nil }
 end
 items.concat((1..54).map do |n|
   id = format("T%02d", n)
   v = n <= 24 ? format("V%02d", [[n / 2, 1].max, 24].min) : format("V%02d", [n - 12, 42].min)
   { "id" => id, "title" => "Conformance test #{id}", "kind" => "test", "state" => "TODO", "priority" => 100 + n,
-    "depends_on" => [v], "command" => "bin/acceptance --suite #{id.downcase} --target 2.0", "independent_check" => "Independent oracle and reason-specific negative result for #{id}", "evidence" => nil }
+    "depends_on" => [v], "command" => "bin/acceptance --suite #{id.downcase} --target full-spec", "independent_check" => "Independent oracle and reason-specific negative result for #{id}", "evidence" => nil }
 end)
 items.each do |item|
   old = previous[item["id"]]
@@ -39,4 +39,4 @@ items.each do |item|
   item["state"] = old["state"] if old["state"]
   item["evidence"] = old["evidence"] if old.key?("evidence")
 end
-File.write(plan_path, JSON.pretty_generate({ "schema" => 1, "target" => "2.0", "language_spec" => "2.0 revision 3", "items" => items }) + "\n")
+File.write(plan_path, JSON.pretty_generate({ "schema" => 1, "target" => "full-spec", "language_spec" => "2.0 revision 3", "items" => items }) + "\n")

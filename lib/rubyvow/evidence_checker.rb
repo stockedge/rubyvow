@@ -22,7 +22,8 @@ module RubyVow
       RUBY
       result = RubyVow::Verification::ProcessRunner.run(
         [RbConfig.ruby, "-I", lib_root, "-e", script, File.expand_path(path)],
-        input: JSON.generate(stringify(report)), timeout_seconds: timeout_seconds
+        input: JSON.generate(stringify(report)), timeout_seconds: timeout_seconds,
+        env: { "RUBYOPT" => nil, "RUBYLIB" => nil }
       )
       return isolated_failure("independent checker timed out") if result[:timeout]
       return isolated_failure("independent checker exited unsuccessfully: #{result[:err]}") unless result[:status]&.success?
@@ -108,6 +109,51 @@ module RubyVow
       end
       result.value.compact_child_nodes.each { |node| visit.call(node, "") }
       { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies }
+    end
+
+    # A small independent exit inventory for fault injection. It operates on
+    # Prism nodes before producer lowering, so deleting an early return or
+    # raise from a producer view cannot silently shrink the obligation set.
+    # This inventory is intentionally not used to claim method correctness:
+    # unsupported control-flow shapes remain outside the current proof gate.
+    def expected_exit_inventory(source)
+      source = source.dup.force_encoding(Encoding::UTF_8)
+      raise "SOURCE_ENCODING" unless source.valid_encoding?
+      parsed = Prism.parse(source)
+      exits = []
+      walk = lambda do |node, target|
+        return unless node.respond_to?(:type)
+        if %i[return_node].include?(node.type)
+          exits << { "key" => "#{target}:return@#{node.location.start_offset}", "kind" => "return" }
+        elsif node.type == :call_node && node.name == :raise
+          exits << { "key" => "#{target}:raise@#{node.location.start_offset}", "kind" => "raise" }
+        end
+        node.compact_child_nodes.each { |child| walk.call(child, target) } if node.respond_to?(:compact_child_nodes)
+      end
+      visit = lambda do |node, namespace|
+        return unless node.respond_to?(:type)
+        if node.type == :class_node
+          name = slice(source, node.constant_path.location)
+          visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
+        elsif %i[def_node].include?(node.type)
+          target = [namespace, "#", node.name].join
+          walk.call(node.body, target)
+        else
+          node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
+        end
+      end
+      parsed.value.compact_child_nodes.each { |node| visit.call(node, "") }
+      exits.sort_by { |item| item.fetch("key") }
+    end
+
+    def verify_exit_inventory(source, producer_keys)
+      expected = expected_exit_inventory(source).map { |item| item.fetch("key") }.sort
+      actual = Array(producer_keys).map(&:to_s).sort
+      missing = expected - actual
+      extra = actual - expected
+      { "valid" => missing.empty? && extra.empty?, "expected_keys" => expected,
+        "checked_keys" => actual, "missing_keys" => missing, "extra_keys" => extra,
+        "reason_codes" => missing.empty? && extra.empty? ? [] : ["EXIT_INVENTORY_MISMATCH"] }
     end
 
     def verify(path, report)

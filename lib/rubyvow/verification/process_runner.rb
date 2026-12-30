@@ -7,8 +7,9 @@ module RubyVow
     module ProcessRunner
       module_function
 
-      def run(argv, input: nil, timeout_seconds: 10)
-        Open3.popen3(*argv) do |stdin, stdout, stderr, wait_thread|
+      def run(argv, input: nil, timeout_seconds: 10, env: nil)
+        spawn_args = env ? [env, *argv] : argv
+        Open3.popen3(*spawn_args) do |stdin, stdout, stderr, wait_thread|
           out_reader = Thread.new { stdout.read }
           err_reader = Thread.new { stderr.read }
           if input

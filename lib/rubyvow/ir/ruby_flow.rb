@@ -9,6 +9,10 @@ module RubyVow
 
       def self.from_file(path, target)
         source = File.read(path, encoding: 'UTF-8')
+        from_source(source, target)
+      end
+
+      def self.from_source(source, target)
         parsed = Prism.parse(source)
         raise ParseError, parsed.errors.map(&:message).join('; ') unless parsed.success?
         definitions = []

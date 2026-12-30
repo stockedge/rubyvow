@@ -305,7 +305,8 @@ module RubyVow
           elsif text.empty? || text.start_with?('#')
             # Ignore blank and comment lines in the method body.
           else
-            body << { text: lines[i].strip, line: i + 1 }
+            raw_body_line = lines[i]
+            body << { text: text, line: i + 1, column: raw_body_line.bytesize - raw_body_line.lstrip.bytesize }
           end
           i += 1
         end
@@ -327,7 +328,11 @@ module RubyVow
         # Prism parses the Ruby body independently. Contract expressions are parsed by
         # the restricted RubyVow expression parser, never evaluated as Ruby.
         parsed = Prism.parse(body.first[:text])
-        return [nil, i, err('RUBY_SYNTAX', parsed.errors.first.message, body.first[:line] - 1, 0)] unless parsed.success?
+        if !parsed.success?
+          syntax_error = parsed.errors.first
+          return [nil, i, err('RUBY_SYNTAX', syntax_error.message, body.first[:line] - 1,
+                              body.first.fetch(:column, 0) + syntax_error.location.start_offset)]
+        end
         target = [klass, singleton ? '.' : '#', name].compact.join
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,

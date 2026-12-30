@@ -1,35 +1,44 @@
 # RubyVow
 
-RubyVow 2.0.0 is an early, fail closed Ruby contract checker. It currently exposes a gem and command line shell, schema 3 evidence validation, and a resumable milestone ledger. It does not claim RubyVow 2.0 technical completion.
+RubyVow is an early, fail closed Ruby contract checker. It currently exposes a gem and command line shell, schema 3 evidence validation, and a resumable milestone ledger. No public product version has been assigned. The gem's internal `0` placeholder is packaging metadata only.
 
 The gem requires Ruby 3.3 or later, where Prism is available as a default gem.
 
 ## Install locally
 
 ```sh
-gem build rubyvow.gemspec
-gem install --local rubyvow-2.0.0.gem --install-dir work/gem-home
+gem build rubyvow.gemspec --output work/rubyvow.gem
+gem install --local work/rubyvow.gem --install-dir work/gem-home
 ```
 
 ## Commands
 
 ```sh
 bin/rubyvow check path/to/file.rb --format json
+bin/rubyvow effects path/to/file.rb --manifest path/to/effects.json --format json
 bin/rubyvow spec-diff old.rbv new.rbv --format json
 bin/agent-status --format json
-bin/agent-next --target 2.0
-bin/acceptance --all --target 2.0 --output artifacts/final.json
+bin/agent-next --target full-spec
+bin/acceptance --all --target full-spec --output artifacts/final.json
 bin/replay-evidence --input artifacts/final.json --clean
 ```
 
-Solver-backed suites use `RUBYVOW_Z3` when explicitly set in the environment. RubyLemma conformance uses `RUBYLEMMA_ROOT` only when explicitly set; the checkout must match the pinned revision and have a clean worktree. The runner does not search for binaries or checkouts on the user's behalf.
+`full-spec` selects the internal work plan. Local gem builds are for validation only. No release or publishing workflow is provided.
+
+Solver-backed suites use `RUBYVOW_Z3` when explicitly set in the environment. RubyLemma conformance uses `RUBYLEMMA_ROOT` only when explicitly set; the checkout must match the pinned revision and have a clean worktree. The runner does not search for binaries or checkouts on the user's behalf. If a solver result conflicts with an independently replayed counterexample, the CLI exits 4 and records a persistent quarantine for that solver command and binary digest under `.rubyvow/`; subsequent solver calls for that binary return `UNKNOWN` until the local quarantine is reviewed and cleared.
 
 Exit values follow RV12: 0 means the requested proof gate passed, 1 means a checked violation, 2 means bad input/configuration, 3 means unknown/unsupported/stale/incomplete, and 4 means an internal inconsistency. Empty targets and incomplete evidence cannot pass. `PROVED` requires independent checker provenance, Lean kernel checking, no assumptions, and complete obligation coverage. SMT solver output alone is `SMT_VALID`, never `PROVED`.
+
+The `effects` command reads a JSON manifest with `target`, `declared_effects`, and `external_effects`. If the result relies on an approved transitive external effect-contract closure, it reports `CONDITIONAL` with the assumption IDs and digest closure. This scoped effect analysis is incomplete and exits 3; it does not prove a method postcondition.
 
 ## Current scope
 
 The Ruby source parser and soundness kernel are incomplete. Acceptance suites that have not been implemented report `UNSUPPORTED`, exit 3, and are not counted as successful. `cli`, `core`, `integration`, and any landed `TNN` conformance suite run concrete Ruby tests and report `TESTED`; these results never become proof status. A clean replay reruns supported suites before checking completeness. Final proof replay also requires an independent source inventory, exact source/report digests, an independently checked proof report for every source, and complete suite evidence. The implemented boundary checks cover empty obligations, missing evidence, SMT-only claims, producer promotion, counterexamples, omitted/duplicated targets and claims, and incomplete ledger evidence.
 
-Acceptance totals separate observed test cases from unexecuted gates. T01–T54 each count as one planned but unexecuted test while their suites remain unsupported. Named suites without an implemented test harness count as unexecuted suite gates; their test counts are unknown and are not invented.
+Acceptance totals separate observed test cases from unexecuted gates. Each registered T gate counts as one planned gate; supported suites report actual runs, while unsupported suites report an unexecuted gate. Named suites without an implemented test harness have unknown test counts, which are not invented. A passing conformance suite is `TESTED` evidence and does not by itself complete its specification gate.
+
+`rubyvow lsp` exposes stdio JSON-RPC document open/change/close, diagnostics with UTF-16 positions, hover evidence, cross-buffer method lookup including `.rbvs` contracts, stale response rejection, and shutdown. CLI, LSP, and evidence replay share the isolated source-report check. V26 remains partial because code actions inspect evidence without generating edits and the full editor/protected-job matrix has not passed.
+
+`rubyvow specs install|list|audit` manages local contract package manifests. Each package records the gem name/version and allowed range, real `.gem` digest, RBS/contract/effect payload digests, provenance, and verification scope. Install and audit report integrity as `TESTED`; they always keep `trusted: false` and do not approve or prove the package. Use `--store PATH` to select a local package directory. The full RV25/T37 gate remains unsupported until real ActiveRecord, authorization, job, and C-extension dependency routes pass.
 
 Acceptance reports and evidence are generated locally under `artifacts/` by the commands above. Report writes use an exclusive lock and same-directory atomic rename. Reports include a fresh repository source inventory, its digest, the current plan digest, and a digest for each executed suite log. Replay verifies those values against the current checkout even when the report is incomplete; clean replay also reruns every landed suite. These generated files are ignored by Git because they contain machine-specific digests and run details. The latest local report is incomplete until unsupported gates are implemented.

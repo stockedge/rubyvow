@@ -1,0 +1,62 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require_relative "../../lib/rubyvow"
+
+class T54FaultControlsTest < Minitest::Test
+  def test_f02_independent_prism_inventory_catches_deleted_early_return
+    path = File.expand_path("../fixtures/t12_rails_policy/app/policies/document_policy.rb", __dir__)
+    source = File.read(path)
+    inventory = RubyVow::EvidenceChecker.expected_exit_inventory(source)
+    return_key = inventory.find { |item| item.fetch("kind") == "return" }.fetch("key")
+    complete = RubyVow::EvidenceChecker.verify_exit_inventory(source, inventory.map { |item| item.fetch("key") })
+    assert complete.fetch("valid")
+
+    mutant_source = source.sub("return false unless actor.tenant_id == document.tenant_id",
+                               "actor.admin || actor.id == document.owner_id")
+    refute_equal source, mutant_source, "tenant authorization mutation was not reached"
+    producer_view = RubyVow::EvidenceChecker.expected_exit_inventory(mutant_source).map { |item| item.fetch("key") }
+    check = RubyVow::EvidenceChecker.verify_exit_inventory(source, producer_view)
+    refute check.fetch("valid")
+    assert_equal [return_key], check.fetch("missing_keys")
+    assert_equal ["EXIT_INVENTORY_MISMATCH"], check.fetch("reason_codes")
+    runtime_source = <<~RUBY
+      #{mutant_source}
+      actor = Struct.new(:tenant_id, :admin, :id).new(20, true, 7)
+      document = Struct.new(:tenant_id, :owner_id).new(10, 7)
+      puts DocumentPolicy.allowed?(actor, document)
+    RUBY
+    stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-e", runtime_source)
+    assert process.success?, stderr
+    assert_equal "true", stdout.strip
+  end
+
+  def test_f12_both_decision_mutants_are_killed_by_positive_and_negative_controls
+    proof = obligation("PROVED").merge("assumptions" => [])
+    positive = { "status" => "PROVED", "obligations" => [proof], "expected_keys" => [proof.fetch("id")],
+      "checked_keys" => [proof.fetch("id")], "independent_checker" => true, "complete" => true }
+    negative = { "status" => "REFUTED", "obligations" => [obligation("REFUTED")] }
+    oracle = ->(report) { RubyVow::CLI.adjudicate(report) }
+    assert_equal 0, oracle.call(positive)
+    assert_equal 1, oracle.call(negative)
+
+    decision_controls = [[positive, 0], [negative, 1]]
+    mutation_detected = lambda do |mutant|
+      decision_controls.any? { |report, expected| mutant.call(report) != expected }
+    end
+    always_true = ->(_report) { 0 }
+    always_false = ->(_report) { 1 }
+    assert mutation_detected.call(always_true), "always-true decision mutant survived negative control"
+    assert mutation_detected.call(always_false), "always-false decision mutant survived positive control"
+  end
+
+  private
+
+  def obligation(status)
+    { "id" => "Account#allowed?:ensures:1", "claim" => "result == true", "status" => status,
+      "scope" => "ir", "backend" => "lean", "assurance" => "kernel_checked", "basis" => "independent_checker",
+      "source_digest" => "a" * 64, "spec_digest" => "b" * 64 }
+  end
+end

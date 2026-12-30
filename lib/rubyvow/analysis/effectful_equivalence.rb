@@ -1,0 +1,348 @@
+# frozen_string_literal: true
+
+module RubyVow
+  module Analysis
+    # Restricted interpreter for T33 trace comparison. It records observable
+    # calls, yields, scalar writes, return values, and declared exception exits.
+    # Source is parsed with Prism and never evaluated by Ruby.
+    module EffectfulEquivalence
+      Return = Class.new(StandardError) do
+        attr_reader :value
+        def initialize(value) = (@value = value)
+      end
+      Raised = Class.new(StandardError) do
+        attr_reader :type
+        def initialize(type) = (@type = type)
+      end
+      MissingObservation = Class.new(StandardError)
+      ExternalRef = Struct.new(:name)
+      module_function
+
+      def compare(left_source, right_source, target_a:, target_b:, inputs:)
+        left = method_for(left_source, target_a)
+        right = method_for(right_source, target_b)
+        raise ArgumentError, 'method parameters differ' unless left[:params] == right[:params]
+        symbolic = symbolic_compare(left, right, target_a, target_b, inputs)
+        return symbolic if symbolic
+        if inputs.empty?
+          return { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+                   obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
+                                  status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'not_executed',
+                                  counterexample: nil, evidence: { compared_inputs: 0 }, assumptions: [], reason_codes: ['NO_REPLAY_INPUTS'] }],
+                   reason_codes: ['NO_REPLAY_INPUTS'] }
+        end
+        results = inputs.map do |input|
+          l = execute(left, input)
+          r = execute(right, input)
+          mismatch = l != r
+          { input: input, left: l, right: r, mismatch: mismatch }
+        end
+        counterexample = results.find { |result| result[:mismatch] }
+        { schema: 3, target: [target_a, target_b], status: counterexample ? 'REFUTED' : 'TESTED',
+          scope: 'finite input and external-response set', complete: false,
+          obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
+                         status: counterexample ? 'REFUTED' : 'TESTED', backend: 'independent_prism_trace_interpreter',
+                         assurance: 'bounded_replay', counterexample: counterexample,
+                         evidence: { compared_inputs: results.length, observed: results },
+                         assumptions: ['finite supplied input set', 'finite supplied external response map'], reason_codes: [] }],
+          reason_codes: counterexample ? ['OBSERVABLE_TRACE_MISMATCH'] : [] }
+      rescue MissingObservation => error
+        { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+          obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
+                         status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'unknown',
+                         counterexample: nil, evidence: {}, assumptions: [], reason_codes: ['MISSING_EXTERNAL_OBSERVATION'] }],
+          reason_codes: ['MISSING_EXTERNAL_OBSERVATION'], errors: [{ code: 'MISSING_EXTERNAL_OBSERVATION', message: error.message }] }
+      rescue ArgumentError => error
+        { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+          obligations: [], errors: [{ code: 'EFFECTFUL_EQUIV_UNSUPPORTED', message: error.message }], reason_codes: ['EFFECTFUL_EQUIV_UNSUPPORTED'] }
+      end
+
+      def symbolic_compare(left, right, target_a, target_b, replay_inputs)
+        left_paths = trace_paths(left[:body])
+        right_paths = trace_paths(right[:body])
+        declarations = left[:params].map { |name| "(declare-const #{name} Int)" }.join("\n")
+        z3 = Verification::Z3.new
+        theorems = []
+        pairs = []
+        left_paths.each do |lp|
+          right_paths.each do |rp|
+            conditions = lp[:conditions] + rp[:conditions]
+            pre = conditions.empty? ? 'true' : conditions.map { |condition| IR::Expression.new(condition).smt }.join(' ')
+            overlap = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{pre}))")
+            next if overlap[:status] == :unsat
+            return nil if overlap[:status] != :sat
+            if [lp[:result], rp[:result]].include?('__shared_external_result__') && !external_responses_supplied?(lp, rp, replay_inputs)
+              return nil
+            end
+            equal = path_observations_equal?(lp, rp, conditions, declarations, z3)
+            unless equal
+              counterexample = replay_mismatch(left, right, lp, rp, conditions, replay_inputs)
+              return nil unless counterexample
+              obligation = { id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree', status: 'REFUTED', backend: 'independent_prism_trace_interpreter', assurance: 'bounded_concrete_replay', counterexample: counterexample, reason_codes: ['OBSERVABLE_TRACE_MISMATCH'] }
+              return { schema: 3, target: [target_a, target_b], status: 'REFUTED', scope: 'source-derived path trace', complete: false, obligations: [obligation], reason_codes: obligation[:reason_codes] }
+            end
+            pairs << [lp, rp, conditions]
+            if lp[:result] && rp[:result] && lp[:result] != rp[:result]
+              names = left[:params].map { |name| "(#{name} : Int)" }.join(' ')
+              hypotheses = conditions.each_with_index.map { |condition, i| "(h#{i} : #{IR::Expression.new(condition).lean})" }.join(' ')
+              body = "(#{IR::Expression.new(lp[:result]).lean} = #{IR::Expression.new(rp[:result]).lean})"
+              theorems << "theorem trace_pair_#{theorems.length + 1} #{names} #{hypotheses} : #{body} := by omega"
+            end
+          end
+        end
+        return nil if pairs.empty?
+        lean_source = (['import Std', 'set_option autoImplicit false'] + (theorems.empty? ? ['theorem trace_structural : True := by trivial'] : theorems)).join("\n")
+        lean = Verification::Lean.new.check(lean_source)
+        return nil unless lean[:valid]
+        obligation = { id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'for every integer input, both methods have the same return, exception, state, yield, and external call trace',
+                       status: 'CONDITIONAL', backend: 'lean', assurance: 'kernel_checked_generated_trace_model', scope: 'translated source-derived symbolic path trace',
+                       evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], path_pairs: pairs.length },
+                       assumptions: ['Prism trace extraction and pure path-condition lowering', 'matching external calls receive the same response'], counterexample: nil, reason_codes: ['TRACE_TRANSLATION_TCB'] }
+        obligation[:reason_codes] = ['TRACE_TRANSLATION_TCB']
+        { schema: 3, target: [target_a, target_b], status: 'CONDITIONAL', scope: 'translated source-derived symbolic path trace', complete: false, obligations: [obligation], reason_codes: obligation[:reason_codes] }
+      rescue IR::ParseError, ArgumentError
+        nil
+      end
+
+      def trace_paths(body)
+        initial = { conditions: [], events: [], result: nil, exception: nil, terminated: false }
+        paths = walk_nodes(body.is_a?(Prism::StatementsNode) ? body.body : [body].compact, [initial])
+        paths
+      end
+
+      def walk_nodes(nodes, paths)
+        nodes.each do |node|
+          next_paths = []
+          paths.each do |path|
+            if path[:terminated]
+              next_paths << path
+            elsif node.is_a?(Prism::IfNode)
+              condition = node.predicate.location.slice
+              yes = path.merge(conditions: path[:conditions] + [condition], events: path[:events].dup)
+              no = path.merge(conditions: path[:conditions] + ["!(#{condition})"], events: path[:events].dup)
+              next_paths.concat(walk_nodes(node.statements&.body || [], [yes]))
+              alternative = node.subsequent.is_a?(Prism::ElseNode) ? node.subsequent.statements&.body : []
+              next_paths.concat(walk_nodes(alternative || [], [no]))
+            elsif node.is_a?(Prism::ReturnNode)
+              args = node.arguments&.arguments || []
+              next_paths << path.merge(result: args.length == 1 ? args.first.location.slice : nil, terminated: true)
+            elsif node.is_a?(Prism::YieldNode)
+              args = node.arguments&.arguments || []
+              event = { kind: 'yield', receiver: nil, name: 'yield', args: args.map { |arg| arg.location.slice } }
+              next_paths << path.merge(events: path[:events] + [event], result: '__shared_yield_result__')
+            elsif node.is_a?(Prism::LocalVariableWriteNode)
+              raise ArgumentError, 'local assignments are outside symbolic trace subset'
+            elsif node.is_a?(Prism::CallNode) && %i[raise fail].include?(node.name)
+              exception = exception_name((node.arguments&.arguments || []).first)
+              next_paths << path.merge(exception: exception, terminated: true)
+            elsif node.is_a?(Prism::CallNode) && node.receiver && !%w[+ - * == != < <= > >= && ||].include?(node.name.to_s)
+              args = node.arguments&.arguments || []
+              event = { kind: 'call', receiver: node.receiver.location.slice, name: node.name.to_s, args: args.map { |arg| arg.location.slice } }
+              next_paths << path.merge(events: path[:events] + [event], result: '__shared_external_result__')
+            elsif node.is_a?(Prism::InstanceVariableWriteNode)
+              next_paths << path.merge(events: path[:events] + [{ kind: 'state_write', receiver: nil, name: node.name.to_s, args: [node.value.location.slice] }], result: node.value.location.slice)
+            else
+              begin
+                IR::Expression.new(node.location.slice)
+              rescue IR::ParseError
+                raise ArgumentError, "unsupported symbolic trace node #{node.class}"
+              end
+              path[:result] = node.location.slice
+              next_paths << path
+            end
+          end
+          paths = next_paths
+        end
+        paths
+      end
+
+      def path_observations_equal?(left, right, conditions, declarations, z3)
+        return false unless left[:exception] == right[:exception]
+        return false unless left[:events].length == right[:events].length
+        left[:events].zip(right[:events]).each do |a, b|
+          return false unless [a[:kind], a[:receiver], a[:name], a[:args].length] == [b[:kind], b[:receiver], b[:name], b[:args].length]
+          a[:args].zip(b[:args]).each do |l, r|
+            next if l == r
+            unequal = "(not (= #{IR::Expression.new(l).smt} #{IR::Expression.new(r).smt}))"
+            pre = conditions.empty? ? 'true' : conditions.map { |condition| IR::Expression.new(condition).smt }.join(' ')
+            return false unless z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{pre}))\n(assert #{unequal})")[:status] == :unsat
+          end
+        end
+        return true if left[:result] == right[:result] && left[:result].nil?
+        return false unless left[:result] && right[:result]
+        return true if left[:result] == right[:result]
+        pre = conditions.empty? ? 'true' : conditions.map { |condition| IR::Expression.new(condition).smt }.join(' ')
+        unequal = "(not (= #{IR::Expression.new(left[:result]).smt} #{IR::Expression.new(right[:result]).smt}))"
+        z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{pre}))\n(assert #{unequal})")[:status] == :unsat
+      end
+
+      def external_responses_supplied?(left, right, inputs)
+        calls = (left[:events] + right[:events]).select { |event| event[:kind] == 'call' }
+        return true if calls.empty?
+        inputs.any? do |input|
+          responses = input[:responses] || input['responses'] || {}
+          calls.all? { |call| responses.key?("#{call[:receiver]}.#{call[:name]}") }
+        end
+      end
+
+      # A satisfiable path pair with different traces is only a counterexample
+      # after the independent Prism interpreter reproduces it. Prefer supplied
+      # inputs, then search a bounded, constant-aware domain; if that cannot
+      # replay the solver witness, the caller stays conservative.
+      def replay_mismatch(left, right, left_path, right_path, conditions, supplied)
+        candidates = supplied.filter_map do |input|
+          next unless input.respond_to?(:to_h)
+          values = input.to_h.reject { |key, _| key.to_s == 'responses' }.transform_keys(&:to_s)
+          values if values.keys.sort == left[:params].sort
+        end
+        constants = conditions.flat_map { |condition| condition.scan(/\b\d+\b/).map(&:to_i) }
+        domain = ([-2, -1, 0, 1, 2] + constants.flat_map { |value| [value - 1, value, value + 1] }).uniq
+        return nil if left[:params].length > 4 || domain.length**left[:params].length > 4096
+        build = lambda do |index, env|
+          if index == left[:params].length
+            candidates << env unless candidates.include?(env)
+            next
+          end
+          domain.each { |value| build.call(index + 1, env.merge(left[:params][index] => value)) }
+        end
+        build.call(0, {})
+        candidates.each do |input|
+          begin
+            next unless conditions.all? { |condition| IR::Expression.new(condition).evaluate(input) == true }
+            ltrace = execute(left, input)
+            rtrace = execute(right, input)
+            next if ltrace == rtrace
+            return { input: input, left: ltrace, right: rtrace, mismatch: true,
+                     path_pair: { left: left_path[:conditions], right: right_path[:conditions] },
+                     witness_source: 'independent Prism replay' }
+          rescue ArgumentError, IR::ParseError, KeyError, TypeError
+            next
+          end
+        end
+        nil
+      end
+
+      def method_for(source, target)
+        parsed = Prism.parse(source)
+        raise ArgumentError, "invalid Ruby source: #{parsed.errors.first.message}" unless parsed.success?
+        name = target.to_s.split(/[.#]/).last
+        found = []
+        walk = lambda do |node|
+          found << node if node.is_a?(Prism::DefNode) && node.name.to_s == name
+          node.child_nodes.compact.each { |child| walk.call(child) } if node.respond_to?(:child_nodes)
+        end
+        walk.call(parsed.value)
+        raise ArgumentError, "target not unique: #{target}" unless found.length == 1
+        method = found.first
+        params = method.parameters&.requireds&.map { |parameter| parameter.name.to_s } || []
+        raise ArgumentError, 'only required positional parameters are supported' unless method.parameters&.optionals&.empty? && method.parameters.rest.nil? && method.parameters.keywords.empty? && method.parameters.block.nil?
+        { name: name, params: params, body: method.body }
+      end
+
+      def execute(method, supplied)
+        raw = supplied.to_h
+        env = raw.reject { |key, _value| key.to_s == 'responses' }.transform_keys(&:to_s)
+        raise ArgumentError, 'input keys do not match method parameters' unless env.keys.sort == method[:params].sort
+        events = []
+        responses = supplied[:responses] || supplied['responses'] || {}
+        result = begin
+          value = execute_nodes(method[:body], env, events, responses)
+          { value: value, exception: nil }
+        rescue Return => returned
+          { value: returned.value, exception: nil }
+        rescue Raised => raised
+          { value: nil, exception: raised.type }
+        end
+        raise MissingObservation, 'method result depends on an external call without a supplied response' if result[:value].is_a?(ExternalRef)
+        { result: result, events: events }
+      end
+
+      def execute_nodes(node, env, events, responses)
+        nodes = node.is_a?(Prism::StatementsNode) ? node.body : [node].compact
+        value = nil
+        nodes.each do |statement|
+          value = case statement
+                  when Prism::LocalVariableWriteNode
+                    env[statement.name.to_s] = evaluate(statement.value, env, events, responses)
+                  when Prism::IfNode
+                    condition = evaluate(statement.predicate, env, events, responses)
+                    raise MissingObservation, 'external call result controls a branch but has no supplied response' if condition.is_a?(ExternalRef)
+                    branch = condition ? statement.statements : statement.subsequent&.statements
+                    execute_nodes(branch, env, events, responses) if branch
+                  when Prism::ReturnNode
+                    args = statement.arguments&.arguments || []
+                    raise ArgumentError, 'return requires one value' unless args.length == 1
+                    raise Return, evaluate(args.first, env, events, responses)
+                  when Prism::YieldNode
+                    arguments = statement.arguments&.arguments || []
+                    events << ['yield', arguments.map { |arg| evaluate(arg, env, events, responses) }]
+                  else
+                    evaluate(statement, env, events, responses)
+                  end
+        end
+        value
+      end
+
+      def evaluate(node, env, events, responses)
+        case node
+        when Prism::IntegerNode then node.value
+        when Prism::StringNode then node.unescaped
+        when Prism::TrueNode then true
+        when Prism::FalseNode then false
+        when Prism::NilNode then nil
+        when Prism::LocalVariableReadNode then env.fetch(node.name.to_s)
+        when Prism::IfNode then execute_nodes(node, env, events, responses)
+        when Prism::CallNode then evaluate_call(node, env, events, responses)
+        when Prism::InstanceVariableReadNode
+          env.fetch(node.name.to_s)
+        when Prism::InstanceVariableWriteNode
+          value = evaluate(node.value, env, events, responses)
+          env[node.name.to_s] = value
+          events << ['state_write', node.name.to_s, value]
+          value
+        else raise ArgumentError, "unsupported K expression #{node.class}"
+        end
+      end
+
+      def evaluate_call(node, env, events, responses)
+        name = node.name.to_s
+        args = node.arguments&.arguments || []
+        if node.receiver.nil?
+          if %w[raise fail].include?(name)
+            raise Raised, exception_name(args.first)
+          end
+          return env.fetch(name) if args.empty?
+          raise ArgumentError, "unsupported bare call #{name}"
+        end
+        receiver = if node.receiver.is_a?(Prism::CallNode) && node.receiver.receiver.nil? && node.receiver.arguments.nil? && !env.key?(node.receiver.name.to_s)
+                     ExternalRef.new(node.receiver.name.to_s)
+                   else
+                     evaluate(node.receiver, env, events, responses)
+                   end
+        values = args.map { |arg| evaluate(arg, env, events, responses) }
+        raise MissingObservation, 'external call argument depends on an unobserved response' if values.any? { |value| value.is_a?(ExternalRef) }
+        if %w[+ - * == != < <= > >= && ||].include?(name)
+          raise MissingObservation, 'external call result used by an operator without a supplied response' if receiver.is_a?(ExternalRef)
+          return (receiver && values.first) if name == '&&'
+          return (receiver || values.first) if name == '||'
+          return receiver.public_send(name, values.first)
+        end
+        label = node.receiver.slice.to_s
+        events << ['call', label, name, values]
+        response_key = "#{label}.#{name}"
+        responses.fetch(response_key) { ExternalRef.new("unobserved:#{response_key}") }
+      end
+
+      def exception_name(node)
+        return 'RuntimeError' unless node
+        if node.is_a?(Prism::CallNode) && node.receiver.nil?
+          node.name.to_s
+        elsif node.is_a?(Prism::ConstantReadNode)
+          node.name.to_s
+        else
+          raise ArgumentError, 'only direct exception classes are supported'
+        end
+      end
+    end
+  end
+end

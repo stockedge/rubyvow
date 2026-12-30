@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "runtime": {
+    "ruby": { "requirement": ">= 3.3", "required_for": "base" },
+    "prism": { "validated_versions": ["1.8.2", "2.1.0"], "required_for": "base" }
+  },
+  "verification": {
+    "z3": { "version": "5.3.3", "environment": "RUBYVOW_Z3", "required_for": "full" },
+    "lean": { "version": "4.37.1", "environment": "RUBYVOW_LEAN", "required_for": "full" },
+    "rubylemma": { "revision": "415f583d81b16fcb8185e1ba1e2969c956b95342", "environment": "RUBYLEMMA_ROOT", "required_for": "full" }
+  },
+  "rails_fixture": {
+    "bundler": { "version": "2.6.9", "required_for": "full" },
+    "rails": { "version": "8.0.5.2", "required_for": "full" },
+    "sqlite3": { "version": "2.6.0", "required_for": "full" },
+    "rspec-rails": { "version": "8.0.5", "required_for": "full" },
+    "make": { "required_for": "native-rebuild" }
+  }
+}

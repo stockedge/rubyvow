@@ -96,6 +96,8 @@ module RubyVow
                    "REFUTED"
           elsif unknown
                    "UNKNOWN"
+                 elsif !assumptions.empty?
+                   "CONDITIONAL"
                  else
                    "TESTED"
                  end
@@ -106,6 +108,8 @@ module RubyVow
           "excess_effects" => extra, "resolved_calls" => resolved_calls,
           "unresolved_calls" => unresolved_calls, "effect_chains" => chains,
           "assumption_closure" => assumptions.values.sort_by { |item| item["id"] },
+          "assumptions" => assumptions.values.sort_by { |item| item["id"] }.map { |item| item["id"] },
+          "conditional_basis" => assumptions.empty? ? nil : "approved transitive external effect-contract closure",
           "contract_errors" => contract_errors,
           "trust_boundary" => ["Prism AST and this call resolver", "supplied external effect contracts"],
           "reason_codes" => (extra.any? ? ["EFFECT_EXCESS"] : []) + (unresolved_calls.empty? ? [] : ["UNRESOLVED_DISPATCH"]) }
