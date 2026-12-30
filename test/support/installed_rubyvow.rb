@@ -4,6 +4,7 @@ require "tmpdir"
 require "open3"
 require "rbconfig"
 require "digest"
+require "json"
 require "rubygems/package"
 require "rubygems/installer"
 
@@ -31,5 +32,133 @@ module InstalledRubyVow
       end
       yield invoke, gem_root, receipt
     end
+  end
+
+  def verify_installed_gem_in_second_environment(initial_install_receipt:, ordinary_source_path:, baseline_output:,
+                                                  repaired_source_path:, policy_fixture_path:)
+    package_path = File.expand_path(initial_install_receipt.fetch("package_path"))
+    expected_package_digest = initial_install_receipt.fetch("package_digest")
+    return second_environment_failure("INITIAL_PACKAGE_MISSING") unless File.file?(package_path)
+    actual_package_digest = Digest::SHA256.file(package_path).hexdigest
+    return second_environment_failure("INITIAL_PACKAGE_DIGEST_MISMATCH") unless actual_package_digest == expected_package_digest
+
+    Dir.mktmpdir("rubyvow-second-gem-only-") do |directory|
+      second_package = File.join(directory, "rubyvow.gem")
+      FileUtils.cp(package_path, second_package)
+      copied_package_digest = Digest::SHA256.file(second_package).hexdigest
+      gem_home = File.join(directory, "gem-home")
+      Dir.mkdir(gem_home)
+      installer = Gem::Installer.at(second_package, install_dir: gem_home, ignore_dependencies: true,
+        wrappers: false, env_shebang: true)
+      installer.install
+      second_gem_root = File.realpath(File.join(gem_home, "gems", "rubyvow-#{initial_install_receipt.fetch('package_version')}"))
+      copied_source = File.join(directory, "ordinary.rb")
+      FileUtils.cp(ordinary_source_path, copied_source)
+      source_digest = Digest::SHA256.file(copied_source).hexdigest
+      copied_repaired_source = File.join(directory, "document_policy_repaired.rb")
+      copied_policy_fixture = File.join(directory, "document_policy_fixture.json")
+      FileUtils.cp(repaired_source_path, copied_repaired_source)
+      FileUtils.cp(policy_fixture_path, copied_policy_fixture)
+      repaired_source_digest = Digest::SHA256.file(copied_repaired_source).hexdigest
+      fixture_digest = Digest::SHA256.file(copied_policy_fixture).hexdigest
+
+      child = <<~'RUBY'
+        require "json"
+        require "digest"
+        require "rubyvow"
+        expected_gem_root = File.realpath(ARGV.fetch(1))
+        source_path = File.realpath(ARGV.fetch(0))
+        repaired_source_path = File.realpath(ARGV.fetch(4))
+        policy_fixture_path = File.realpath(ARGV.fetch(5))
+        spec = Gem.loaded_specs.fetch("rubyvow")
+        installed_root = File.realpath(spec.full_gem_path)
+        core_path = File.realpath(RubyVow::Core.method(:check).source_location.fetch(0))
+        loaded_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }
+          .map { |path| File.realpath(path) }
+        gem_home = File.realpath(ENV.fetch("GEM_HOME"))
+        expected_gem_home = File.realpath(ARGV.fetch(2))
+        checkout_root = File.realpath(ARGV.fetch(3))
+        load source_path
+        ordinary_output = "#{Ordinary.call}\n"
+        load repaired_source_path
+        rows = JSON.parse(File.read(policy_fixture_path)).fetch("truth_table")
+        Actor = Struct.new(:tenant_id, :admin, :id)
+        Document = Struct.new(:tenant_id, :owner_id)
+        mismatches = rows.reject do |row|
+          actor = Actor.new(row.fetch("same_tenant") ? 10 : 20, row.fetch("admin"), 7)
+          document = Document.new(10, row.fetch("owner") ? actor.id : actor.id + 10_000)
+          DocumentPolicy.allowed?(actor, document) == row.fetch("allowed")
+        end
+        mutation_mismatches = rows.count do |row|
+          mutant = row.fetch("admin") || (row.fetch("same_tenant") && row.fetch("owner"))
+          mutant != row.fetch("allowed")
+        end
+        repair_replay = { "rows" => rows.length, "mismatches" => mismatches.length,
+          "mutation_mismatches" => mutation_mismatches,
+          "repaired_source_sha256" => Digest::SHA256.file(repaired_source_path).hexdigest,
+          "policy_fixture_sha256" => Digest::SHA256.file(policy_fixture_path).hexdigest }
+        checks = {
+          "loaded_gem_is_second_install" => installed_root == expected_gem_root,
+          "core_is_from_second_install" => core_path.start_with?(expected_gem_root + File::SEPARATOR),
+          "all_rubyvow_features_are_from_second_install" => !loaded_features.empty? &&
+            loaded_features.all? { |path| path.start_with?(expected_gem_root + File::SEPARATOR) },
+          "isolated_gem_home_matches" => gem_home == expected_gem_home,
+          "checkout_absent_from_load_path" => $LOAD_PATH.none? { |path|
+            expanded = File.expand_path(path)
+            expanded == checkout_root || expanded.start_with?(checkout_root + File::SEPARATOR)
+          },
+          "checkout_absent_from_gem_paths" => Gem.path.none? { |path|
+            expanded = File.expand_path(path)
+            expanded == checkout_root || expanded.start_with?(checkout_root + File::SEPARATOR)
+          },
+          "eight_case_policy_matches_fixture" => rows.length == 8 && mismatches.empty?,
+          "admin_precedence_mutation_is_detected" => mutation_mismatches.positive?
+        }
+        puts JSON.generate({ "checks" => checks, "ordinary_output" => ordinary_output,
+          "loaded_feature_count" => loaded_features.length,
+          "core_relative_path" => core_path.delete_prefix(expected_gem_root + File::SEPARATOR).tr("\\", "/"),
+          "source_sha256" => Digest::SHA256.file(source_path).hexdigest, "repair_replay" => repair_replay })
+        exit(checks.values.all? ? 0 : 1)
+      RUBY
+      env = { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home, "RUBYOPT" => nil,
+        "RUBYLIB" => nil, "RUBYVOW_Z3" => nil, "RUBYLEMMA_ROOT" => nil }
+      checkout_root = File.expand_path("../..", __dir__)
+      stdout, stderr, process = Open3.capture3(env, RbConfig.ruby, "-e", child,
+        copied_source, second_gem_root, gem_home, checkout_root, copied_repaired_source,
+        copied_policy_fixture, chdir: directory)
+      payload = JSON.parse(stdout)
+      checks = payload.fetch("checks")
+      repair_replay = payload.fetch("repair_replay")
+      repair_verified = checks.fetch("eight_case_policy_matches_fixture") &&
+        checks.fetch("admin_precedence_mutation_is_detected") && repair_replay.fetch("rows") == 8 &&
+        repair_replay.fetch("mismatches").zero? && repair_replay.fetch("mutation_mismatches").positive? &&
+        repair_replay.fetch("repaired_source_sha256") == repaired_source_digest &&
+        repair_replay.fetch("policy_fixture_sha256") == fixture_digest
+      all_valid = process.success? && checks.values.all? && payload.fetch("source_sha256") == source_digest &&
+        payload.fetch("ordinary_output") == baseline_output && copied_package_digest == expected_package_digest && repair_verified
+      {
+        "status" => all_valid ? "TESTED" : "REFUTED",
+        "verified" => all_valid,
+        "package_sha256" => copied_package_digest,
+        "package_digest_matches_first_environment" => copied_package_digest == expected_package_digest,
+        "source_sha256" => source_digest,
+        "ordinary_output_matches_first_environment" => payload.fetch("ordinary_output") == baseline_output,
+        "checks" => checks,
+        "loaded_feature_count" => payload.fetch("loaded_feature_count"),
+        "core_relative_path" => payload.fetch("core_relative_path"),
+        "repair_replay" => repair_replay.merge("status" => repair_verified ? "TESTED" : "REFUTED",
+          "verified" => repair_verified),
+        "second_install_is_distinct" => File.realpath(initial_install_receipt.fetch("installed_gem_root")) != second_gem_root,
+        "child_exit_code" => process.exitstatus,
+        "child_stdout_sha256" => Digest::SHA256.hexdigest(stdout),
+        "child_stderr_sha256" => Digest::SHA256.hexdigest(stderr)
+      }
+    end
+  rescue JSON::ParserError, KeyError, Errno::ENOENT, Gem::Exception => error
+    second_environment_failure("SECOND_ENVIRONMENT_#{error.class.name.gsub(/[^A-Za-z0-9]/, '_').upcase}")
+  end
+
+  def second_environment_failure(reason)
+    { "status" => "REFUTED", "verified" => false, "reason_code" => reason }
   end
 end

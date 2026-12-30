@@ -160,6 +160,7 @@ module RubyVow
           end
         end
       end
+      translation_certificates = translation_certificates_for(translation_checks, digest)
       if !state_result && !loop_result && input.methods.none? { |m| %w[verified total].include?(m[:mode]) }
         errors << error('NO_VERIFIED_TARGET', 'No verified or total method was found', nil, nil)
       end
@@ -183,6 +184,10 @@ module RubyVow
       if status == 'PROVED' && translation_checks.any? { |item| item[:status] != 'PROVED' }
         status = 'CONDITIONAL'
       end
+      translation_coverage_complete = !translation_checks.empty? &&
+        translation_checks.length == input.methods.count { |method| %w[verified total].include?(method[:mode]) } &&
+        translation_checks.map { |item| item[:target] }.uniq.length == translation_checks.length
+      translation_proved = translation_coverage_complete && translation_checks.all? { |item| item[:status] == 'PROVED' }
       goal_material = {
         'targets' => obligations.map { |o| o[:id].to_s.sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '') }.uniq.sort,
         'goals' => obligations.map { |o| { 'id' => o[:id], 'claim' => o[:claim] } }.sort_by { |o| o['id'].to_s }
@@ -196,7 +201,11 @@ module RubyVow
         goal_digest: Digest::SHA256.hexdigest(JSON.generate(goal_material)),
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },
         obligations: obligations, status: status, errors: errors,
-        translation_checks: translation_checks, translation_complete: !translation_checks.empty? && translation_checks.all? { |item| item[:status] == 'CONDITIONAL' },
+        translation_checks: translation_checks,
+        translation_certificates: translation_certificates,
+        translation_coverage_complete: translation_coverage_complete,
+        translation_proved: translation_proved,
+        translation_complete: translation_proved,
         independent_checker: false, complete: false,
         reason_codes: (errors.map { |e| e[:code] } + (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : [])).uniq,
         environment_digest: environment_digest,
@@ -220,11 +229,117 @@ module RubyVow
           errors: Array(independent_result[:errors])
         }
       end
+      report[:translation_certificate_replay] = replay_translation_certificates(path, report) if replay_candidate
       report
     rescue Errno::ENOENT => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('INPUT_NOT_FOUND', e.message, nil, nil)], reason_codes: ['INPUT_NOT_FOUND'] }
     rescue StandardError => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('CHECKER_ERROR', "#{e.class}: #{e.message}", nil, nil)], reason_codes: ['CHECKER_ERROR'] }
+    end
+
+    # A K certificate is per-target, bound to the exact source body, Lean
+    # source, and reparsed emitted Ruby bytes. It remains conditional and can
+    # never grant release authority by itself.
+    def translation_certificates_for(checks, source_digest)
+      checks.filter_map do |check|
+        obligation = Array(check[:obligations]).one? ? check[:obligations].first : nil
+        evidence = obligation && obligation[:evidence]
+        next unless check[:status] == 'CONDITIONAL' && obligation && evidence.is_a?(Hash)
+        next unless evidence[:lean_valid] == true && evidence[:emitted_ruby_reparsed] == true
+        proof_source = evidence[:lean_source]
+        artifact_bytes = evidence[:emitted_ruby]
+        next unless proof_source.is_a?(String) && artifact_bytes.is_a?(String)
+        artifact_digest = Digest::SHA256.hexdigest(artifact_bytes)
+        next unless evidence[:emitted_ruby_digest] == artifact_digest && evidence[:reparsed_artifact_digest] == artifact_digest
+
+        certificate = {
+          schema: 1, status: 'K_CERTIFICATE_READY', promotion_eligible: false,
+          target: check[:target], obligation_id: obligation[:id], scope: obligation[:scope],
+          source: { digest: source_digest, body_digest: evidence[:source_body_digest], k_ast_digest: evidence[:source_k_ast_digest] },
+          proof: { source: proof_source, digest: Digest::SHA256.hexdigest(proof_source),
+                   kernel_valid: true, used_axioms: evidence[:used_axioms] || [],
+                   approved_axiom_types: evidence[:approved_axiom_types] || {} },
+          artifact: { bytes: artifact_bytes, digest: artifact_digest,
+                      reparsed_digest: evidence[:reparsed_artifact_digest], body_digest: evidence[:emitted_body_digest] },
+          assumptions: obligation[:assumptions], tcb: obligation[:trusted_components] || []
+        }
+        certificate[:certificate_digest] = Digest::SHA256.hexdigest(JSON.generate(canonical_json_material(certificate)))
+        certificate
+      end
+    end
+
+    def canonical_json_material(value)
+      case value
+      when Hash
+        keys = value.keys.map(&:to_s)
+        raise ArgumentError, 'certificate contains colliding string/symbol keys' unless keys.uniq.length == keys.length
+        value.keys.sort_by(&:to_s).to_h { |key| [key.to_s, canonical_json_material(value.fetch(key))] }
+      when Array then value.map { |item| canonical_json_material(item) }
+      else value
+      end
+    end
+
+    # Reuse the release candidate checker as a non-promoting independent
+    # replay. Its source checker runs in an isolated process; its translation
+    # checker regenerates each K proof and exact Ruby artifact from the source.
+    def replay_translation_certificates(path, report)
+      certificates = Array(report[:translation_certificates])
+      checks = Array(report[:translation_checks])
+      targets = Array(report[:target])
+      unless certificates.all? { |item| item.is_a?(Hash) } && checks.all? { |item| item.is_a?(Hash) }
+        return { status: 'REJECTED', candidate_only: true, promotion_eligible: false,
+                 errors: [{ code: 'K_CERTIFICATE_FIELDS', message: 'translation checks and certificates must be objects' }] }
+      end
+      certificate_targets = certificates.map { |item| item[:target] || item['target'] }
+      check_targets = checks.map { |item| item[:target] || item['target'] }
+      unless targets.all? { |item| item.is_a?(String) && !item.empty? } &&
+          certificate_targets.all? { |item| item.is_a?(String) && !item.empty? } &&
+          check_targets.all? { |item| item.is_a?(String) && !item.empty? }
+        return { status: 'REJECTED', candidate_only: true, promotion_eligible: false,
+                 errors: [{ code: 'K_CERTIFICATE_TARGET_INVALID', message: 'source, check, and certificate targets must be nonempty strings' }] }
+      end
+      if targets.uniq.length != targets.length || certificate_targets.uniq.length != certificate_targets.length || check_targets.uniq.length != check_targets.length
+        return { status: 'REJECTED', candidate_only: true, promotion_eligible: false,
+                 errors: [{ code: 'K_CERTIFICATE_DUPLICATE_TARGET', message: 'source, check, and certificate target ids must be unique' }] }
+      end
+      unless !targets.empty? && certificates.length == targets.length && checks.length == targets.length &&
+          certificate_targets.sort == targets.sort && check_targets.sort == targets.sort
+        return { status: 'NOT_RUN', promotion_eligible: false, errors: [{ code: 'K_CERTIFICATE_COVERAGE', message: 'every target must have exactly one supported K certificate' }] }
+      end
+      regenerated_certificates = translation_certificates_for(checks, report[:policy_digest] || report['policy_digest'])
+      expected_by_target = regenerated_certificates.to_h { |item| [item[:target], item] }
+      certificate_mismatch = certificates.any? do |item|
+        target = item[:target] || item['target']
+        supplied_digest = item[:certificate_digest] || item['certificate_digest']
+        material = item.reject { |key, _value| key.to_s == 'certificate_digest' }
+        expected = expected_by_target[target]
+        expected_material = expected&.reject { |key, _value| key.to_s == 'certificate_digest' }
+        supplied_digest != Digest::SHA256.hexdigest(JSON.generate(canonical_json_material(material))) ||
+          expected.nil? || canonical_json_material(material) != canonical_json_material(expected_material)
+      end
+      if certificate_mismatch || expected_by_target.length != certificates.length
+        return { status: 'REJECTED', candidate_only: true, promotion_eligible: false,
+                 errors: [{ code: 'K_CERTIFICATE_MISMATCH', message: 'per-target certificate content, proof, or emitted bytes differ from regenerated translation evidence' }] }
+      end
+
+      root = File.expand_path('../..', __dir__)
+      manifest = {
+        schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
+        targets: targets, source_manifest: report[:input_manifest], expected_keys: report[:expected_keys],
+        generated_artifacts: certificates.map do |certificate|
+          { target: certificate[:target], path: "generated/#{Digest::SHA256.hexdigest(certificate[:target])[0, 16]}.rb",
+            digest: certificate.dig(:artifact, :digest) }
+        end,
+        allowed_axiom_types: Verification::Lean::APPROVED_AXIOM_TYPES
+      }
+      replay = DependencyClosure.replay_candidate(report: report, manifest: manifest, repository_root: root)
+      { status: replay[:status], candidate_only: replay[:candidate_only] == true,
+        promotion_eligible: false, replay_digest: replay[:replay_digest],
+        certificate_digests: certificates.map { |item| item[:certificate_digest] },
+        errors: replay[:errors] || [] }
+    rescue StandardError => error
+      { status: 'UNKNOWN', candidate_only: true, promotion_eligible: false,
+        errors: [{ code: 'K_CERTIFICATE_REPLAY_FAILED', message: "#{error.class}: #{error.message}" }] }
     end
 
     # Compare two pure source methods after independent Prism lowering. SMT_VALID

@@ -119,6 +119,28 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
     assert_equal true, report.dig(:candidate_replay, :valid)
+    assert_equal true, report[:translation_coverage_complete]
+    assert_equal false, report[:translation_proved]
+    assert_equal false, report[:translation_complete]
+    assert_equal 'CANDIDATE_REPLAYED', report.dig(:translation_certificate_replay, :status), report.dig(:translation_certificate_replay).inspect
+    assert_equal false, report.dig(:translation_certificate_replay, :promotion_eligible)
+    assert_nil @checker.replay_translation(source, report)
+
+    tampered_certificate = Marshal.load(Marshal.dump(report))
+    tampered_certificate[:translation_certificates][0][:artifact][:bytes] += "# changed\n"
+    rejected_certificate = RubyVow::Core.replay_translation_certificates(source, tampered_certificate)
+    assert_equal 'K_CERTIFICATE_MISMATCH', rejected_certificate.dig(:errors, 0, :code)
+    tampered_proof = Marshal.load(Marshal.dump(report))
+    tampered_proof[:translation_certificates][0][:proof][:source] += "\n-- changed proof --"
+    proof_digest = RubyVow::Core.canonical_json_material(tampered_proof[:translation_certificates][0].reject { |key, _value| key == :certificate_digest })
+    tampered_proof[:translation_certificates][0][:certificate_digest] = Digest::SHA256.hexdigest(JSON.generate(proof_digest))
+    rejected_proof = RubyVow::Core.replay_translation_certificates(source, tampered_proof)
+    assert_equal 'K_CERTIFICATE_MISMATCH', rejected_proof.dig(:errors, 0, :code)
+    tampered_metadata = Marshal.load(Marshal.dump(report))
+    tampered_metadata[:translation_certificates][0][:scope] = 'generated_ast'
+    rejected_metadata = RubyVow::Core.replay_translation_certificates(source, tampered_metadata)
+    assert_equal 'K_CERTIFICATE_MISMATCH', rejected_metadata.dig(:errors, 0, :code)
+
     manifest = release_manifest(report)
     independent = @checker.replay_candidate(report: report, manifest: manifest)
     assert_equal 'CANDIDATE_REPLAYED', independent[:status], independent.inspect

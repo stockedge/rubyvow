@@ -272,6 +272,7 @@ module RubyVow
     # Regenerate the target mapping and emitted bytes from the current source.
     # Report-supplied booleans and hashes alone cannot establish correspondence.
     def replay_translation(source_path, doc)
+      doc = stringify(doc)
       source = File.binread(source_path)
       expected = Array(doc['target']).map do |target|
         translated = Verification::KCorrespondence.new.check_frontend(source, target: target, path: source_path)
@@ -300,7 +301,7 @@ module RubyVow
       case value
       when Hash
         value.reject { |key, _item| key.to_s == 'lean_output' }.to_h do |key, item|
-          [key, stable_translation_value(item)]
+          [key.to_s, stable_translation_value(item)]
         end
       when Array then value.map { |item| stable_translation_value(item) }
       else value

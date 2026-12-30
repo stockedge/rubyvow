@@ -133,13 +133,17 @@ module RubyVow
         end
         if lean[:valid]
           assumptions = ['Prism-to-K and K-to-Lean encoders preserve source semantics', 'method inputs inhabit the declared K types']
+          trusted_components = ['Prism parser', 'RubyVow source/IR lowering', 'Lean kernel', 'CRuby parser and runtime']
           unless @record_declarations.empty?
             assumptions << 'declared records are generated as ordered immutable CRuby Data.define classes'
+            trusted_components << 'CRuby Data.define ordered immutable record semantics'
           end
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
-                         assumptions: assumptions,
-                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term,
+                         assumptions: assumptions, trusted_components: trusted_components,
+                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true,
+                                     used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {},
+                                     source_term: source_term, ir_term: target_term,
                                      source_body_digest: digest_prism_body(method.body), source_k_ast_digest: Digest::SHA256.hexdigest(JSON.generate(source_tree)),
                                      reparsed_ir_term: emit_ir_ast(reparsed_ir_tree), reparsed_ir_tree: reparsed_ir_tree,
                                      reparsed_ir_digest: Digest::SHA256.hexdigest(JSON.generate(reparsed_ir_tree)),

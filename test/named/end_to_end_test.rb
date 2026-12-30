@@ -178,6 +178,24 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal ["true", "ok"], fields.first(2)
         assert fields.fetch(2).start_with?(File.join(gem_root, "lib") + File::SEPARATOR), fields.fetch(2)
         assert_equal "ok", baseline[0].strip
+        second_environment_replay = verify_installed_gem_in_second_environment(
+          initial_install_receipt: initial_install_receipt, ordinary_source_path: source,
+          baseline_output: baseline[0], repaired_source_path: repaired_policy_path,
+          policy_fixture_path: fixture_path
+        )
+        write_t40_evidence({ "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence",
+          "overall_status" => "INCOMPLETE", "complete" => false,
+          "second_environment_replay" => second_environment_replay,
+          "gaps" => ["finite policy replay is not an external approval or release proof"] })
+        assert_equal "TESTED", second_environment_replay.fetch("status"), second_environment_replay.inspect
+        assert second_environment_replay.fetch("verified")
+        assert second_environment_replay.fetch("second_install_is_distinct")
+        assert second_environment_replay.dig("repair_replay", "verified")
+        assert_equal 8, second_environment_replay.dig("repair_replay", "rows")
+        assert_equal 0, second_environment_replay.dig("repair_replay", "mismatches")
+        assert_operator second_environment_replay.dig("repair_replay", "mutation_mismatches"), :>, 0
+        assert_match(/\A[0-9a-f]{64}\z/, second_environment_replay.dig("repair_replay", "repaired_source_sha256"))
+        assert_match(/\A[0-9a-f]{64}\z/, second_environment_replay.dig("repair_replay", "policy_fixture_sha256"))
         output, error, process = invoke.call("check", source, "--format", "json")
         assert_includes [1, 2, 3, 4], process.exitstatus, error
         check = JSON.parse(output)
@@ -300,16 +318,18 @@ class EndToEndInstalledGemTest < Minitest::Test
             "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
               "two_order_schedule" => two_order_schedule, "quint_rails_child" => orders,
               "concurrency_child" => concurrency },
-            "C_install_remove" => { "status" => (policy.fetch("status") == "TESTED" && update_invalidation.fetch("status") == "INVALIDATED" ? "TESTED" : "UNSUPPORTED"), "ordinary_ruby_before" => baseline[0],
+            "C_install_remove" => { "status" => (policy.fetch("status") == "TESTED" && update_invalidation.fetch("status") == "INVALIDATED" && second_environment_replay.fetch("verified") ? "TESTED" : "PARTIAL"), "ordinary_ruby_before" => baseline[0],
             "ordinary_ruby_with_gem" => installed_probe[0], "ordinary_check" => ordinary_check_output,
               "ordinary_check_error" => ordinary_check_error, "ordinary_check_exit" => ordinary_check_exit,
               "child" => policy, "substitution_control" => substitution,
               "gem_update_invalidation" => update_invalidation,
+              "second_environment_replay" => second_environment_replay,
               "phases" => [
                 { "phase" => "contract-only", "evidence" => contract_only },
                 { "phase" => "language", "evidence" => policy_output.lines.find { |line| line.include?("T40_PHASE=language") }.to_s.strip },
                 { "phase" => "gem-only", "evidence" => policy_output.lines.select { |line| line.include?("RUBYVOW_LOAD_AUDIT=PASS") }.map(&:strip) },
                 { "phase" => "generated-ruby+required-runtime-only", "evidence" => repair_child },
+                { "phase" => "second-installed-gem-policy-replay", "evidence" => second_environment_replay.fetch("repair_replay") },
                 { "phase" => "removed-gem", "evidence" => policy_output.lines.find { |line| line.include?("GEM_REMOVED=") }.to_s.strip }
               ] },
             "D_tasks_replay" => task_evidence.merge("build_output" => build_output, "build_error" => build_error,
@@ -322,6 +342,7 @@ class EndToEndInstalledGemTest < Minitest::Test
           "gaps" => ["permission repair is finite-table proposal evidence, not formal proof or approval",
             ("RV20 Quint/Rails unavailable: #{orders.fetch('missing').join(', ')}" unless orders.fetch("executed")),
             ("RV22 PostgreSQL concurrency unavailable: #{concurrency.fetch('missing').join(', ')}" unless concurrency.fetch("executed")),
+            ("second installed-gem replay incomplete" unless second_environment_replay.fetch("verified")),
             "protected independent release proof is unavailable"].compact,
           "child_outputs" => [policy, orders, concurrency,
             { "test" => "installed-gem-contract-only", "output" => contract_output,
@@ -330,6 +351,7 @@ class EndToEndInstalledGemTest < Minitest::Test
             { "test" => "installed-gem-task-child", "output" => task_evidence.fetch("task_stdout"), "error" => task_evidence.fetch("task_stderr") },
             { "test" => "installed-gem-replay-child", "output" => task_evidence.fetch("replay_stdout"), "error" => task_evidence.fetch("replay_stderr") },
             { "test" => "installed-gem-check", "output" => ordinary_check_output, "error" => ordinary_check_error, "exit_code" => ordinary_check_exit },
+            { "test" => "second-installed-gem-policy-replay", "evidence" => second_environment_replay },
             { "test" => "installed-gem-build-verified-rejection", "output" => build_output, "error" => build_error, "exit_code" => build_exit },
             { "test" => "installed-gem-approval-rejection", "output" => diff_output, "error" => diff_error, "exit_code" => diff_process.exitstatus },
             { "test" => "installed-gem-semantic-repair", "output" => repair_output, "error" => repair_error, "exit_code" => repair_process.exitstatus },

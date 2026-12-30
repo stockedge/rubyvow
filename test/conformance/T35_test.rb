@@ -607,14 +607,34 @@ class T35KCorrespondenceTest < Minitest::Test
       report = RubyVow::Core.check(path)
       assert_equal ['Rule.apply'], report[:target]
       assert_equal ['CONDITIONAL'], report[:translation_checks].map { |item| item[:status] }
-      assert_equal true, report[:translation_complete]
+      assert_equal true, report[:translation_coverage_complete]
+      assert_equal false, report[:translation_proved]
+      assert_equal false, report[:translation_complete]
       correspondence = report.dig(:translation_checks, 0, :obligations, 0)
       assert_equal 'CONDITIONAL', correspondence[:status]
       assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_body_digest))
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_k_ast_digest))
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :emitted_body_digest))
+      certificate = report.fetch(:translation_certificates).fetch(0)
+      assert_equal 'K_CERTIFICATE_READY', certificate[:status]
+      assert_equal false, certificate[:promotion_eligible]
+      assert_equal correspondence.dig(:evidence, :emitted_ruby), certificate.dig(:artifact, :bytes)
+      assert_equal Digest::SHA256.hexdigest(certificate.dig(:proof, :source)), certificate.dig(:proof, :digest)
+      assert_equal Digest::SHA256.hexdigest(JSON.generate(RubyVow::Core.canonical_json_material(certificate.reject { |key, _value| key == :certificate_digest }))), certificate[:certificate_digest]
+      tampered_certificate = Marshal.load(Marshal.dump(report))
+      tampered_certificate[:translation_certificates][0][:artifact][:bytes] += "# changed\n"
+      rejected_certificate = RubyVow::Core.replay_translation_certificates(path, tampered_certificate)
+      assert_equal 'K_CERTIFICATE_MISMATCH', rejected_certificate.dig(:errors, 0, :code)
+      duplicate_certificate = Marshal.load(Marshal.dump(report))
+      duplicate_certificate[:translation_certificates] << duplicate_certificate[:translation_certificates].first.dup
+      rejected_duplicate = RubyVow::Core.replay_translation_certificates(path, duplicate_certificate)
+      assert_equal 'K_CERTIFICATE_DUPLICATE_TARGET', rejected_duplicate.dig(:errors, 0, :code)
       assert_equal true, report[:obligations].all? { |item| item[:claim].start_with?('requires ->') }
+      assert_nil RubyVow::DependencyClosure.replay_translation(path, report)
+      tampered_translation = Marshal.load(Marshal.dump(report))
+      tampered_translation[:translation_checks][0][:status] = 'PROVED'
+      assert_equal 'TRANSLATION_REPLAY_MISMATCH', RubyVow::DependencyClosure.replay_translation(path, tampered_translation).dig(:errors, 0, :code)
 
       record_path = File.join(directory, 'record_policy.rbv')
       File.write(record_path, <<~RBV)
@@ -630,6 +650,7 @@ class T35KCorrespondenceTest < Minitest::Test
       assert_includes record_report[:tcb], 'CRuby Data.define ordered immutable record semantics'
       assert_equal 'CONDITIONAL', record_report.dig(:translation_checks, 0, :status)
       assert_equal 'Point = Data.define(:left, :right)', record_report.dig(:translation_checks, 0, :obligations, 0, :evidence, :record_runtime)
+      assert_includes record_report.dig(:translation_certificates, 0, :tcb), 'CRuby Data.define ordered immutable record semantics'
     end
   end
 end

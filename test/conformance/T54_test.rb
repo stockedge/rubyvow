@@ -8,6 +8,7 @@ require "fileutils"
 require "pathname"
 require "tmpdir"
 require_relative "../../lib/rubyvow"
+require_relative "../../lib/rubyvow/soundness/mutation_corpus"
 
 class T54FaultControlsTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
@@ -142,37 +143,89 @@ class T54FaultControlsTest < Minitest::Test
   def test_general_k_acceptance_soundness_is_kernel_checked_and_mutation_sensitive
     path = File.expand_path("../../lean/RubyVow/KSemantics.lean", __dir__)
     source = File.read(path)
-    checked = RubyVow::Verification::Lean.new.check(source, timeout_seconds: 180)
-    assert checked[:valid], checked[:output]
-    assert_includes checked[:output], "'accepted_post_soundness' depends on axioms:"
-    assert_includes checked[:output], "'RubyVow.Soundness.accept_sound' depends on axioms:"
-    assert_includes checked[:output], "'RubyVow.Soundness.fullK_accept_sound' depends on axioms:"
-    assert_includes checked[:output], "'RubyVow.Soundness.withdraw_positive_accepted' does not depend on any axioms"
-    assert_includes checked[:output], "'RubyVow.Soundness.withdraw_positive_is_sound' depends on axioms:"
-    assert_equal [], checked[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+    checked = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: source, source_path: path)
+    assert_equal "KERNEL_REPLAYED", checked.fetch("status"), checked.inspect
+    assert_equal %w[functions policy source contract body certificate], checked.fetch("generalized_parameters")
+    assert_equal true, checked.fetch("shape_checks").values.all?
+    assert_includes checked.fetch("lean_output"), "'accepted_post_soundness' depends on axioms:"
+    assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.accept_sound' depends on axioms:"
+    assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.fullK_accept_sound' depends on axioms:"
+    assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.rubyvow_t54_expected_fullK_type' depends on axioms:"
+    assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.withdraw_positive_accepted' does not depend on any axioms"
+    assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.withdraw_positive_is_sound' depends on axioms:"
+    assert_empty checked.fetch("unapproved_axioms")
+    assert_match(/not a Ruby-to-K translation proof/, checked.fetch("assurance_scope"))
+    assert_equal false, checked.fetch("protected_replay_complete")
+    summary = RubyVow::Soundness::MutationCorpus.summarize([], replay_general_soundness: true)
+    assert_equal true, summary.fetch("general_soundness_theorem_replayed"), summary.inspect
+    assert_equal checked.fetch("source_digest"), summary.dig("general_soundness", "source_digest")
+    assert_equal false, summary.fetch("protected_replay_complete")
+    assert_equal "INCOMPLETE", summary.fetch("status")
+    assert_raises(ArgumentError) do
+      RubyVow::Soundness::MutationCorpus.summarize([], general_soundness: { "status" => "KERNEL_REPLAYED" })
+    end
+    checked_in_path = File.expand_path("../../lean/RubyVow/KSemantics.lean", __dir__)
+    unreadable = with_file_read_failure(checked_in_path) do
+      RubyVow::Soundness::MutationCorpus.summarize([], replay_general_soundness: true)
+    end
+    assert_equal false, unreadable.fetch("general_soundness_theorem_replayed")
+    assert_equal "REJECTED", unreadable.dig("general_soundness", "status")
 
     mutant = source.sub("  unfold accepts at haccepted\n  rw [eval_preserved, erased_preserved]\n  exact haccepted",
                         "  unfold accepts at haccepted\n  exact haccepted")
     refute_equal source, mutant
-    rejected = RubyVow::Verification::Lean.new.check(mutant, timeout_seconds: 180)
-    refute rejected[:valid], "K acceptance soundness theorem mutation unexpectedly compiled"
+    rejected = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: mutant, source_path: path)
+    assert_equal "REJECTED", rejected.fetch("status"), "general theorem mutation unexpectedly replayed: #{rejected.inspect}"
 
     contract_mutant = source.sub(
       "source = withdrawSource ∧\n    contract = .withdraw ∧",
       "source = withdrawSource ∨\n    contract = .withdraw ∧")
     refute_equal source, contract_mutant, "accept contract decision mutation did not reach its target"
-    rejected_contract = RubyVow::Verification::Lean.new.check(contract_mutant, timeout_seconds: 180)
-    refute rejected_contract[:valid], "accept_sound accepted an unchecked contract branch"
+    rejected_contract = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: contract_mutant, source_path: path)
+    assert_equal "REJECTED", rejected_contract.fetch("status"), "accept_sound accepted an unchecked contract branch"
 
     translation_mutant = source.sub(
       "policy.requiredTargets ≠ [] ∧ body = lower source",
       "policy.requiredTargets ≠ [] ∨ body = lower source")
     refute_equal source, translation_mutant, "full-K translation guard mutation did not reach its target"
-    rejected_translation = RubyVow::Verification::Lean.new.check(translation_mutant, timeout_seconds: 180)
-    refute rejected_translation[:valid], "full-K accept dropped exact source/output binding"
+    rejected_translation = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: translation_mutant, source_path: path)
+    assert_equal "REJECTED", rejected_translation.fetch("status"), "full-K accept dropped exact source/output binding"
+
+    weakened_theorem = <<~LEAN.chomp
+      theorem fullK_accept_sound
+          (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
+          (contract : FullKContract) (body : IRExpr)
+          (certificate : FullKCertificate functions policy source contract body)
+          (haccepted : fullKAccept policy source contract body certificate = true) :
+          /- ∀ environment, policy.admitted environment → contract.pre environment →
+             observationsK functions environment source = observationsIR functions environment body ∧
+             policy.requiresTotal = true → terminates functions environment body -/
+          fullKCovers policy certificate := by
+        have hcheck : certificate.targetKeys = policy.requiredTargets ∧
+            policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source := of_decide_eq_true haccepted
+        exact ⟨hcheck.1, hcheck.2.1, hcheck.2.2.1⟩
+    LEAN
+    weakened_source = source.sub(/^theorem fullK_accept_sound\b.*?(?=^def withdrawPositiveEnvironment)/m, weakened_theorem + "\n\n")
+    refute_equal source, weakened_source, "weaker proposition mutation did not reach its target"
+    weakened = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: weakened_source, source_path: path)
+    assert_equal true, weakened.fetch("shape_checks").values.all?, weakened.inspect
+    assert_equal false, weakened.fetch("typed_witness_replayed"), weakened.inspect
+    assert_equal "REJECTED", weakened.fetch("status"), "regex-compatible weaker theorem passed the typed witness"
   end
 
   private
+
+  def with_file_read_failure(path)
+    singleton = File.singleton_class
+    original = singleton.instance_method(:read)
+    singleton.define_method(:read) do |candidate, *args, **kwargs|
+      raise Errno::EACCES, candidate if File.expand_path(candidate) == path
+      original.bind_call(File, candidate, *args, **kwargs)
+    end
+    yield
+  ensure
+    singleton.define_method(:read, original) if original
+  end
 
   def obligation(status)
     { "id" => "Account#allowed?:ensures:1", "claim" => "result == true", "status" => status,
