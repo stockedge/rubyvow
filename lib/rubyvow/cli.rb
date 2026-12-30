@@ -66,8 +66,18 @@ module RubyVow
           internal = codes.any? { |c| c.to_s.match?(/\A(?:INTERNAL|CHECKER_INTERNAL|EVIDENCE_INCONSISTENT)/) }
           return emit(result, internal ? 4 : 2, opts[:format])
         end
+        conflicts = Array(result["obligations"]).select do |obligation|
+          obligation.is_a?(Hash) && Array(obligation["reason_codes"]).include?("SOLVER_REPLAY_CONFLICT")
+        end
+        unless conflicts.empty?
+          conflict_ids = conflicts.map { |obligation| obligation["id"] }
+          result["status"] = "ERROR"
+          result["quarantine"] = { "status" => "QUARANTINED", "reason_code" => "SOLVER_REPLAY_CONFLICT", "obligation_ids" => conflict_ids }
+          result["errors"] = Array(result["errors"]) + [{ "code" => "SOLVER_REPLAY_CONFLICT", "message" => "Solver and independently replayed counterexample disagree; result quarantined" }]
+          return emit(result, 4, opts[:format])
+        end
         if result.key?("policy_digest") || result.key?("input_manifest")
-          independent = RubyVow::EvidenceChecker.verify(path, result)
+          independent = RubyVow::EvidenceChecker.verify_isolated(path, result)
           result["independent_coverage"] = independent
           unless independent[:valid]
             result["status"] = "ERROR"
@@ -91,6 +101,7 @@ module RubyVow
       obligations = result["obligations"]
       return 3 unless obligations.is_a?(Array) && !obligations.empty?
       return 4 unless obligations.all? { |o| o.is_a?(Hash) }
+      return 4 if obligations.any? { |o| Array(o["reason_codes"]).include?("SOLVER_REPLAY_CONFLICT") }
       required = %w[id claim status scope backend assurance basis source_digest spec_digest]
       return 3 unless obligations.all? { |o| required.all? { |k| o.key?(k) && !o[k].nil? } }
       states = obligations.map { |o| o["status"].to_s }

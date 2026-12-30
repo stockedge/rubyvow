@@ -45,6 +45,8 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     assert_equal 2, @expected.length
     result = RubyVow::EvidenceChecker.verify(@path, @base)
     assert result[:valid], result[:errors].inspect
+    isolated = RubyVow::EvidenceChecker.verify_isolated(@path, @base)
+    assert isolated[:valid], isolated[:errors].inspect
   end
 
   def test_equal_count_swapped_claims_are_rejected

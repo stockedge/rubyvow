@@ -10,11 +10,12 @@ class T31RailsTransactionsTest < Minitest::Test
   ROOT = Pathname(__dir__).join("../..").realpath
   FIXTURE = ROOT.join("test/fixtures/t12_rails_policy")
   HARNESS = <<~'RUBY'
-    app_root = ARGV.fetch(0)
+    app_root, postgres_url = ARGV
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
     require "rubyvow"
+    ActiveRecord::Base.establish_connection(postgres_url) if postgres_url && !postgres_url.empty?
     ActiveRecord::MigrationContext.new(File.join(app_root, "db/migrate")).migrate
     ActiveRecord::Schema.define do
       create_table(:ledger_entries) { |t| t.string :name, null: false }
@@ -54,7 +55,8 @@ class T31RailsTransactionsTest < Minitest::Test
     abort "update_all or read result mismatch" unless observed == ["updated"] && LedgerEntry.find_by(name: "updated")
     abort "write SQL was not observed" if observation.writes.empty?
     abort "read SQL was not observed" if observation.reads.empty?
-    puts "COMMIT=1 EXCEPTION_ROLLBACK=1 EXPLICIT_ROLLBACK=1 AFTER_COMMIT=1 IO_PERSISTS=1 UPDATE_ALL=1 TRACE=#{observation.to_h.fetch('status')}"
+    adapter = postgres_url && !postgres_url.empty? ? "POSTGRESQL" : "SQLITE"
+    puts "#{adapter}_COMMIT=1 EXCEPTION_ROLLBACK=1 EXPLICIT_ROLLBACK=1 AFTER_COMMIT=1 IO_PERSISTS=1 UPDATE_ALL=1 TRACE=#{observation.to_h.fetch('status')}"
   RUBY
 
   def test_real_sqlite_commit_rollback_callbacks_io_and_sql_trace
@@ -63,12 +65,32 @@ class T31RailsTransactionsTest < Minitest::Test
     probe, _err, status = Open3.capture3(ruby, "-e", "require 'rails'; require 'sqlite3'")
     skip "configured Ruby lacks Rails/sqlite3: #{probe}" unless status.success?
 
-    Dir.mktmpdir("rubyvow-t31-rails") do |root|
+    out, err, run = run_harness(ruby, nil)
+    assert run.success?, "real Rails transaction harness failed: #{err}\n#{out}"
+    assert_includes out, "SQLITE_COMMIT=1 EXCEPTION_ROLLBACK=1 EXPLICIT_ROLLBACK=1 AFTER_COMMIT=1 IO_PERSISTS=1 UPDATE_ALL=1 TRACE=observed"
+  end
+
+  if ENV["RUBYVOW_PG_URL"] && !ENV["RUBYVOW_PG_URL"].empty?
+    def test_real_postgresql_commit_rollback_callbacks_and_sql_trace_when_configured
+    ruby = ENV["RUBYVOW_RUBY"]
+    pg_url = ENV["RUBYVOW_PG_URL"]
+    skip "set RUBYVOW_PG_URL to an isolated temporary PostgreSQL database" unless pg_url && !pg_url.empty?
+    skip "set RUBYVOW_RUBY to the isolated Ruby with Rails/pg" unless ruby && File.file?(ruby)
+    probe, _err, status = Open3.capture3({ "GEM_HOME" => ENV["GEM_HOME"], "GEM_PATH" => ENV["GEM_PATH"], "PATH" => ENV["PATH"] }, ruby, "-e", "require 'rails'; require 'pg'")
+    skip "configured Ruby lacks Rails/pg: #{probe}" unless status.success?
+    out, err, run = run_harness(ruby, pg_url)
+    assert run.success?, "real Rails PostgreSQL transaction harness failed: #{err}\n#{out}"
+    assert_includes out, "POSTGRESQL_COMMIT=1 EXCEPTION_ROLLBACK=1 EXPLICIT_ROLLBACK=1 AFTER_COMMIT=1 IO_PERSISTS=1 UPDATE_ALL=1 TRACE=observed"
+    end
+  end
+
+  private
+
+  def run_harness(ruby, postgres_url)
+    Dir.mktmpdir("rubyvow-rv19-rails") do |root|
       app = File.join(root, "app")
       FileUtils.cp_r(FIXTURE.to_s, app)
-      out, err, run = Open3.capture3(ruby, "-I", ROOT.join("lib").to_s, "-e", HARNESS, app)
-      assert run.success?, "real Rails transaction harness failed: #{err}\n#{out}"
-      assert_includes out, "COMMIT=1 EXCEPTION_ROLLBACK=1 EXPLICIT_ROLLBACK=1 AFTER_COMMIT=1 IO_PERSISTS=1 UPDATE_ALL=1 TRACE=observed"
+      Open3.capture3(ruby, "-I", ROOT.join("lib").to_s, "-e", HARNESS, app, postgres_url.to_s)
     end
   end
 end

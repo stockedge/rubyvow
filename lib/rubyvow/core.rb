@@ -16,6 +16,9 @@ require_relative 'verification/checker'
 require_relative 'verification/termination'
 require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
+require_relative 'analysis/enums'
+require_relative 'analysis/finite_collections'
+require_relative 'verification/loop_checker'
 
 module RubyVow
   # The first independently replayable checker. It deliberately reports only
@@ -25,7 +28,7 @@ module RubyVow
     module_function
 
     def checker_digest
-      files = %w[core.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb analysis/types.rb verification/checker.rb verification/termination.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
+      files = %w[core.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb verification/checker.rb verification/termination.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
       root = File.expand_path(__dir__)
       material = files.map do |rel|
         path = File.join(root, rel)
@@ -69,7 +72,7 @@ module RubyVow
       end
       status = if obligations.any? { |o| o[:status] == 'REFUTED' }
                  'REFUTED'
-                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION].include?(e[:code]) }
+                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION].include?(e[:code]) }
                  'ERROR'
                elsif errors.any? || obligations.empty?
                  'UNKNOWN'
@@ -83,6 +86,7 @@ module RubyVow
       {
         schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{VERSION}")[0, 24],
         target: input.methods.map { |m| m[:target] }, policy_digest: digest,
+        enum_declarations: (input.enums || {}).transform_values { |declaration| { variants: declaration.variants, digest: declaration.digest } },
         input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } },
         expected_keys: obligations.map { |o| o[:id] }, checked_keys: obligations.select { |o| o[:status] != 'UNKNOWN' }.map { |o| o[:id] },
         obligations: obligations, status: status, errors: errors,

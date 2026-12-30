@@ -5,6 +5,7 @@ require "optparse"
 require "digest"
 require "fileutils"
 require "open3"
+require "securerandom"
 
 module RubyVow
   module Acceptance
@@ -17,7 +18,9 @@ module RubyVow
     def self.source_inventory(root: repository_root)
       root = File.expand_path(root)
       patterns = %w[.gitignore README.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bin/* exe/* schemas/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/generate-plan.rb work/resume.md]
-      paths = patterns.flat_map { |pattern| Dir[File.join(root, pattern)] }.select { |path| File.file?(path) }.uniq.sort
+      paths = patterns.flat_map { |pattern| Dir[File.join(root, pattern)] }.select do |path|
+        File.file?(path) && !path.end_with?(".evidence.json", ".tmp") && !File.basename(path).include?(".tmp-") && !path.end_with?(".lock")
+      end.uniq.sort
       paths.map do |path|
         { "source_path" => path.delete_prefix(root + File::SEPARATOR).tr("\\", "/"),
           "digest" => Digest::SHA256.file(path).hexdigest }
@@ -77,14 +80,37 @@ module RubyVow
           unknown_test_count_suites: results.count { |r| r[:status] == "UNSUPPORTED" && r[:expected].nil? }
         } }
       if output
-        FileUtils.mkdir_p(File.dirname(File.expand_path(output)))
-        File.write(output, JSON.pretty_generate(report) + "\n")
+        atomic_write(output, JSON.pretty_generate(report) + "\n")
       end
       puts(JSON.generate(report))
       code
     rescue StandardError => e
       puts(JSON.generate({ schema: 3, status: "ERROR", complete: false, errors: [{ code: "ACCEPTANCE_ARGUMENT", message: e.message }] }))
       2
+    end
+
+    def self.atomic_write(path, content)
+      destination = File.expand_path(path)
+      directory = File.dirname(destination)
+      FileUtils.mkdir_p(directory)
+      lock_path = destination + ".lock"
+      lock = File.open(lock_path, File::WRONLY | File::CREAT | File::EXCL, 0o600)
+      temporary = File.join(directory, ".#{File.basename(destination)}.tmp-#{Process.pid}-#{SecureRandom.hex(8)}")
+      begin
+        File.open(temporary, "wb") do |file|
+          file.write(content)
+          file.flush
+          file.fsync
+        end
+        File.rename(temporary, destination)
+      ensure
+        File.delete(temporary) if File.file?(temporary)
+        lock.close
+        File.delete(lock_path) if File.file?(lock_path)
+      end
+      destination
+    rescue Errno::EEXIST
+      raise "acceptance output is locked by a concurrent writer: #{destination}"
     end
 
     def self.run_test_suite(name)
@@ -108,12 +134,18 @@ module RubyVow
       statuses = outputs.map { |output| output[2] }
       process_ok = outputs.length == tests.length && !statuses.empty? && statuses.all? { |s| s && s.success? }
       code = process_ok ? 0 : 1
-      run_counts = stdout.scan(/([0-9]+) runs?, ([0-9]+) assertions?, ([0-9]+) failures?, ([0-9]+) errors?, ([0-9]+) skips?/)
+      count_pattern = /([0-9]+) runs?, ([0-9]+) assertions?, ([0-9]+) failures?, ([0-9]+) errors?, ([0-9]+) skips?/
+      counts_by_process = outputs.map { |output| output[0].to_s.scan(count_pattern) }
+      run_counts = counts_by_process.flatten(1)
       runs = run_counts.sum { |row| row[0].to_i }
       assertions = run_counts.sum { |row| row[1].to_i }
       reported_failures = run_counts.sum { |row| row[2].to_i + row[3].to_i }
       skipped = run_counts.sum { |row| row[4].to_i }
-      process_failures = process_ok ? 0 : [outputs.length - statuses.count { |s| s && s.success? }, 1].max
+      process_failures = outputs.each_with_index.count do |output, index|
+        process_status = statuses[index]
+        reported = counts_by_process[index].sum { |row| row[2].to_i + row[3].to_i }
+        counts_by_process[index].empty? || (!process_status&.success? && reported.zero?)
+      end
       failures = reported_failures + process_failures
       manifest_files = tests.dup
       if name.match?(/\At\d{2}\z/)

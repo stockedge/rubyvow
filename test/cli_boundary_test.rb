@@ -183,6 +183,31 @@ class RubyVowCliBoundaryTest < Minitest::Test
     assert_equal 1, result[:failed]
   end
 
+  def test_acceptance_counts_a_reported_error_once_even_when_process_exits_nonzero
+    require_relative "../lib/rubyvow/acceptance"
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(1)
+    stdout = "1 runs, 2 assertions, 0 failures, 1 errors, 0 skips"
+    result = RubyVow::Acceptance.summarize_outputs("cli", ["test/cli_boundary_test.rb"], [[stdout, "", status]])
+    assert_equal 1, result[:failed]
+    assert_equal "REFUTED", result[:status]
+  end
+
+  def test_acceptance_counts_crash_without_minitest_summary_once
+    require_relative "../lib/rubyvow/acceptance"
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(2)
+    result = RubyVow::Acceptance.summarize_outputs("cli", ["test/cli_boundary_test.rb"], [["boot error", "", status]])
+    assert_equal 1, result[:failed]
+    assert_equal "REFUTED", result[:status]
+  end
+
+  def test_acceptance_counts_missing_summary_as_failure
+    require_relative "../lib/rubyvow/acceptance"
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(0)
+    result = RubyVow::Acceptance.summarize_outputs("cli", ["test/cli_boundary_test.rb"], [["no test output", "", status]])
+    assert_equal 1, result[:failed]
+    assert_equal "REFUTED", result[:status]
+  end
+
   def plan_items
     (0..42).map { |n| { "id" => format("V%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } } +
       (1..54).map { |n| { "id" => format("T%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } }

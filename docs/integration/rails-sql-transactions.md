@@ -5,21 +5,47 @@ workspace's isolated Ruby 3.4 / Rails 8 / SQLite installation. They exercise
 ActiveRecord against a file-backed SQLite database and compare results with
 explicit fixture expectations.
 
-`test/integration/rv18_sqlite_partial_test.rb` covers SQLite `where` with
+`test/integration/rv18_relations_integration_test.rb` covers SQLite and optional
+PostgreSQL `where` with
 `NULL`, inner joins with duplicate rows, `merge`, `find_by` with multiple
 matches and no match, `exists?`, `count`, `pluck`, `to_a`, and the point at
 which a lazy relation emits a SELECT. Its tenant-filter mutation removes the
 tenant predicate and has an explicit outsider-row counterexample.
 
-`test/integration/rv19_sqlite_partial_test.rb` covers a real commit, rollback
+`test/integration/rv19_transactions_integration_test.rb` covers a real commit, rollback
 from an ordinary exception, explicit `ActiveRecord::Rollback`, `after_commit`
 observation, `update_all`, an SQL notification trace, and an external IO marker
 that remains after a transaction rollback. The trace only describes SQL
 observed during the wrapped block.
 
-These are integration tests, not relational proofs. They do not establish the
-required SQL semantics for PostgreSQL, arbitrary tables, all schema constraints,
-collations, implicit casts, default scopes, concurrent transactions, or every
-ActiveRecord adapter. Acceptance must not label RV18 or RV19 verified from these
-SQLite runs. No PostgreSQL server or isolated `initdb` fixture was available in
-the local environment during this run.
+The PostgreSQL branches are opt-in through `RUBYVOW_PG_URL`. They were also run
+against a temporary local PostgreSQL 16.16 cluster in `work/`, using fresh
+databases `rubyvow_rv18` and `rubyvow_rv19`. These runs compare only the listed
+fixture cases; they do not establish all required SQL semantics for every table
+schema, collation, implicit cast, default scope, concurrent transaction, or
+ActiveRecord adapter. The integration suite must not label RV18 or RV19 fully
+verified from these finite fixtures.
+
+`test/integration/rv18_relational_model_test.rb` proves a generic list/filter
+tenant property in Lean and proves an omitted-tenant-filter counterexample. It
+also submits a false theorem control and confirms the Lean checker rejects its
+`sorryAx` error placeholder. This is an independent relation-model proof; it
+does not prove that either ActiveRecord adapter lowers SQL to that model.
+
+To reproduce the local PostgreSQL setup, download the official EDB Windows
+binaries ZIP to `work/`, verify it against the adjacent `.sha256` file, and
+extract it under `work/postgres16`. Initialize a new data directory and start
+the server on an unused local port. The test process needs the isolated `pg`
+gem in `GEM_HOME`/`GEM_PATH` and the PostgreSQL `bin` directory on its process
+`PATH`. Set `RUBYVOW_RUBY` to the isolated Ruby 3.4 executable and set
+`RUBYVOW_PG_URL` to a database created in that temporary cluster. Run only the
+named RV18/RV19 integration files. Stop that cluster with its matching `pg_ctl`
+after the runs; no global install or existing database is used.
+
+The tested archive was `postgresql-16.16-1-windows-x64-binaries.zip` from
+`https://get.enterprisedb.com/postgresql/`, SHA-256
+`5c0d06f3d26a929ecb36dd931409f1e51a4181355794a259b90aae8bffc57a9f`. PowerShell
+`Expand-Archive` did not materialize `pgsql/share` on this host, so `tar -xf
+work/postgresql-16.16-1-windows-x64-binaries.zip -C work/postgres16 pgsql/share`
+was used before `initdb`. The precompiled `pg` gem was version 1.6.2,
+`x64-mingw-ucrt`, installed under `work/pg-gem-home`.

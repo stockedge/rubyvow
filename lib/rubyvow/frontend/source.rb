@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'prism'
+require_relative '../analysis/enums'
+
 module RubyVow
   module Frontend
     class Source
@@ -13,6 +16,14 @@ module RubyVow
 
       def parse
         errors = []
+        enum_declarations = {}
+        unless File.extname(path) == '.rb'
+          begin
+            enum_declarations = Analysis::Enums.parse(source)
+          rescue ArgumentError => e
+            errors << { code: 'INVALID_ENUM', message: e.message, line: 1, column: 0 }
+          end
+        end
         unless source.valid_encoding?
           return Result.new([], [{ code: 'INVALID_UTF8', message: 'RubyVow source must be UTF-8', line: 1, column: 0 }])
         end
@@ -44,7 +55,7 @@ module RubyVow
           line_no = methods.select { |m| m[:target] == target }.last[:header_line]
           errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
         end
-        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors, enum_declarations)
       end
 
       private
@@ -330,6 +341,6 @@ module RubyVow
       end
     end
 
-    Result = Struct.new(:methods, :errors)
+    Result = Struct.new(:methods, :errors, :enums)
   end
 end

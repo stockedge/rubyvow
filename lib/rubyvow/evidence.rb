@@ -134,7 +134,7 @@ module RubyVow
         raise "source digest mismatch" unless Digest::SHA256.file(source_path).hexdigest == entry["source_digest"]
         raise "checker report digest mismatch" unless Digest::SHA256.file(report_path).hexdigest == entry["report_digest"]
         checker_report = stringify(JSON.parse(File.read(report_path)))
-        independent = RubyVow::EvidenceChecker.verify(source_path, checker_report)
+        independent = RubyVow::EvidenceChecker.verify_isolated(source_path, checker_report)
         raise "independent source coverage rejected: #{independent[:errors].join(', ')}" unless independent[:valid]
         replayed = stringify(RubyVow::Core.check(source_path))
         raise "fresh checker run is not independently PROVED" unless replayed["status"] == "PROVED" && replayed["independent_checker"] == true && replayed["complete"] == true

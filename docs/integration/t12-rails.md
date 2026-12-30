@@ -15,15 +15,19 @@ approved for the cross-tenant administrator. The app explicitly uses
 `RAILS_ENV=test`, allows `example.test`, and disables CSRF only in this
 conformance controller so the POST reaches the authorization code.
 
-The contract-stage check currently returns `ERROR` with `UNSUPPORTED_TYPES`
-and `NO_VERIFIED_TARGET`: the frontend does not yet support the policy's Bool
-signature. The test asserts that the contract is rejected and never verified.
-This establishes rejection and concrete mutation behavior, not a verified
-policy contract; T12 remains incomplete as a formal source-to-Rails proof.
+The policy's Bool contract returns `SMT_VALID`; its obligation includes a valid
+Lean proof and an `unsat` Z3 result. A separately parsed contract body is
+evaluated against all eight rows of `document_policy_conformance.json`. A
+mutant changes only the implementation expression to
+`admin || (same_tenant && owner)`, preserves the postcondition, and is refuted
+with the cross-tenant administrator witness. The result remains `SMT_VALID`,
+not kernel-checked `PROVED`; it does not establish source correspondence
+between the production Rails policy and the separate contract fixture.
 
 To run with the preinstalled portable Ruby 3.4 stack:
 
 ```powershell
 $env:RUBYVOW_RUBY = 'C:\Ruby34-x64\bin\ruby.exe'
+$env:RUBYVOW_Z3 = (Resolve-Path '..\..\work\z3_solver\z3_solver-5.3.3.0.data\data\bin\z3.exe').Path
 ruby test/conformance/T12_test.rb
 ```

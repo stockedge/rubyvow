@@ -46,7 +46,13 @@ module RubyVow
           compatible = false
         end
         if !compatible
-          code = @method[:params].any? { |p| p[:type].to_s.end_with?('?') } ? 'NULLABLE_NOT_NARROWED' : (@method[:params].any? { |p| types[p[:type]]&.dig(:kind).to_s == 'newtype' } ? 'TYPE_MISMATCH' : 'RETURN_TYPE_MISMATCH')
+          code = if @method[:params].any? { |p| p[:type].to_s.end_with?('?') }
+                   'NULLABLE_NOT_NARROWED'
+                 elsif @method[:params].any? { |p| types[p[:type]]&.dig(:kind).to_s == 'newtype' } || types[@method[:return_type]]&.dig(:kind).to_s == 'newtype'
+                   'TYPE_MISMATCH'
+                 else
+                   'RETURN_TYPE_MISMATCH'
+                 end
           return unknown_result(code, "Body type #{inferred_body_type} is not compatible with return type #{@method[:return_type]}")
         end
         raise IR::ParseError, 'Contract or body expression uses unsupported syntax' unless pre && posts.all?

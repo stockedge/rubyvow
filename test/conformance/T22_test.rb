@@ -23,6 +23,32 @@ class T22NominalNullableRefinementTest < Minitest::Test
     RBV
     assert_equal 'ERROR', report[:status]
     assert_includes report[:reason_codes], 'TYPE_MISMATCH'
+
+    raw_to_nominal = check(<<~RBV)
+      type Positive = Integer where self > 0
+      newtype TenantId = Positive
+      class T22Ids
+        verified def self.wrap(raw: Integer) -> TenantId
+          ensures result == raw
+          raw
+        end
+      end
+    RBV
+    assert_equal 'ERROR', raw_to_nominal[:status]
+    assert_includes raw_to_nominal[:reason_codes], 'TYPE_MISMATCH'
+
+    nominal_to_raw = check(<<~RBV)
+      type Positive = Integer where self > 0
+      newtype TenantId = Positive
+      class T22Ids
+        verified def self.unwrap(id: TenantId) -> Integer
+          ensures result == id
+          id
+        end
+      end
+    RBV
+    assert_equal 'ERROR', nominal_to_raw[:status]
+    assert_includes nominal_to_raw[:reason_codes], 'TYPE_MISMATCH'
   end
 
   def test_unchecked_nullable_value_is_rejected_but_nil_guard_narrows

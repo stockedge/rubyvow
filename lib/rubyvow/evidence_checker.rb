@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "digest"
+require "json"
+require "rbconfig"
 require "prism"
 require_relative "core"
 require_relative "ir/expression"
@@ -9,6 +11,41 @@ require_relative "verification/lean"
 module RubyVow
   module EvidenceChecker
     module_function
+
+    def verify_isolated(path, report, timeout_seconds: 30)
+      lib_root = File.expand_path("..", __dir__)
+      script = <<~RUBY
+        require "json"
+        require "rubyvow/evidence_checker"
+        input = JSON.parse(STDIN.read)
+        STDOUT.write(JSON.generate(RubyVow::EvidenceChecker.verify(ARGV.fetch(0), input)))
+      RUBY
+      result = RubyVow::Verification::ProcessRunner.run(
+        [RbConfig.ruby, "-I", lib_root, "-e", script, File.expand_path(path)],
+        input: JSON.generate(stringify(report)), timeout_seconds: timeout_seconds
+      )
+      return isolated_failure("independent checker timed out") if result[:timeout]
+      return isolated_failure("independent checker exited unsuccessfully: #{result[:err]}") unless result[:status]&.success?
+      parsed = JSON.parse(result[:out])
+      { valid: parsed["valid"] == true, expected_targets: parsed["expected_targets"],
+        expected_obligations: parsed["expected_obligations"], errors: Array(parsed["errors"]) }
+    rescue JSON::ParserError => error
+      isolated_failure("independent checker returned invalid JSON: #{error.message}")
+    rescue StandardError => error
+      isolated_failure("independent checker failed: #{error.class}: #{error.message}")
+    end
+
+    def stringify(value)
+      case value
+      when Hash then value.to_h { |key, item| [key.to_s, stringify(item)] }
+      when Array then value.map { |item| stringify(item) }
+      else value
+      end
+    end
+
+    def isolated_failure(message)
+      { valid: false, expected_targets: [], expected_obligations: [], errors: ["ISOLATED_CHECKER_FAILURE:#{message}"] }
+    end
 
     # This intentionally uses Prism's tree directly. It does not consume the
     # producer's lowered methods, expected_keys, or path/obligation selection.

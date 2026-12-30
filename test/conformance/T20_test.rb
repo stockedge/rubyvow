@@ -37,6 +37,18 @@ class T20EvidenceFormatTest < Minitest::Test
     assert_match(/duplicate suite entries/, duplicated.fetch(:message))
   end
 
+  def test_nested_clean_replay_is_rejected_before_starting_suite
+    suites = RubyVow::Acceptance::SUITES.map do |name|
+      { "name" => name, "status" => "UNSUPPORTED", "expected" => nil, "executed" => 0, "failed" => 0, "skipped" => 1 }
+    end
+    prior = ENV["RUBYVOW_REPLAY_ACTIVE"]
+    ENV["RUBYVOW_REPLAY_ACTIVE"] = "1"
+    result = replay_doc(suites, clean: true)
+    assert_match(/nested clean replay is forbidden/, result.fetch(:message))
+  ensure
+    prior ? ENV["RUBYVOW_REPLAY_ACTIVE"] = prior : ENV.delete("RUBYVOW_REPLAY_ACTIVE")
+  end
+
   def test_timeout_is_unknown_and_never_a_success
     result = RubyVow::Verification::ProcessRunner.run([RbConfig.ruby, "-e", "sleep 2"], timeout_seconds: 0.01)
     assert_equal true, result[:timeout]
@@ -134,6 +146,17 @@ class T20EvidenceFormatTest < Minitest::Test
       File.write(File.join(dir, "copied-contract.rbv"), "ensures result == 100\n")
       assert File.file?(File.join(dir, "copied-contract.rbv"))
       assert_equal before, RubyVow::Acceptance.source_inventory_digest
+    end
+  end
+
+  def test_generated_evidence_copy_is_not_in_source_inventory
+    Dir.mktmpdir("rubyvow-generated-evidence") do |dir|
+      FileUtils.mkdir_p(File.join(dir, "work"))
+      FileUtils.mkdir_p(File.join(dir, "test", "conformance"))
+      File.write(File.join(dir, "work", "plan.json"), "{}\n")
+      File.write(File.join(dir, "test", "conformance", "T01.evidence.json"), "{}\n")
+      inventory = RubyVow::Acceptance.source_inventory(root: dir)
+      refute inventory.any? { |entry| entry["source_path"].end_with?("T01.evidence.json") }
     end
   end
 
