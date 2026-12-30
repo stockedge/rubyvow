@@ -2,7 +2,6 @@
 
 require 'digest'
 require 'json'
-require 'base64'
 require 'openssl'
 require_relative 'verification/lean'
 
@@ -252,7 +251,7 @@ module RubyVow
       approved_sources = normalize_sources(approval['source_manifest'], root)
       report_sources = normalize_sources(report['input_manifest'], root)
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval source digests differ from the report') unless approved_sources == report_sources
-      signature = Base64.strict_decode64(approval.fetch('signature'))
+      signature = decode_signature(approval.fetch('signature'))
       signed_payload = approval.reject { |key, _value| key == 'signature' }
       public_key = OpenSSL::PKey.read(File.read(real_key_file))
       return rejected('TRUSTED_CHECKER_APPROVAL_SIGNATURE_INVALID', 'approval signature must be Ed25519') unless public_key.oid == 'ED25519'
@@ -326,6 +325,15 @@ module RubyVow
       when Array then value.map { |item| canonical_value(item) }
       else value
       end
+    end
+
+    def decode_signature(value)
+      pattern = /\A(?:[A-Za-z0-9+\/]{4})*(?:[A-Za-z0-9+\/]{2}==|[A-Za-z0-9+\/]{3}=)?\z/
+      raise ArgumentError, 'approval signature is not canonical Base64' unless value.is_a?(String) && value.match?(pattern)
+      decoded = value.unpack1('m0')
+      raise ArgumentError, 'approval signature is not canonical Base64' unless decoded && [decoded].pack('m0') == value
+      raise ArgumentError, 'approval signature must contain 64 bytes' unless decoded.bytesize == 64
+      decoded
     end
 
     def candidate_rejected(code, message)

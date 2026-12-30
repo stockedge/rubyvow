@@ -160,7 +160,7 @@ class T48DependencyClosureTest < Minitest::Test
       'goal_digest' => report['goal_digest'], 'expected_keys' => report['expected_keys'],
       'source_manifest' => report['input_manifest']
     }
-    signature = Base64.strict_encode64(test_key.sign(nil, @checker.canonical_json(payload)))
+    signature = [test_key.sign(nil, @checker.canonical_json(payload))].pack('m0')
 
     Dir.mktmpdir('rubyvow-t48-test-key-') do |directory|
       approval_file = File.join(directory, 'approval.json')
@@ -189,10 +189,18 @@ class T48DependencyClosureTest < Minitest::Test
       policy_mismatch = @checker.external_checker_approval(**options)
       assert_equal 'TRUSTED_CHECKER_APPROVAL_MISMATCH', policy_mismatch.dig(:errors, 0, :code)
 
-      File.write(approval_file, JSON.generate(payload.merge('signature' => Base64.strict_encode64("x" * 64))))
+      File.write(approval_file, JSON.generate(payload.merge('signature' => ["x" * 64].pack('m0'))))
       options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
       tampered = @checker.external_checker_approval(**options)
       assert_equal 'TRUSTED_CHECKER_APPROVAL_SIGNATURE_INVALID', tampered.dig(:errors, 0, :code)
+
+      File.write(approval_file, JSON.generate(payload.merge('signature' => '%%%=')))
+      options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      malformed = @checker.external_checker_approval(**options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_INVALID', malformed.dig(:errors, 0, :code)
+      [nil, '', '%%%=', 'AA=A', 'A==='].each do |bad_value|
+        assert_raises(ArgumentError) { @checker.decode_signature(bad_value) }
+      end
     end
   end
 
