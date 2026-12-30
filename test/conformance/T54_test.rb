@@ -9,6 +9,7 @@ require "pathname"
 require "tmpdir"
 require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/soundness/mutation_corpus"
+require_relative "../../lib/rubyvow/ledger"
 
 class T54FaultControlsTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
@@ -74,6 +75,18 @@ class T54FaultControlsTest < Minitest::Test
       assert_equal "CANDIDATE_REPLAYED", report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
       keys = report.fetch(:expected_keys)
       refute_empty keys
+      report_path = File.join(directory, "identity-report.json")
+      File.write(report_path, JSON.pretty_generate(RubyVow::EvidenceChecker.stringify(report)))
+      source_relative = Pathname.new(source).relative_path_from(Pathname.new(ROOT)).to_s
+      report_relative = Pathname.new(report_path).relative_path_from(Pathname.new(ROOT)).to_s
+      ledger_items = [
+        { "id" => "V23", "state" => "DONE", "depends_on" => [],
+          "evidence" => { "path" => source_relative, "sha256" => Digest::SHA256.file(source).hexdigest } },
+        { "id" => "V36", "state" => "DONE", "depends_on" => ["V23"],
+          "evidence" => { "path" => report_relative, "sha256" => Digest::SHA256.file(report_path).hexdigest } }
+      ]
+      RubyVow::Ledger.refresh_stale!(ledger_items, root: ROOT)
+      assert_equal %w[DONE DONE], ledger_items.map { |item| item.fetch("state") }
 
       # Model the proof dependency graph recorded by this run. Invalidation
       # walks reverse edges so a changed base proof also stales every consumer.
@@ -107,12 +120,22 @@ class T54FaultControlsTest < Minitest::Test
         "cause" => "checker rejected a substituted theorem after artifact digest recomputation" }
       assert_equal keys.sort, invalidated.fetch("stale_keys")
 
-      # Recovery restores the input, replays every obligation, and rechecks
-      # every generated Ruby byte. This yields a candidate only; promotion
-      # still requires a protected checker approval that this test does not mint.
-      replayed = RubyVow::EvidenceChecker.verify_isolated(source, RubyVow::EvidenceChecker.stringify(report))
+      changed_source = original + "\n# T54 source mutation for stale recovery\n"
+      File.binwrite(source, changed_source)
+      RubyVow::Ledger.refresh_stale!(ledger_items, root: ROOT)
+      assert_equal %w[STALE STALE], ledger_items.map { |item| item.fetch("state") }
+      stale_report = RubyVow::EvidenceChecker.verify_isolated(source, RubyVow::EvidenceChecker.stringify(report))
+      refute stale_report.fetch(:valid), stale_report.inspect
+
+      # Restore the source, regenerate its proof report, replay every proof and
+      # generated artifact, then refresh the dependent ledger hashes.
+      File.binwrite(source, original)
+      recovered_report = RubyVow::Core.check(source, replay_candidate: true)
+      assert_equal "SMT_VALID", recovered_report.fetch(:status), recovered_report.inspect
+      replayed = RubyVow::EvidenceChecker.verify_isolated(source, RubyVow::EvidenceChecker.stringify(recovered_report))
       assert replayed.fetch(:valid), replayed.inspect
-      generated = Array(report[:translation_checks]).flat_map do |check|
+      assert_equal recovered_report.fetch(:expected_keys).length, replayed.fetch(:expected_obligations).length
+      generated = Array(recovered_report[:translation_checks]).flat_map do |check|
         Array(check[:obligations]).filter_map do |item|
           digest = item.dig(:evidence, :emitted_ruby_digest)
           next unless digest
@@ -120,17 +143,24 @@ class T54FaultControlsTest < Minitest::Test
         end
       end
       manifest = { "schema" => 1, "artifact_kind" => "release_source", "synthetic_fixture" => false,
-        "targets" => report[:target], "source_manifest" => report[:input_manifest],
-        "expected_keys" => report[:expected_keys], "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES,
+        "targets" => recovered_report[:target], "source_manifest" => recovered_report[:input_manifest],
+        "expected_keys" => recovered_report[:expected_keys], "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES,
         "generated_artifacts" => generated }
-      candidate = RubyVow::DependencyClosure.replay_candidate(report: report, manifest: manifest)
+      candidate = RubyVow::DependencyClosure.replay_candidate(report: recovered_report, manifest: manifest)
       assert_equal "CANDIDATE_REPLAYED", candidate.fetch(:status), candidate.inspect
       assert_equal false, candidate.fetch(:promotion_eligible)
-      promotion = RubyVow::DependencyClosure.check(report: report, manifest: manifest,
+      File.write(report_path, JSON.pretty_generate({ "report" => RubyVow::EvidenceChecker.stringify(recovered_report),
+        "candidate_replay" => RubyVow::EvidenceChecker.stringify(candidate) }))
+      ledger_items[0].dig("evidence")["sha256"] = Digest::SHA256.file(source).hexdigest
+      ledger_items[1].dig("evidence")["sha256"] = Digest::SHA256.file(report_path).hexdigest
+      ledger_items.each { |item| item["state"] = "DONE" }
+      RubyVow::Ledger.refresh_stale!(ledger_items, root: ROOT)
+      assert_equal %w[DONE DONE], ledger_items.map { |item| item.fetch("state") }
+      promotion = RubyVow::DependencyClosure.check(report: recovered_report, manifest: manifest,
         trusted_checker_digest: nil)
       assert_equal "UNKNOWN", promotion.fetch(:status)
       assert_equal "REPORT_NOT_PROVED", promotion.dig(:errors, 0, :code)
-      untrusted_claim = RubyVow::EvidenceChecker.stringify(report).merge(
+      untrusted_claim = RubyVow::EvidenceChecker.stringify(recovered_report).merge(
         "status" => "PROVED", "complete" => true, "independent_checker" => true, "replay_result" => "PROVED")
       approval_gate = RubyVow::DependencyClosure.check(report: untrusted_claim, manifest: manifest,
         trusted_checker_digest: nil)

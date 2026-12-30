@@ -96,6 +96,40 @@ class TrustedCheckerJobTest < Minitest::Test
       skipped = RubyVowTrustedCheckerJob.run_trusted_test(trusted, 'test/conformance/fixture.rb')
       refute_equal 0, skipped.fetch(:exit_code)
       assert_equal 1, skipped.fetch(:skips)
+
+      File.write(test_path, "puts ENV.fetch('RUBYVOW_RUBY')\n")
+      explicit_ruby = RubyVowTrustedCheckerJob.run_trusted_test(trusted, 'test/conformance/fixture.rb',
+        extra_env: { 'RUBYVOW_RUBY' => 'trusted-ruby.exe' })
+      assert_equal 'trusted-ruby.exe', explicit_ruby.fetch(:stdout).strip
+    end
+  end
+
+  def test_t54_corpus_summary_is_required_and_reason_complete
+    corpus_test = { suite: RubyVowTrustedCheckerJob::SUITES.fetch('t54-corpus'), exit_code: 0 }
+    incomplete = { 'status' => 'INCOMPLETE', 'general_soundness_theorem_replayed' => false,
+      'protected_replay_complete' => false }
+    assert_equal ['ERROR', 1], RubyVowTrustedCheckerJob.job_outcome(
+      tests: [corpus_test], candidate_gate: nil, mutation_summary: incomplete)
+
+    complete = { 'status' => 'FINITE_CONTROLS_TESTED', 'general_soundness_theorem_replayed' => true,
+      'protected_replay_complete' => false, 'all_mutations_fired' => true,
+      'mutation_ids' => RubyVow::Soundness::MutationCorpus::IDS,
+      'required_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
+      'observed_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
+      'missing_ids' => [], 'unexpected_ids' => [], 'duplicate_ids' => false,
+      'reason_mismatches' => [], 'case_checks' => RubyVow::Soundness::MutationCorpus::IDS,
+      'general_soundness' => { 'status' => 'KERNEL_REPLAYED' } }
+    assert_equal ['TESTED', 0], RubyVowTrustedCheckerJob.job_outcome(
+      tests: [corpus_test], candidate_gate: nil, mutation_summary: complete)
+  end
+
+  def test_mutation_evidence_reader_rejects_duplicate_json_keys_and_non_objects
+    Dir.mktmpdir('rubyvow-t54-evidence-') do |directory|
+      path = File.join(directory, 'evidence.jsonl')
+      File.write(path, "{\"id\":\"F01\",\"id\":\"F02\"}\n")
+      assert_raises(ArgumentError) { RubyVowTrustedCheckerJob.read_mutation_evidence(path) }
+      File.write(path, "[]\n")
+      assert_raises(ArgumentError) { RubyVowTrustedCheckerJob.read_mutation_evidence(path) }
     end
   end
 
@@ -125,6 +159,7 @@ class TrustedCheckerJobTest < Minitest::Test
     assert_includes workflow, 'path: candidate'
     assert_includes workflow, 'trusted/tools/trusted_checker_job.rb'
     assert_includes workflow, '--replay-source examples/verified_withdraw.rbv'
+    assert_includes workflow, '--suite t48,t54,t54-corpus'
     assert_includes workflow, 'persist-credentials: false'
     refute_includes workflow, 'pull_request_target'
     refute_includes workflow, 'workflow_dispatch'

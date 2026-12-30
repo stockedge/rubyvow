@@ -39,6 +39,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
     item = report.fetch(:obligations).find { |obligation| obligation[:status] == "REFUTED" }
     assert item, "checker produced no concrete refutation"
     record("F01", observed: report[:status], rejected: item[:reason_codes],
+      reason_codes: Array(item[:reason_codes]), statuses: [report[:status]],
       details: { "cruby_actual_100_30" => actual, "contract_expected_100_30" => expected,
         "counterexample" => item[:counterexample] })
   end
@@ -46,6 +47,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
   def test_f02_deleted_early_return_is_named_by_independent_exit_inventory
     baseline = "def boundary(x)\n return 1 if x.nil?\n raise ArgumentError if x < 0\n x\nend\n"
     expected = RubyVow::EvidenceChecker.expected_exit_inventory(baseline).map { |item| item.fetch("key") }
+    return_key = expected.find { |key| key.include?(":return@") }
     deleted_return = expected.reject { |key| key.include?(":return@") }
     checked = RubyVow::EvidenceChecker.verify_exit_inventory(baseline, deleted_return)
     refute checked.fetch("valid")
@@ -55,6 +57,9 @@ class MutationCorpusSoundnessTest < Minitest::Test
     refute raise_checked.fetch("valid")
     assert raise_checked.fetch("missing_keys").any? { |key| key.include?(":raise@") }
     record("F02", observed: checked.fetch("reason_codes"), rejected: checked.fetch("missing_keys"),
+      reason_codes: checked.fetch("reason_codes"),
+      controls: { "deleted_return_named" => checked.fetch("missing_keys").include?(return_key),
+        "deleted_raise_named" => raise_checked.fetch("missing_keys").any? { |key| key.include?(":raise@") } },
       details: { "baseline_exit_count" => expected.length, "producer_exit_count" => deleted_return.length,
         "deleted_raise_key" => raise_checked.fetch("missing_keys").find { |key| key.include?(":raise@") } })
   end
@@ -80,7 +85,9 @@ class MutationCorpusSoundnessTest < Minitest::Test
     no_targets["target"] = []
     no_target_result = RubyVow::EvidenceChecker.verify(path, no_targets)
     assert_includes no_target_result.fetch(:errors), "TARGET_SET_MISMATCH"
+    f03_codes = [duplicate_result, missing_result, target_result, no_target_result].flat_map { |item| item.fetch(:errors) }.map { |item| item.split(":", 2).first }.uniq
     record("F03", observed: [duplicate_result[:errors], missing_result[:errors], target_result[:errors], no_target_result[:errors]],
+      reason_codes: f03_codes,
       rejected: %w[OBLIGATION_DUPLICATE OBLIGATION_COVERAGE_MISMATCH TARGET_SET_MISMATCH],
       details: { "baseline_obligations" => base.fetch("obligations").length,
         "duplicate_obligations" => duplicate.fetch("obligations").length, "missing_obligations" => missing.fetch("obligations").length,
@@ -116,7 +123,9 @@ class MutationCorpusSoundnessTest < Minitest::Test
       assert result.fetch(:errors).any? { |error| error.start_with?("PROOF_CLAIM_MISMATCH:") }
       result.fetch(:errors)
     end
+    f04_codes = [claim_result.fetch(:errors), ignored_claim_result.fetch(:errors), theorem_errors].flatten.map { |item| item.split(":", 2).first }.uniq
     record("F04", observed: [claim_result.fetch(:errors), ignored_claim_result.fetch(:errors), theorem_errors],
+      reason_codes: f04_codes,
       rejected: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH],
       details: { "changed_contract_claim" => "result == 0", "replacement_theorem" => "rubyvow_post_1 : True" })
   end
@@ -146,6 +155,8 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal truncated_result.to_s, stdout.strip
     record("F05", observed: [short.dig(:obligations, 0, :reason_codes), nullable.dig(:obligations, 0, :reason_codes),
       { "integer" => integer.to_s, "source_result" => source_result.to_s, "truncated_result" => stdout.strip }],
+      reason_codes: (Array(short.dig(:obligations, 0, :reason_codes)) + Array(nullable.dig(:obligations, 0, :reason_codes))).uniq,
+      statuses: [short.fetch(:status), nullable.fetch(:status)],
       rejected: "K_CORRESPONDENCE_MISMATCH", details: { "short_circuit_counterexample" => short.dig(:obligations, 0, :counterexample),
         "nil_false_counterexample" => nullable.dig(:obligations, 0, :counterexample), "bigint_bits" => 100 })
   end
@@ -158,6 +169,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal "DEPENDENCY_CYCLE", cycle.dig(:errors, 0, :code)
 
     assumption = { "id" => "goal", "status" => "PROVED", "backend" => "lean", "assurance" => "kernel_checked",
+      "basis" => "relative_to_tcb",
       "assumptions" => ["x > 0", "x <= 0"], "evidence" => { "used_axioms" => [], "approved_axiom_types" => {} } }
     policy = RubyVow::DependencyClosure.validate_axiom_policy([assumption], { "allowed_axiom_types" => {} })
     assert_equal "UNKNOWN", policy.fetch(:status)
@@ -170,6 +182,8 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_includes divergence.fetch(:reason_codes), "NO_NORMAL_EXIT"
     record("F06", observed: [cycle.dig(:errors, 0, :code), policy.dig(:errors, 0, :code),
       divergence.fetch(:reason_codes), "empty obligations exit 3"],
+      reason_codes: [cycle.dig(:errors, 0, :code), policy.dig(:errors, 0, :code), *divergence.fetch(:reason_codes)].compact.uniq,
+      statuses: [cycle.fetch(:status), policy.fetch(:status), divergence.fetch(:status)],
       rejected: %w[DEPENDENCY_CYCLE EXTERNAL_ASSUMPTIONS_PRESENT],
       details: { "cyclic_ids" => %w[A B], "contradictory_assumptions" => assumption.fetch("assumptions"),
         "no_normal_exit" => divergence.fetch(:reason_codes), "empty_obligations_exit" => 3 })
@@ -193,14 +207,20 @@ class MutationCorpusSoundnessTest < Minitest::Test
       RubyVow::Verification::Z3.new.check_unsat("(assert false)")
     end
     assert_equal :unknown, timed_out.fetch(:status)
-    record("F07", observed: [report[:status], report.fetch(:reason_codes), malformed_result, timed_out], rejected: "false UNSAT conflicts with concrete witness; malformed and timeout remain UNKNOWN",
+    record("F07", observed: [report[:status], report.fetch(:reason_codes), malformed_result, timed_out],
+      reason_codes: report.fetch(:reason_codes), statuses: [report.fetch(:status), malformed_result.fetch(:status).to_s.upcase, timed_out.fetch(:status).to_s.upcase],
+      controls: { "empty_output_unknown" => malformed_result.fetch(:status) == :unknown,
+        "timeout_unknown" => timed_out.fetch(:status) == :unknown },
+      rejected: "false UNSAT conflicts with concrete witness; malformed and timeout remain UNKNOWN",
       details: { "false_unsat_report_status" => report[:status], "false_unsat_reason_codes" => report.fetch(:reason_codes), "empty_stdout" => malformed_result.fetch(:status).to_s,
         "timeout" => timed_out.fetch(:status).to_s })
   end
 
   def test_f08_unapproved_axiom_and_changed_proof_artifact_are_rejected
     obligation = { "id" => "goal", "status" => "PROVED", "backend" => "lean", "assurance" => "kernel_checked",
-      "assumptions" => [], "evidence" => { "used_axioms" => ["Hidden.bad"], "approved_axiom_types" => { "Hidden.bad" => "False" } } }
+      "basis" => "relative_to_tcb",
+      "assumptions" => [], "axioms" => ["Hidden.bad"],
+      "evidence" => { "used_axioms" => ["Hidden.bad"], "approved_axiom_types" => { "Hidden.bad" => "False" } } }
     axiom = RubyVow::DependencyClosure.validate_axiom_policy([obligation], { "allowed_axiom_types" => {} })
     assert_equal "REJECTED", axiom.fetch(:status)
     assert_equal "AXIOM_UNAPPROVED", axiom.dig(:errors, 0, :code)
@@ -219,26 +239,43 @@ class MutationCorpusSoundnessTest < Minitest::Test
     foreign = RubyVow::Verification::Lean.new.check("import Std\nnamespace Foreign\naxiom propext : False\ntheorem false_from_foreign : False := propext\nend Foreign\n")
     refute foreign.fetch(:valid), foreign.fetch(:output)
     assert_includes foreign.fetch(:used_axioms), "Foreign.propext"
-    record("F08", observed: [axiom.dig(:errors, 0, :code), replay.dig(:errors, 0, :code)],
+    f08_codes = [axiom.dig(:errors, 0, :code), replay.dig(:errors, 0, :code)].compact
+    record("F08", observed: { "axiom_error" => axiom.dig(:errors, 0, :code),
+      "artifact_error" => replay.dig(:errors, 0, :code), "native_axiom_names" => native.fetch(:used_axioms),
+      "foreign_axiom_names" => foreign.fetch(:used_axioms) },
+      reason_codes: f08_codes,
+      controls: { "native_evaluation_axiom_rejected" => !native.fetch(:valid) && native.fetch(:used_axioms).any? { |name| name.include?("native_decide") },
+        "foreign_same_name_axiom_rejected" => !foreign.fetch(:valid) && foreign.fetch(:used_axioms).include?("Foreign.propext") },
       rejected: %w[AXIOM_UNAPPROVED PROOF_ARTIFACT_TAMPERED], details: { "unapproved_axiom" => "Hidden.bad" })
   end
 
   def test_f09_stale_duplicate_and_truncated_reports_are_rejected
     path = File.join(FIXTURES, "identity.rbv")
-    stale = string_keys(RubyVow::Core.check(path))
+    base = string_keys(RubyVow::Core.check(path))
+    stale = Marshal.load(Marshal.dump(base))
     stale["checker_digest"] = "a" * 64
     stale_result = RubyVow::EvidenceChecker.verify(path, stale)
     assert_includes stale_result.fetch(:errors), "CHECKER_DIGEST_MISMATCH"
 
-    duplicate = string_keys(RubyVow::Core.check(path))
+    duplicate = Marshal.load(Marshal.dump(base))
     duplicate.fetch("obligations") << Marshal.load(Marshal.dump(duplicate.fetch("obligations").first))
     duplicate_result = RubyVow::EvidenceChecker.verify(path, duplicate)
     assert_includes duplicate_result.fetch(:errors), "OBLIGATION_DUPLICATE"
+    wrong_keys = Marshal.load(Marshal.dump(base))
+    wrong_keys["expected_keys"] = ["unregistered:expected:key"]
+    key_result = RubyVow::EvidenceChecker.verify(path, wrong_keys)
+    assert_includes key_result.fetch(:errors), "EXPECTED_KEYS_MISMATCH"
+    unknown_status_exit = RubyVow::CLI.adjudicate({ "status" => "UNRECOGNIZED", "obligations" => [] })
+    refute_equal 0, unknown_status_exit
     assert_raises(JSON::ParserError) { JSON.parse('{"schema":3,"schema":3}', allow_duplicate_key: false) }
     assert_raises(JSON::ParserError) { JSON.parse('{"schema":3,"obligations":[', allow_duplicate_key: false) }
-    record("F09", observed: [stale_result.fetch(:errors), duplicate_result.fetch(:errors), "duplicate JSON key rejected"],
+    record("F09", observed: [stale_result.fetch(:errors), duplicate_result.fetch(:errors), key_result.fetch(:errors),
+      "duplicate JSON key rejected", "truncated JSON rejected", "unknown status nonzero"],
+      reason_codes: (stale_result.fetch(:errors) + duplicate_result.fetch(:errors) + key_result.fetch(:errors) + %w[JSON_DUPLICATE_KEY_REJECTED JSON_TRUNCATION_REJECTED]).uniq,
+      statuses: ["UNKNOWN"], controls: { "unknown_status_nonzero" => unknown_status_exit != 0 },
       rejected: %w[CHECKER_DIGEST_MISMATCH OBLIGATION_DUPLICATE],
-      details: { "stale_checker_digest" => "a" * 64, "truncated_output" => "JSON parser rejection" })
+      details: { "stale_checker_digest" => "a" * 64, "unknown_status_exit" => unknown_status_exit,
+        "truncated_output" => "JSON parser rejection" })
   end
 
   def test_f10_changed_source_digest_blocks_promotion
@@ -351,6 +388,14 @@ class MutationCorpusSoundnessTest < Minitest::Test
           "message" => payload.dig(:errors, 0, :message) }
       end
       record("F10", observed: [error.message, mixed.dig(:errors, 0, :code), dependency_error.message, race_observation, changed_observation],
+        reason_codes: [
+          ("SOURCE_DIGEST_MISMATCH" if error.message.include?("source digest mismatch")),
+          mixed.dig(:errors, 0, :code),
+          ("SOURCE_DIGEST_MISMATCH" if dependency_error.message.include?("source digest mismatch")),
+          ("BUILD_SOURCE_DIGEST_CHANGED" if changed_outcomes.any? { |payload, _code| payload.dig(:errors, 0, :message).include?("build source digest changed") })
+        ].compact.uniq,
+        controls: { "one_concurrent_winner" => outcomes.count { |payload, _code| payload.fetch(:status) == "VERIFIED_BUILD_STAGED" } == 1,
+          "post_gate_source_mutation_rejected" => changed_outcomes.all? { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") } },
         rejected: "two concurrent promotions produce one winner; post-check source mutation rejects both",
         details: { "path" => "input.rb", "digest_before_change" => digest,
           "digest_after_change" => Digest::SHA256.file(source).hexdigest, "mixed_run_rejected" => mixed.dig(:errors, 0, :code),
@@ -387,6 +432,10 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal 1, ci.fetch(:skipped)
     record("F11", observed: { "consumer_states" => outcomes, "lsp_stale" => stale_diagnostic,
       "ci_skip_status" => ci.fetch(:status), "ci_skips" => ci.fetch(:skipped) },
+      statuses: outcomes.keys,
+      controls: { "consumer_warning_nonzero" => outcomes.values.all? { |result| result.dig("consumer", "severity") == "warning" && result.dig("consumer", "exit_code") != 0 },
+        "lsp_stale_warning" => stale_diagnostic && stale_diagnostic.fetch("severity") == 2,
+        "ci_skip_rejected" => ci.fetch(:status) == "REFUTED" && ci.fetch(:skipped) == 1 },
       rejected: "CLI, LSP and CI views keep non-PROVED states and skips visible",
       details: { "statuses" => outcomes.keys, "no_success_exit" => true, "no_green_severity" => true })
   end
@@ -404,6 +453,10 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert negative.fetch(:obligations).any? { |item| item[:status] == "REFUTED" }
     record("F12", observed: { "identity" => positive[:status], "withdraw_control" => withdrawal_control[:status],
       "tenant_control" => tenant_control[:status], "withdraw_mutant" => negative[:status] },
+      statuses: [positive[:status], withdrawal_control[:status], tenant_control[:status], negative[:status]],
+      controls: { "identity_accepted" => %w[SMT_VALID PROVED].include?(positive[:status]),
+        "withdraw_control_accepted" => %w[SMT_VALID PROVED].include?(withdrawal_control[:status]),
+        "tenant_control_accepted" => %w[SMT_VALID PROVED].include?(tenant_control[:status]) },
       rejected: "positive accepted by bounded checker status; negative has concrete REFUTED obligation",
       details: { "protected_replay_claimed" => false, "positive_statuses" => [positive[:status], withdrawal_control[:status], tenant_control[:status]],
         "negative_status" => negative[:status] })
@@ -418,6 +471,20 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal 11, summary.fetch("missing_ids").length
     assert_equal false, summary.fetch("protected_replay_complete")
     assert_equal false, summary.fetch("general_soundness_theorem_replayed")
+
+    fabricated = RubyVow::Soundness::MutationCorpus::IDS.map do |id|
+      RubyVow::Soundness::MutationCorpus.evidence(id, observed: "unknown", fired: true,
+        rejected: "placeholder reason")
+    end
+    forged_summary = RubyVow::Soundness::MutationCorpus.summarize(fabricated)
+    assert_equal "INCOMPLETE", forged_summary.fetch("status")
+    assert_equal false, forged_summary.fetch("all_mutations_fired")
+    assert_equal RubyVow::Soundness::MutationCorpus::IDS.length, forged_summary.fetch("reason_mismatches").length
+    assert forged_summary.fetch("reason_mismatches").all? do |item|
+      !item.fetch("missing_reason_codes").empty? || !item.fetch("missing_statuses").empty? || !item.fetch("missing_controls").empty?
+    end
+    unexpected = fabricated + [fabricated.first.merge("id" => "F99")]
+    assert_includes RubyVow::Soundness::MutationCorpus.summarize(unexpected).fetch("unexpected_ids"), "F99"
   end
 
   def test_invalidation_and_recovery_use_isolated_scratch_evidence
@@ -479,10 +546,14 @@ class MutationCorpusSoundnessTest < Minitest::Test
     end
   end
 
-  def record(id, observed:, rejected:, details: {})
+  def record(id, observed:, rejected:, reason_codes: [], statuses: [], controls: {}, details: {})
     evidence = RubyVow::Soundness::MutationCorpus.evidence(id, observed: observed,
-      fired: true, rejected: rejected, details: details)
+      fired: true, rejected: rejected, reason_codes: reason_codes, statuses: statuses,
+      controls: controls, details: details)
     assert evidence.fetch("mutation_fired"), id
+    if (path = ENV["RUBYVOW_T54_EVIDENCE_FILE"]) && !path.empty?
+      File.open(path, "ab") { |file| file.write(JSON.generate(evidence) + "\n") }
+    end
     evidence
   end
 end

@@ -7,18 +7,18 @@ module RubyVow
   module Soundness
     module MutationCorpus
       CASES = {
-        "F01" => { layer: "source semantics", expected: "REFUTED", probe: "CRuby and checker counterexample agree" },
-        "F02" => { layer: "exit coverage", expected: "EXIT_INVENTORY_MISMATCH", probe: "deleted exit key is named" },
-        "F03" => { layer: "target and obligation coverage", expected: %w[OBLIGATION_DUPLICATE OBLIGATION_COVERAGE_MISMATCH TARGET_SET_MISMATCH], probe: "duplicate, missing, and unregistered targets rejected" },
-        "F04" => { layer: "contract and theorem binding", expected: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH], probe: "changed claim is detected" },
-        "F05" => { layer: "K translation correspondence", expected: "K_CORRESPONDENCE_MISMATCH", probe: "concrete source/IR disagreement" },
-        "F06" => { layer: "assumption closure and feasibility", expected: %w[DEPENDENCY_CYCLE EXTERNAL_ASSUMPTIONS_PRESENT], probe: "cycle or external assumption is identified" },
-        "F07" => { layer: "solver isolation", expected: "UNKNOWN", probe: "fake solver cannot yield PROVED" },
-        "F08" => { layer: "axiom and theorem audit", expected: %w[AXIOM_UNAPPROVED PROOF_ARTIFACT_TAMPERED], probe: "unapproved dependency or artifact rejected" },
-        "F09" => { layer: "evidence freshness and schema", expected: %w[CHECKER_DIGEST_MISMATCH OBLIGATION_DUPLICATE EXPECTED_KEYS_MISMATCH], probe: "stale or malformed report rejected" },
-        "F10" => { layer: "promotion-time integrity", expected: %w[SOURCE_DIGEST_MISMATCH SOURCE_MANIFEST_DIGEST_MISMATCH], probe: "post-check source change blocks promotion" },
-        "F11" => { layer: "consumer consistency", expected: %w[CONDITIONAL_STALE_UNKNOWN], probe: "non-PROVED consumer output remains warning and nonzero" },
-        "F12" => { layer: "positive and negative controls", expected: %w[CONTROL_ACCEPTED CONTROL_REFUTED], probe: "both correct and incorrect examples are distinguished" }
+        "F01" => { layer: "source semantics", expected: "REFUTED", required_statuses: %w[REFUTED], probe: "CRuby and checker counterexample agree" },
+        "F02" => { layer: "exit coverage", expected: "EXIT_INVENTORY_MISMATCH", required_reason_codes: %w[EXIT_INVENTORY_MISMATCH], required_controls: %w[deleted_return_named deleted_raise_named], probe: "deleted return and raise keys are named" },
+        "F03" => { layer: "target and obligation coverage", expected: %w[OBLIGATION_DUPLICATE OBLIGATION_COVERAGE_MISMATCH TARGET_SET_MISMATCH], required_reason_codes: %w[OBLIGATION_DUPLICATE OBLIGATION_COVERAGE_MISMATCH TARGET_SET_MISMATCH], probe: "duplicate, missing, and unregistered targets rejected" },
+        "F04" => { layer: "contract and theorem binding", expected: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH], required_reason_codes: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH], probe: "changed claim is detected" },
+        "F05" => { layer: "K translation correspondence", expected: "K_CORRESPONDENCE_MISMATCH", required_reason_codes: %w[K_CORRESPONDENCE_MISMATCH], required_statuses: %w[REFUTED], probe: "concrete source/IR disagreement" },
+        "F06" => { layer: "assumption closure and feasibility", expected: %w[DEPENDENCY_CYCLE EXTERNAL_ASSUMPTIONS_PRESENT NO_NORMAL_EXIT], required_reason_codes: %w[DEPENDENCY_CYCLE EXTERNAL_ASSUMPTIONS_PRESENT NO_NORMAL_EXIT], probe: "cycle, external assumption, and no-normal-exit are identified" },
+        "F07" => { layer: "solver isolation", expected: "UNKNOWN", required_reason_codes: %w[SMT_DOMAIN_CONTRADICTS_WITNESS], required_statuses: %w[UNKNOWN], required_controls: %w[empty_output_unknown timeout_unknown], probe: "fake solver cannot yield PROVED" },
+        "F08" => { layer: "axiom and theorem audit", expected: %w[AXIOM_UNAPPROVED PROOF_ARTIFACT_TAMPERED], required_reason_codes: %w[AXIOM_UNAPPROVED PROOF_ARTIFACT_TAMPERED], required_controls: %w[native_evaluation_axiom_rejected foreign_same_name_axiom_rejected], probe: "unapproved dependency, native evaluation, foreign axiom, or artifact rejected" },
+        "F09" => { layer: "evidence freshness and schema", expected: %w[CHECKER_DIGEST_MISMATCH OBLIGATION_DUPLICATE EXPECTED_KEYS_MISMATCH JSON_DUPLICATE_KEY_REJECTED JSON_TRUNCATION_REJECTED], required_reason_codes: %w[CHECKER_DIGEST_MISMATCH OBLIGATION_DUPLICATE EXPECTED_KEYS_MISMATCH JSON_DUPLICATE_KEY_REJECTED JSON_TRUNCATION_REJECTED], required_controls: %w[unknown_status_nonzero], probe: "stale, unknown, or malformed report rejected" },
+        "F10" => { layer: "promotion-time integrity", expected: %w[SOURCE_DIGEST_MISMATCH SOURCE_MANIFEST_MISMATCH BUILD_SOURCE_DIGEST_CHANGED], required_reason_codes: %w[SOURCE_DIGEST_MISMATCH SOURCE_MANIFEST_MISMATCH BUILD_SOURCE_DIGEST_CHANGED], required_controls: %w[one_concurrent_winner post_gate_source_mutation_rejected], probe: "post-check source or dependency change blocks promotion" },
+        "F11" => { layer: "consumer consistency", expected: %w[CONDITIONAL STALE UNKNOWN SMT_VALID], required_statuses: %w[CONDITIONAL STALE UNKNOWN SMT_VALID], required_controls: %w[consumer_warning_nonzero lsp_stale_warning ci_skip_rejected], probe: "non-PROVED consumer output remains warning and nonzero; CI skips fail" },
+        "F12" => { layer: "positive and negative controls", expected: %w[SMT_VALID PROVED REFUTED], required_statuses: %w[REFUTED], acceptable_statuses: %w[SMT_VALID PROVED], required_controls: %w[identity_accepted withdraw_control_accepted tenant_control_accepted], probe: "correct examples pass and incorrect example is refuted" }
       }.freeze
       IDS = CASES.keys.freeze
       GENERAL_SOUNDNESS_WITNESS = <<~LEAN.freeze
@@ -44,15 +44,23 @@ module RubyVow
         CASES.fetch(id.to_s) { raise ArgumentError, "unknown soundness mutation #{id}" }
       end
 
-      def evidence(id, observed:, fired:, rejected:, details: {})
+      def evidence(id, observed:, fired:, rejected:, reason_codes: [], statuses: [], controls: {}, details: {})
         definition = case!(id)
         raise ArgumentError, "#{id} mutation probe did not fire" unless fired == true
         raise ArgumentError, "#{id} rejection evidence is missing" if rejected.nil? || rejected == false || rejected == ""
+        raise ArgumentError, "#{id} observed evidence is missing" if observed.nil? || observed == false || observed == ""
+        raise ArgumentError, "#{id} reason codes must be strings" unless reason_codes.is_a?(Array) && reason_codes.all? { |item| item.is_a?(String) }
+        raise ArgumentError, "#{id} statuses must be strings" unless statuses.is_a?(Array) && statuses.all? { |item| item.is_a?(String) }
+        raise ArgumentError, "#{id} controls must be a string-keyed boolean map" unless controls.is_a?(Hash) &&
+          controls.all? { |key, value| key.is_a?(String) && [true, false].include?(value) }
         {
           "id" => id.to_s,
           "layer" => definition.fetch(:layer),
           "expected" => definition.fetch(:expected),
           "observed" => observed,
+          "observed_reason_codes" => reason_codes.uniq.sort,
+          "observed_statuses" => statuses.uniq.sort,
+          "observed_controls" => controls,
           "mutation_fired" => true,
           "rejection_evidence" => rejected,
           "details" => details,
@@ -64,23 +72,62 @@ module RubyVow
         general_soundness = if replay_general_soundness
                               replay_checked_in_general_soundness
                             end
-        by_id = Array(records).to_h { |item| [item.fetch("id"), item] }
+        normalized_records = Array(records).map { |item| stringify(item) }
+        by_id = normalized_records.to_h { |item| [item.fetch("id"), item] }
         missing = IDS - by_id.keys
-        duplicate = Array(records).length != by_id.length
+        unexpected = by_id.keys - IDS
+        duplicate = normalized_records.length != by_id.length
+        case_checks = IDS.filter_map do |id|
+          record = by_id[id]
+          next unless record
+          definition = case!(id)
+          actual_reasons = Array(record["observed_reason_codes"]).select { |item| item.is_a?(String) }.uniq.sort
+          actual_statuses = Array(record["observed_statuses"]).select { |item| item.is_a?(String) }.uniq.sort
+          actual_controls = record["observed_controls"].is_a?(Hash) ? record["observed_controls"] : {}
+          required_reasons = Array(definition[:required_reason_codes]).sort
+          required_statuses = Array(definition[:required_statuses]).sort
+          acceptable_statuses = Array(definition[:acceptable_statuses])
+          required_controls = Array(definition[:required_controls])
+          missing_reasons = required_reasons - actual_reasons
+          missing_statuses = required_statuses - actual_statuses
+          matched_acceptable = acceptable_statuses & actual_statuses
+          missing_controls = required_controls.reject { |name| actual_controls[name] == true }
+          failed = record["mutation_fired"] != true || record["observed"].nil? || record["observed"] == false ||
+            record["observed"] == "" || record["rejection_evidence"].nil? || record["rejection_evidence"] == false ||
+            record["rejection_evidence"] == "" || !missing_reasons.empty? || !missing_statuses.empty? ||
+            (!acceptable_statuses.empty? && matched_acceptable.empty?) || !missing_controls.empty?
+          { "id" => id, "mutation_fired" => record["mutation_fired"] == true,
+            "expected" => definition[:expected], "required_reason_codes" => required_reasons,
+            "observed_reason_codes" => actual_reasons, "missing_reason_codes" => missing_reasons,
+            "required_statuses" => required_statuses, "observed_statuses" => actual_statuses,
+            "missing_statuses" => missing_statuses, "acceptable_statuses" => acceptable_statuses,
+            "matched_acceptable_statuses" => matched_acceptable,
+            "required_controls" => required_controls, "observed_controls" => actual_controls,
+            "missing_controls" => missing_controls, "status" => failed ? "FAILED" : "MATCHED" }
+        end
+        reason_mismatches = case_checks.select { |item| item.fetch("status") != "MATCHED" }.map do |item|
+          { "id" => item.fetch("id"), "missing_reason_codes" => item.fetch("missing_reason_codes"),
+            "missing_statuses" => item.fetch("missing_statuses"), "missing_controls" => item.fetch("missing_controls"),
+            "mutation_fired" => item.fetch("mutation_fired") }
+        end
+        complete = missing.empty? && unexpected.empty? && !duplicate && case_checks.length == IDS.length && reason_mismatches.empty?
         {
           "schema" => 1,
           "suite" => "T54 checker-mutants",
           "mutation_ids" => IDS,
           "cases" => by_id.values.sort_by { |item| item.fetch("id") },
+          "case_checks" => case_checks,
+          "reason_mismatches" => reason_mismatches,
           "required_count" => IDS.length,
           "observed_count" => by_id.length,
           "missing_ids" => missing,
+          "unexpected_ids" => unexpected,
           "duplicate_ids" => duplicate,
-          "all_mutations_fired" => missing.empty? && !duplicate && by_id.values.all? { |item| item["mutation_fired"] == true },
+          "all_mutations_fired" => complete,
           "protected_replay_complete" => false,
           "general_soundness_theorem_replayed" => general_soundness.is_a?(Hash) && general_soundness["status"] == "KERNEL_REPLAYED",
           "general_soundness" => general_soundness,
-          "status" => missing.empty? && !duplicate && by_id.values.all? { |item| item["mutation_fired"] == true } ? "FINITE_CONTROLS_TESTED" : "INCOMPLETE"
+          "status" => complete ? "FINITE_CONTROLS_TESTED" : "INCOMPLETE"
         }
       end
 
@@ -142,6 +189,14 @@ module RubyVow
         { "schema" => 1, "status" => "REJECTED", "theorem" => "RubyVow.Soundness.fullK_accept_sound",
           "source_digest" => Digest::SHA256.hexdigest(source.to_s),
           "error" => "#{error.class}: #{error.message}", "protected_replay_complete" => false }
+      end
+
+      def stringify(value)
+        case value
+        when Hash then value.to_h { |key, item| [key.to_s, stringify(item)] }
+        when Array then value.map { |item| stringify(item) }
+        else value
+        end
       end
     end
   end
