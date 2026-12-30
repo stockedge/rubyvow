@@ -165,7 +165,7 @@ class T54FaultControlsTest < Minitest::Test
       approval_gate = RubyVow::DependencyClosure.check(report: untrusted_claim, manifest: manifest,
         trusted_checker_digest: nil)
       assert_equal "UNKNOWN", approval_gate.fetch(:status)
-      assert_equal "TRUSTED_CHECKER_APPROVAL_MISSING", approval_gate.dig(:errors, 0, :code)
+      assert_equal "OBLIGATIONS_NOT_PROVED", approval_gate.dig(:errors, 0, :code)
       refute File.exist?(File.join(directory, "published"))
     end
   end

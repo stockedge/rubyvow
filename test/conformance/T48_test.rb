@@ -331,7 +331,7 @@ class T48DependencyClosureTest < Minitest::Test
     untrusted_claim[:independent_checker] = true
     untrusted_claim[:replay_result] = 'PROVED'
     no_approval = @checker.check(report: untrusted_claim, manifest: manifest, trusted_checker_digest: nil)
-    assert_equal 'TRUSTED_CHECKER_APPROVAL_MISSING', no_approval.dig(:errors, 0, :code)
+    assert_equal 'OBLIGATIONS_NOT_PROVED', no_approval.dig(:errors, 0, :code)
 
     omitted_target = @checker.check(report: report, manifest: manifest.merge(targets: []))
     assert_equal 'REPORT_NOT_PROVED', omitted_target.dig(:errors, 0, :code)
@@ -358,7 +358,7 @@ class T48DependencyClosureTest < Minitest::Test
       trusted_checker_approval_public_key_file: nil,
       trusted_checker_approval_public_key_sha256: nil)
     assert_equal 'UNKNOWN', gated[:status]
-    assert_equal 'TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', gated.dig(:errors, 0, :code)
+    assert_equal 'OBLIGATIONS_NOT_PROVED', gated.dig(:errors, 0, :code)
     assert_equal false, gated[:promotion_eligible]
 
     Dir.mktmpdir('rubyvow-t48-build-') do |directory|
@@ -375,6 +375,109 @@ class T48DependencyClosureTest < Minitest::Test
       assert_equal 3, code, stdout
       refute File.exist?(output)
       assert_empty Dir.glob("#{output}.stage-*")
+    end
+  end
+
+  def test_full_k_report_replays_and_stages_only_with_isolated_test_approval
+    source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
+    root = File.expand_path('../..', __dir__)
+    proof_code = nil
+    proof_stdout, = capture_io do
+      proof_code = RubyVow::CLI.run(['proof-report', source, '--format', 'json'])
+    end
+    assert_equal 0, proof_code, proof_stdout
+    report = deep_symbolize(JSON.parse(proof_stdout))
+    assert_equal 'PROVED', report[:status], report[:errors].inspect
+    assert_equal false, report[:promotion_eligible]
+    assert report[:translation_checks].all? { |item| item[:status] == 'PROVED' && item[:bridge_status] == 'KERNEL_CHECKED' }
+    manifest = release_manifest(report)
+
+    missing_approval = @checker.check(report: report, manifest: manifest,
+      trusted_checker_digest: report[:checker_digest], trusted_checker_approval_file: nil,
+      trusted_checker_approval_sha256: nil, trusted_checker_approval_public_key_file: nil,
+      trusted_checker_approval_public_key_sha256: nil)
+    assert_equal 'UNKNOWN', missing_approval[:status]
+    assert_equal 'TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', missing_approval.dig(:errors, 0, :code)
+    assert_equal false, missing_approval[:promotion_eligible]
+
+    missing_proof = Marshal.load(Marshal.dump(report))
+    missing_proof.delete(:full_k_proof)
+    missing_proof_result = @checker.check(report: missing_proof, manifest: manifest,
+      trusted_checker_digest: report[:checker_digest])
+    assert_equal 'UNKNOWN', missing_proof_result[:status]
+    assert_equal 'FULL_K_PROOF_MISSING', missing_proof_result.dig(:errors, 0, :code)
+    assert_equal false, missing_proof_result[:promotion_eligible]
+
+    test_key = OpenSSL::PKey.generate_key('ED25519')
+    payload = {
+      'schema' => 1, 'status' => 'APPROVED', 'approval_id' => 'isolated-test-approval',
+      'issuer' => 'isolated T48 test only', 'issued_at' => 'test-only', 'scope' => 'release_source',
+      'checker_digest' => report[:checker_digest],
+      'checker_manifest_digest' => @checker.checker_manifest_digest_for(root),
+      'environment_digest' => report[:environment_digest], 'targets' => report[:target],
+      'policy_digest' => report[:policy_digest], 'goal_digest' => report[:goal_digest],
+      'expected_keys' => report[:expected_keys], 'source_manifest' => report[:input_manifest]
+    }
+    signature = [test_key.sign(nil, @checker.canonical_json(payload))].pack('m0')
+    Dir.mktmpdir('rubyvow-t48-test-approval-') do |approval_dir|
+      approval_file = File.join(approval_dir, 'approval.json')
+      public_key_file = File.join(approval_dir, 'public.pem')
+      File.write(public_key_file, test_key.public_to_pem)
+      File.write(approval_file, JSON.generate(payload.merge('signature' => signature)))
+      environment = {
+        'RUBYVOW_TRUSTED_CHECKER_DIGEST' => report[:checker_digest],
+        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE' => approval_file,
+        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256' => Digest::SHA256.file(approval_file).hexdigest,
+        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE' => public_key_file,
+        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256' => Digest::SHA256.file(public_key_file).hexdigest
+      }
+      with_env(environment) do
+        Dir.mktmpdir('rubyvow-t48-output-', File.join(root, 'work')) do |output_dir|
+          evidence = File.join(approval_dir, 'report.json')
+          manifest_path = File.join(approval_dir, 'manifest.json')
+          output = File.join(output_dir, 'published')
+          File.write(evidence, JSON.generate(report))
+          File.write(manifest_path, JSON.generate(manifest))
+          code = nil
+          stdout, = capture_io do
+            code = RubyVow::CLI.build_verified({ verified: true, evidence: evidence,
+              manifest: manifest_path, output: output, format: 'json' })
+          end
+          assert_equal 0, code, stdout
+          build = JSON.parse(stdout)
+          assert_equal 'VERIFIED_BUILD_STAGED', build.fetch('status')
+          assert_equal true, build.fetch('verified')
+          assert File.file?(File.join(output, 'examples', 'verified_withdraw.rbv'))
+          generated = manifest.fetch(:generated_artifacts).first
+          assert_equal generated.fetch(:digest), Digest::SHA256.file(File.join(output, generated.fetch(:path))).hexdigest
+
+          tampered = Marshal.load(Marshal.dump(report))
+          method = tampered.dig(:full_k_proof, :methods).first
+          method[:proof] += "\n-- tampered after proof --\n"
+          method[:proof_digest] = Digest::SHA256.hexdigest(method[:proof])
+          tampered.dig(:full_k_proof)[:proof_digest] = Digest::SHA256.hexdigest(
+            tampered.dig(:full_k_proof, :methods).map { |item| item[:proof_digest] }.join("\n"))
+          rejected = @checker.replay_candidate(report: tampered, manifest: manifest, repository_root: root)
+          assert_equal 'REJECTED', rejected[:status]
+          assert_equal 'FULL_K_OBLIGATION_BINDING_MISMATCH', rejected.dig(:errors, 0, :code)
+        end
+      end
+    end
+  end
+
+  def with_env(values)
+    previous = values.to_h { |key, _value| [key, ENV[key]] }
+    values.each { |key, value| ENV[key] = value }
+    yield
+  ensure
+    previous.each { |key, value| value.nil? ? ENV.delete(key) : ENV[key] = value }
+  end
+
+  def deep_symbolize(value)
+    case value
+    when Hash then value.to_h { |key, item| [key.to_sym, deep_symbolize(item)] }
+    when Array then value.map { |item| deep_symbolize(item) }
+    else value
     end
   end
 

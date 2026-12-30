@@ -5,6 +5,7 @@ require 'json'
 require 'openssl'
 require_relative 'verification/lean'
 require_relative 'verification/prism_bridge'
+require_relative 'verification/full_k_proof'
 
 module RubyVow
   # Release evidence gate. This class only validates a previously generated
@@ -103,10 +104,19 @@ module RubyVow
       source_paths = normalize_sources(lock['source_manifest'], root, candidate_source_root: candidate_source_root)
       return unknown('INDEPENDENT_REPLAY_SCOPE_UNSUPPORTED', 'candidate source replay currently requires one source file per report') unless source_paths.length == 1
 
+      full_k = nil
+      if doc.key?('full_k_proof') || doc['status'] == 'PROVED'
+        full_k = RubyVow::Verification::FullKProof.prove(source_paths.first.fetch('path'))
+        unless full_k[:status] == 'PROVED' && full_k[:complete] == true && full_k[:promotion_eligible] == false &&
+            canonical_json(full_k) == canonical_json(doc['full_k_proof'])
+          return candidate_rejected('FULL_K_PROOF_REPLAY_MISMATCH', 'trusted full-K source and contract proof does not exactly match the report')
+        end
+      end
+
       require_relative 'evidence_checker'
       source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
       return candidate_rejected('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
-      translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true)
+      translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true, full_k_result: full_k)
       return translation_replay if translation_replay && translation_replay[:status] != 'VALID'
       translation_artifacts = validate_translation(doc, lock, require_proved: false)
       return translation_artifacts if translation_artifacts
@@ -231,8 +241,8 @@ module RubyVow
     end
 
     # A source proof is not a proof of the bytes that will be shipped. Bind
-    # each verified target to one generated Ruby payload, its digest, and a
-    # successful independent parse. Conditional/model evidence stays blocked.
+    # each verified target to one generated Ruby payload, its digest, a
+    # successful independent parse, and a full-K proof receipt.
     def validate_translation(doc, manifest, require_proved: true)
       checks = doc['translation_checks']
       return unknown('TRANSLATION_INCOMPLETE', 'translation_complete must be true') if require_proved && doc['translation_complete'] != true
@@ -242,6 +252,14 @@ module RubyVow
       return rejected('TRANSLATION_TARGET_MISMATCH', 'translation checks must map each target exactly once') unless
         string_set?(targets) && targets.sort == doc['target'].sort
       return unknown('TRANSLATION_NOT_PROVED', 'every target translation must be PROVED') if require_proved && !checks.all? { |item| item['status'] == 'PROVED' }
+      if require_proved && (doc['status'] == 'PROVED' || doc.key?('full_k_proof'))
+        proofs = Array(doc.dig('full_k_proof', 'methods')).to_h { |item| [item['target'], item] }
+        return unknown('TRANSLATION_PROOF_BINDING_MISSING', 'translation checks must bind to each full-K proof digest') unless
+          checks.all? do |item|
+            proof = proofs[item['target']]
+            proof && item['full_k_proof_digest'] == proof['proof_digest'] && item['bridge_status'] == 'KERNEL_CHECKED'
+          end
+      end
 
       artifacts = normalized_generated_artifacts(doc)
       return unknown('TRANSLATION_ARTIFACT_MISSING', 'every target needs one emitted Ruby artifact') unless
@@ -312,7 +330,7 @@ module RubyVow
 
     # Regenerate the target mapping and emitted bytes from the current source.
     # Report-supplied booleans and hashes alone cannot establish correspondence.
-    def replay_translation(source_path, doc, verify_bridge: false)
+    def replay_translation(source_path, doc, verify_bridge: false, full_k_result: nil)
       doc = stringify(doc)
       source = File.binread(source_path)
       expected = Array(doc['target']).map do |target|
@@ -328,9 +346,23 @@ module RubyVow
             'obligations' => obligations }
         end
       end
+      if full_k_result
+        return candidate_rejected('FULL_K_PROOF_REPLAY_MISMATCH', 'full-K proof did not cover every translation target') unless
+          full_k_result[:status] == 'PROVED' && full_k_result[:targets].sort == expected.map { |item| item['target'] }.sort
+        proof_by_target = full_k_result[:methods].to_h { |item| [item[:target], item] }
+        expected.each do |item|
+          proof = proof_by_target.fetch(item['target'])
+          item['status'] = 'PROVED'
+          item['full_k_proof_digest'] = proof.fetch(:proof_digest)
+          item['bridge_status'] = proof.fetch(:bridge_status)
+        end
+      end
       actual = stable_translation_value(stringify(doc['translation_checks']))
       regenerated = stable_translation_value(expected)
-      return rejected('TRANSLATION_REPLAY_MISMATCH', 'reported target translation differs from regenerated source translation') unless actual == regenerated
+      unless actual == regenerated
+        fields = translation_mismatch_paths(actual, regenerated)
+        return rejected('TRANSLATION_REPLAY_MISMATCH', "reported target translation differs from regenerated source translation at #{fields.join(', ')}")
+      end
       return nil unless verify_bridge
 
       bridge_checks = verify_translation_bridges(expected)
@@ -411,8 +443,28 @@ module RubyVow
           [key.to_s, stable_translation_value(item)]
         end
       when Array then value.map { |item| stable_translation_value(item) }
+      when Symbol then value.to_s
       else value
       end
+    end
+
+    def translation_mismatch_paths(actual, regenerated, prefix = '')
+      return [] if actual == regenerated
+      if actual.is_a?(Hash) && regenerated.is_a?(Hash)
+        keys = (actual.keys | regenerated.keys).sort
+        return keys.flat_map do |key|
+          left = actual[key]
+          right = regenerated[key]
+          translation_mismatch_paths(left, right, prefix.empty? ? key : "#{prefix}.#{key}")
+        end.first(24)
+      end
+      if actual.is_a?(Array) && regenerated.is_a?(Array)
+        return ["#{prefix}.length"] if actual.length != regenerated.length
+        return actual.each_index.flat_map do |index|
+          translation_mismatch_paths(actual[index], regenerated[index], "#{prefix}[#{index}]")
+        end.first(24)
+      end
+      [prefix]
     end
 
     def candidate_report_shape(doc)
@@ -452,6 +504,36 @@ module RubyVow
         item.is_a?(Hash) ? { 'obligation_id' => item['obligation_id'], 'artifact_digest' => item['artifact_digest'] } : item
       end.sort_by { |item| item.is_a?(Hash) ? item['obligation_id'].to_s : '' } : nil
       return rejected('PROOF_REFERENCE_INVALID', 'proof_ref must cover every obligation and artifact exactly once') unless normalized_refs == expected_refs
+      if doc['status'] == 'PROVED' || doc.key?('full_k_proof')
+        return unknown('OBLIGATIONS_NOT_PROVED', 'every release obligation must carry a trusted PROVED result') unless obligations.all? { |item| item['status'] == 'PROVED' }
+        full_k = doc['full_k_proof']
+        return unknown('FULL_K_PROOF_MISSING', 'schema-3 release report needs an independently replayable full-K proof') unless full_k.is_a?(Hash)
+        return unknown('FULL_K_PROOF_INCOMPLETE', 'full-K proof must be complete, independently checked, and nonpromoting') unless
+          full_k['status'] == 'PROVED' && full_k['complete'] == true && full_k['independent_checker'] == true &&
+          full_k['replay_result'] == 'PROVED' && full_k['promotion_eligible'] == false
+        return rejected('FULL_K_PROOF_SOURCE_MISMATCH', 'full-K proof source digest differs from report policy digest') unless full_k['source_digest'] == doc['policy_digest']
+        methods = full_k['methods']
+        return rejected('FULL_K_PROOF_COVERAGE', 'full-K proof must cover each report target exactly once') unless
+          methods.is_a?(Array) && methods.length == doc['target'].length && methods.all? { |item| item.is_a?(Hash) && item['status'] == 'PROVED' && item['target'].is_a?(String) } &&
+          methods.map { |item| item['target'] }.sort == doc['target'].sort && methods.map { |item| item['target'] }.uniq.length == methods.length
+        return rejected('FULL_K_PROOF_DIGEST_INVALID', 'full-K proof digest does not match its method proof material') unless
+          methods.all? do |item|
+            item['proof'].is_a?(String) && item['proof_digest'].is_a?(String) && item['proof_digest'].match?(DIGEST) &&
+              Digest::SHA256.hexdigest(item['proof']) == item['proof_digest'] && item['bridge_status'] == 'KERNEL_CHECKED'
+          end
+        return rejected('FULL_K_PROOF_DIGEST_INVALID', 'full-K aggregate digest does not match its method proofs') unless
+          full_k['proof_digest'] == Digest::SHA256.hexdigest(methods.map { |item| item['proof_digest'] }.join("\n"))
+        proofs_by_target = methods.to_h { |item| [item['target'], item] }
+        return rejected('FULL_K_OBLIGATION_BINDING_MISMATCH', 'each source obligation must use the exact regenerated full-K proof') unless
+          obligations.all? do |item|
+            target = item['id'].to_s.split(':ensures:', 2).first
+            proof = proofs_by_target[target]
+            proof && item.dig('evidence', 'proof_producer') == 'full_k_accept_sound' &&
+              item.dig('evidence', 'full_k_proof_digest') == proof['proof_digest'] &&
+              item.dig('evidence', 'lean_source') == proof['proof'] &&
+              item['artifact_digest'] == proof['proof_digest']
+          end
+      end
       nil
     end
 
@@ -621,7 +703,12 @@ module RubyVow
       return rejected('AXIOM_POLICY_INVALID', 'allowed_axiom_types must be an object') unless allowed.is_a?(Hash)
       obligations.each do |item|
         return unknown('OBLIGATION_NOT_PROVED', "#{item['id']} is #{item['status'].inspect}") unless item['status'] == 'PROVED'
-        return unknown('OBLIGATION_NOT_KERNEL_CHECKED', "#{item['id']} is not kernel checked Lean evidence") unless item['backend'] == 'lean' && item['assurance'] == 'kernel_checked'
+        kernel_assurances = %w[kernel_checked full_k_accept_sound_kernel_proof]
+        full_k_binding = item['assurance'] == 'full_k_accept_sound_kernel_proof' &&
+          item.dig('evidence', 'proof_producer') == 'full_k_accept_sound' &&
+          item.dig('evidence', 'full_k_proof_digest').to_s.match?(DIGEST)
+        return unknown('OBLIGATION_NOT_KERNEL_CHECKED', "#{item['id']} is not kernel checked Lean evidence") unless
+          item['backend'] == 'lean' && (item['assurance'] == 'kernel_checked' || full_k_binding)
         return unknown('OBLIGATION_BASIS_INVALID', "#{item['id']} must state relative_to_tcb") unless item['basis'] == 'relative_to_tcb'
         return unknown('EXTERNAL_ASSUMPTIONS_PRESENT', "#{item['id']} depends on assumptions") unless item['assumptions'] == []
         used = item.dig('evidence', 'used_axioms')

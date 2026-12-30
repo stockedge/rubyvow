@@ -73,7 +73,7 @@ class NamedProofClosureTest < Minitest::Test
       "independent_checker" => true, "replay_result" => "PROVED")
     rejected = RubyVow::DependencyClosure.check(report: fabricated, manifest: manifest, trusted_checker_digest: nil)
     assert_equal "UNKNOWN", rejected.fetch(:status)
-    assert_equal "TRUSTED_CHECKER_APPROVAL_MISSING", rejected.dig(:errors, 0, :code)
+    assert_equal "OBLIGATIONS_NOT_PROVED", rejected.dig(:errors, 0, :code)
     assert_equal false, rejected.fetch(:promotion_eligible)
 
     malformed = Marshal.load(Marshal.dump(fabricated))

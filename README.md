@@ -22,7 +22,8 @@ bin/rubyvow counterexample artifacts/property-report.json --format json
 bin/rubyvow model-check finite-model.json --format json
 bin/rubyvow synthesize examples.json --format json
 bin/rubyvow prove-equivalent before.rb after.rb --left-target Rule.call --right-target Rule.call --format json
-bin/rubyvow build --verified --evidence artifacts/final.json --manifest build-manifest.json --output work/staged-source --format json
+bin/rubyvow proof-report examples/verified_withdraw.rbv --format json > work/verified-withdraw-proof.json
+bin/rubyvow build --verified --evidence work/verified-withdraw-proof.json --manifest work/verified-withdraw-build.json --output work/staged-source --format json
 bin/agent-status --format json
 bin/agent-next --target full-spec
 bin/plan-check --format json
@@ -34,7 +35,7 @@ bin/replay-evidence --input artifacts/final.json --clean
 
 `pbt`, `counterexample`, `model-check`, `synthesize`, `repair`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis and repair never approve or edit source; repair requires a complete Boolean table and returns a finite replay proposal marked `NOT_PROVED`. `build --verified` remains a separate protected T48 gate.
 
-`build --verified` validates evidence and a trusted source manifest through the independent dependency-closure checker before staging a source copy. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
+`proof-report` writes a separate schema-3 source proof report for the supported K integer subset. It reports `PROVED` only when the Lean kernel checks the full-K contract proof and the exact generated Ruby bridge; the report itself has `promotion_eligible: false`. `build --verified` validates that report, a trusted source manifest, and a separately pinned external approval before staging a source copy. An acceptance aggregate such as `artifacts/final.json` is not a source proof report. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
 
 The work plan includes each specification requirement, acceptance criteria, dependencies, and evidence requirements. `bin/plan-check` checks its exact ID inventory, dependency graph, completion evidence, and state snapshot in `WORK_LEDGER.md`. The pull-request CI scaffold and its external trust limits are described in [plan validation and CI](docs/plan-validation-ci.md).
 

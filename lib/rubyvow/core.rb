@@ -25,6 +25,7 @@ require_relative 'analysis/finite_collections'
 require_relative 'analysis/effectful_equivalence'
 require_relative 'analysis/offline_synthesis'
 require_relative 'verification/k_correspondence'
+require_relative 'verification/full_k_proof'
 require_relative 'verification/loop_checker'
 require_relative 'verification/state_checker'
 
@@ -50,7 +51,7 @@ module RubyVow
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/loop_checker.rb
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
       lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
-      lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
+      lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb
       lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean lean/RubyVow/Soundness.lean

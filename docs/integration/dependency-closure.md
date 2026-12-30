@@ -1,8 +1,62 @@
 # Independent replay and verified builds
 
-`RubyVow::DependencyClosure.replay_candidate` independently checks the source report, the exact source manifest, the obligation dependency graph, proof artifact digests, and Lean replay. Its result is `CANDIDATE_REPLAYED` with `candidate_only: true` and `promotion_eligible: false`. Candidate replay is useful for review and tamper detection; it grants no release authority.
+`RubyVow::DependencyClosure.replay_candidate` independently checks a candidate report, the exact source manifest, the obligation dependency graph, proof artifact digests, and Lean replay. Ordinary Core reports can return `CANDIDATE_REPLAYED` with `candidate_only: true` and `promotion_eligible: false`; those SMT-backed candidate reports do not become release proofs. Candidate replay is useful for review and tamper detection and grants no release authority.
 
-`DependencyClosure.check` adds the release gate. A report must use schema 3 and claim a complete `PROVED` result from an independent checker. The build manifest must use schema 1 and `artifact_kind: release_source`. The manifest and report must agree on targets, expected obligation keys, source paths and digests, and axiom policy. Obligation IDs and dependency edges must be complete and acyclic; proof references and the reported goal digest must match the obligations; each Lean artifact is hashed and replayed again. The final gate also checks the exact checker file inventory recorded in `RubyVow::Core::CHECKER_FILES`.
+`DependencyClosure.check` adds the release gate. A report must use schema 3 and carry complete proof obligations plus an exact, independently replayed `full_k_proof`. The proof report is regenerated from the source in the trusted checkout; the report’s proof bytes, digests, source obligations, targets, and emitted Ruby bridge must match. The build manifest must use schema 1 and `artifact_kind: release_source`. The manifest and report must agree on targets, expected obligation keys, source paths and digests, generated artifact mappings, and axiom policy. Obligation IDs and dependency edges must be complete and acyclic; proof references and the reported goal digest must match the obligations; each Lean artifact is hashed and replayed again. The final gate also checks the exact checker file inventory recorded in `RubyVow::Core::CHECKER_FILES`.
+
+## Producing a source proof report
+
+Run `proof-report` on a RubyVow source file. This command generates a separate schema-3 report through the full-K proof producer; it does not change the status returned by `check` or `verify`.
+
+```sh
+bin/rubyvow proof-report examples/verified_withdraw.rbv --format json > work/verified-withdraw-proof.json
+```
+
+The current supported subset is a static class method declared `verified` or `total`, with `Integer` parameters and an `Integer` result, at least one `requires` clause and one `ensures` clause, and a single supported integer expression body. Contract expressions use the current integer/Boolean expression grammar. The proof producer binds each contract claim to the parsed source, exact K and IR terms, and the exact generated Ruby bytes; Lean checks the universal postcondition and the `fullK_accept_sound` theorem instance. Calls, collection methods, stateful bodies, loops, and unsupported types are outside this subset.
+
+The certificate also requires a non-vacuity witness. It searches integer parameter tuples from -8 through 8; if it does not find a satisfying tuple in that range, it does not report `PROVED`, even when a witness might exist outside the search range. This search supplies only the required witness; the postcondition proof covers every admitted input.
+
+A successful `proof-report` has `status: PROVED`, `complete: true`, and `promotion_eligible: false`. It contains the proof source, digests, target mapping, and emitted Ruby evidence needed for independent replay. It creates no approval, signing key, or release authority. Unsupported or invalid cases stay `NOT_PROVED`, `REJECTED`, or `UNKNOWN` and cannot pass `build --verified`.
+
+## Build manifest for the example
+
+The build manifest is a separate file. Its `source_manifest` must name the source file relative to the repository root, not an acceptance aggregate such as `artifacts/final.json`. For the example report above, the core shape is:
+
+```json
+{
+  "schema": 1,
+  "artifact_kind": "release_source",
+  "synthetic_fixture": false,
+  "targets": ["AccountMath.withdraw"],
+  "source_manifest": [
+    {"path": "examples/verified_withdraw.rbv", "digest": "<policy_digest from the proof report>"}
+  ],
+  "expected_keys": [
+    "AccountMath.withdraw:ensures:1",
+    "AccountMath.withdraw:ensures:2"
+  ],
+  "generated_artifacts": [
+    {
+      "target": "AccountMath.withdraw",
+      "path": "generated/account-math-withdraw.rb",
+      "digest": "<emitted_ruby_digest for this target in the proof report>"
+    }
+  ],
+  "allowed_axiom_types": {
+    "propext": "propext {a b : Prop} : (a ↔ b) → a = b",
+    "Classical.choice": "Classical.choice.{u} {α : Sort u} : Nonempty α → α",
+    "Quot.sound": "Quot.sound.{u} {α : Sort u} {r : α → α → Prop} {a b : α} : r a b → Quot.mk r a = Quot.mk r b"
+  }
+}
+```
+
+Use the exact `policy_digest` and target-specific `emitted_ruby_digest` from the report. The artifact path is a safe relative output path; it does not need to exist before staging. After a trusted manifest has been prepared, the build command is:
+
+```sh
+bin/rubyvow build --verified --evidence work/verified-withdraw-proof.json --manifest work/verified-withdraw-build.json --output work/staged-source --format json
+```
+
+The manifest is not an approval. It supplies the source and generated artifact bindings that the gate checks against the source proof report.
 
 Release approval is an external signed JSON document. It must bind `scope: release_source`, checker digest and manifest digest, environment digest (including resolved Lean and Z3 executable byte digests), targets, contract policy digest, goal digest, expected obligation keys, and every source path and digest. The detached Ed25519 signature covers compact UTF-8 JSON for the approval object with the `signature` field omitted and all object keys recursively sorted lexicographically; array order is preserved. The approval file and public key must resolve outside the source checkout. Their SHA-256 values must be pinned in the protected release job. The trusted checker digest must come from that same protected job. The candidate report cannot supply or override any of these values.
 

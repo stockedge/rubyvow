@@ -16,7 +16,7 @@ require_relative "analysis/offline_synthesis"
 module RubyVow
   module CLI
     EXIT = Consumers::EXIT_CODES
-    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report lsp specs pbt model-check counterexample synthesize repair].freeze
+    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report proof-report lsp specs pbt model-check counterexample synthesize repair].freeze
 
     def self.run(argv)
       args = argv.dup
@@ -164,8 +164,14 @@ module RubyVow
       if opts[:before] && (command != "report" || !File.file?(opts[:before]))
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "REPORT_BEFORE_INPUT", message: "--before is only valid for report and must name an existing source file" }] }, 2, opts[:format])
       end
-      unless %w[check verify effects report assumptions infer spec-diff equiv].include?(command)
+      unless %w[check verify effects report proof-report assumptions infer spec-diff equiv].include?(command)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "COMMAND_INVALID", message: command }] }, 2, opts[:format])
+      end
+      if command == "proof-report"
+        proof_report = stringify_keys(RubyVow::Verification::FullKProof.release_report(path))
+        proof_report["command"] = "proof-report"
+        code = proof_report["status"] == "PROVED" && proof_report["promotion_eligible"] == false ? 0 : 3
+        return emit(proof_report, code, opts[:format])
       end
       if command == "effects"
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "EFFECT_MANIFEST_MISSING", message: "effects requires --manifest with target, declared_effects, and external_effects" }] }, 2, opts[:format]) unless opts[:effect_manifest] && File.file?(opts[:effect_manifest])
