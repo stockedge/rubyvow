@@ -1,0 +1,116 @@
+# frozen_string_literal: true
+
+require "json"
+require "digest"
+require "prism"
+require_relative "../../lib/rubyvow/verification/lean"
+
+# A deliberately narrow bridge from the repaired Ruby policy to a finite Bool
+# theorem. This is not a proof of arbitrary Ruby or Rails behavior: the bridge
+# accepts only the exact method/assignment shape below and compiles its final
+# Boolean AST into Lean.
+module T40RepairedPolicyProof
+  CONTRACT = "same_tenant && (admin || owner)".freeze
+  BOOL_NAMES = %w[same_tenant admin owner].freeze
+
+  def prove_repaired_policy_source(source_path:, fixture_path:)
+    source = File.binread(source_path).force_encoding(Encoding::UTF_8)
+    digest = Digest::SHA256.hexdigest(source.b)
+    fixture = JSON.parse(File.read(fixture_path, encoding: "UTF-8"))
+    rows = fixture.fetch("truth_table")
+    raise ArgumentError, "fixture is not the fixed eight-row Boolean domain" unless valid_rows?(rows)
+
+    parsed = Prism.parse(source)
+    raise ArgumentError, "Ruby source has parser errors" unless parsed.success?
+    method = policy_method(parsed.value)
+    raise ArgumentError, "source does not match the supported policy shape" unless method
+
+    assignments = method.body.body[0, 3]
+    expected = {
+      "same_tenant" => "actor.tenant_id==document.tenant_id",
+      "admin" => "actor.admin",
+      "owner" => "actor.id==document.owner_id"
+    }
+    actual = assignments.to_h do |node|
+      raise ArgumentError, "unsupported assignment in policy method" unless node.is_a?(Prism::LocalVariableWriteNode)
+      [node.name.to_s, normalized_source(source, node.value.location)]
+    end
+    raise ArgumentError, "policy field bindings differ from the accepted bridge" unless actual == expected
+
+    expression_node = method.body.body.fetch(3)
+    expression = compile_bool(expression_node)
+    lean = <<~LEAN
+      -- Repaired Ruby source SHA256: #{digest}
+      -- T40 finite Bool bridge v1; source shape checked by T40RepairedPolicyProof.
+      def frozenPolicy (same_tenant admin owner : Bool) : Bool := #{CONTRACT}
+      def repairedPolicy (same_tenant admin owner : Bool) : Bool := #{expression}
+      theorem repairedPolicy_postcondition : forall (same_tenant admin owner : Bool),
+          repairedPolicy same_tenant admin owner = frozenPolicy same_tenant admin owner := by
+        intro same_tenant admin owner
+        cases same_tenant <;> cases admin <;> cases owner <;> rfl
+    LEAN
+    checked = RubyVow::Verification::Lean.new.check(lean)
+    proof_valid = checked.fetch(:valid)
+    mutation_lean = <<~LEAN
+      def frozenPolicy (same_tenant admin owner : Bool) : Bool := #{CONTRACT}
+      def adminFirstMutation (same_tenant admin owner : Bool) : Bool := admin || (same_tenant && owner)
+      theorem adminFirst_mutation_violates_postcondition :
+          adminFirstMutation false true false != frozenPolicy false true false := by
+        decide
+    LEAN
+    mutation_checked = RubyVow::Verification::Lean.new.check(mutation_lean)
+    is_admin_first_source = expression.gsub(/[()\s]/, "") == "admin||same_tenant&&owner"
+    {
+      "status" => proof_valid ? "PROVED" : "NOT_PROVED",
+      "source_sha256" => digest,
+      "source_binding" => "Prism AST, exact receiver-field assignments, and compiled final Bool expression",
+      "postcondition" => "forall same_tenant admin owner : Bool, repairedPolicy = same_tenant && (admin || owner)",
+      "domain_rows" => rows.length,
+      "lean_checked" => proof_valid,
+      "lean_output" => checked.fetch(:output).to_s.lines.last(12).join.strip,
+      "admin_first_mutation" => { "lean_refutation_checked" => mutation_checked.fetch(:valid),
+        "is_repaired_source" => is_admin_first_source,
+        "witness" => { "same_tenant" => false, "admin" => true, "owner" => false } },
+      "scope" => "finite Boolean policy semantics only; no Rails authorization lifecycle or external approval",
+      "external_approval" => "NOT_PROVIDED"
+    }
+  rescue JSON::ParserError, KeyError, ArgumentError => e
+    { "status" => "NOT_PROVED", "reason" => e.message, "source_sha256" => digest,
+      "external_approval" => "NOT_PROVIDED" }
+  end
+
+  private
+
+  def valid_rows?(rows)
+    rows.length == 8 && rows.map { |row| BOOL_NAMES.map { |name| row.fetch(name) } }.uniq.length == 8 &&
+      rows.all? { |row| row.fetch("allowed") == (row.fetch("same_tenant") && (row.fetch("admin") || row.fetch("owner"))) }
+  rescue KeyError
+    false
+  end
+
+  def policy_method(program)
+    classes = program.statements.body.select { |node| node.is_a?(Prism::ClassNode) }
+    return unless classes.length == 1 && classes.first.name == :DocumentPolicy
+    methods = classes.first.body.body.select do |node|
+      node.is_a?(Prism::DefNode) && node.name == :allowed? && node.receiver.is_a?(Prism::SelfNode)
+    end
+    return unless methods.length == 1
+    method = methods.first
+    return unless method.parameters&.requireds&.map { |p| p.name.to_s } == %w[actor document]
+    return unless method.body.is_a?(Prism::StatementsNode) && method.body.body.length == 4
+    method
+  end
+
+  def normalized_source(source, location)
+    source.byteslice(location.start_offset...location.end_offset).gsub(/\s+/, "")
+  end
+
+  def compile_bool(node)
+    return compile_bool(node.body.body.fetch(0)) if node.is_a?(Prism::ParenthesesNode)
+    return compile_bool(node.body.fetch(0)) if node.is_a?(Prism::StatementsNode)
+    return node.name.to_s if node.is_a?(Prism::LocalVariableReadNode) && BOOL_NAMES.include?(node.name.to_s)
+    return "(#{compile_bool(node.left)} && #{compile_bool(node.right)})" if node.is_a?(Prism::AndNode)
+    return "(#{compile_bool(node.left)} || #{compile_bool(node.right)})" if node.is_a?(Prism::OrNode)
+    raise ArgumentError, "unsupported policy expression node #{node.class}"
+  end
+end

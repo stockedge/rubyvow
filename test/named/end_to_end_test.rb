@@ -10,9 +10,11 @@ require "fileutils"
 require "securerandom"
 require "stringio"
 require_relative "../support/installed_rubyvow"
+require_relative "../support/t40_repaired_policy_proof"
 
 class EndToEndInstalledGemTest < Minitest::Test
   include InstalledRubyVow
+  include T40RepairedPolicyProof
 
   def test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims
     with_installed_rubyvow do |invoke, gem_root, initial_install_receipt|
@@ -79,6 +81,12 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal policy_source, File.read(original_policy_path), "repair must not edit the original file"
         repaired_policy_path = File.join(root, "document_policy_repair_candidate.rb")
         File.write(repaired_policy_path, repair.fetch("repaired_source"))
+        repaired_policy_proof = prove_repaired_policy_source(source_path: repaired_policy_path,
+          fixture_path: fixture_path)
+        assert_equal "PROVED", repaired_policy_proof.fetch("status"), repaired_policy_proof.inspect
+        assert repaired_policy_proof.fetch("lean_checked")
+        assert repaired_policy_proof.dig("admin_first_mutation", "lean_refutation_checked")
+        assert_equal "NOT_PROVIDED", repaired_policy_proof.fetch("external_approval")
         repair_child = verify_repaired_policy(gem_root, repaired_policy_path, fixture_path,
           repair.fetch("candidate_expression"))
         assert_equal "TESTED", repair_child.fetch("status"), repair_child.inspect
@@ -269,7 +277,8 @@ class EndToEndInstalledGemTest < Minitest::Test
           "installed_gem" => { "root" => gem_root, "initial_install_receipt" => initial_install_receipt,
             "initial_tree_digest" => initial_gem_tree_digest,
             "tree_digest" => installed_gem_tree_digest(gem_root) },
-          "semantic_repair" => { "proposal" => repair, "child" => repair_child },
+          "semantic_repair" => { "proposal" => repair, "child" => repair_child,
+            "source_bound_finite_bool_proof" => repaired_policy_proof },
           "contract_only" => { "report" => contract_only, "output" => contract_output,
             "error" => contract_error, "exit_code" => contract_process.exitstatus },
           "two_order_schedule" => two_order_schedule,
@@ -310,11 +319,16 @@ class EndToEndInstalledGemTest < Minitest::Test
             "initial_tree_digest" => initial_gem_tree_digest,
             "installed_tree_digest" => installed_gem_tree_digest(gem_root) },
           "scenarios" => {
-            "A_permission" => { "status" => "TESTED", "proof_status" => "NOT_PROVED", "truth_table_rows" => truth_table.length,
+            "A_permission" => { "status" => "TESTED", "proof_status" => repaired_policy_proof.fetch("status"),
+              "proof_scope" => repaired_policy_proof.fetch("scope"),
+              "approval_status" => repair.fetch("approved") ? "APPROVED" : "NOT_APPROVED",
+              "truth_table_rows" => truth_table.length,
               "candidate_status" => proposal.fetch("status"), "approved" => proposal.fetch("approved"),
               "repair" => repair, "repair_child" => repair_child, "repair_output" => repair_output,
               "repair_error" => repair_error, "repair_exit" => repair_process.exitstatus,
-              "child" => policy, "gaps" => ["repair is finite-table proposal evidence, not formal proof or approval"] },
+              "source_bound_finite_bool_proof" => repaired_policy_proof,
+              "child" => policy, "gaps" => ["no trusted external or human approval was supplied",
+                "proof scope excludes Rails authorization lifecycle and production deployment"] },
             "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
               "two_order_schedule" => two_order_schedule, "quint_rails_child" => orders,
               "concurrency_child" => concurrency },
@@ -339,7 +353,7 @@ class EndToEndInstalledGemTest < Minitest::Test
               "approval_preview_exit" => preview_process.exitstatus,
               "approval_rejection_error" => diff_error, "approval_rejection_exit" => diff_process.exitstatus)
           },
-          "gaps" => ["permission repair is finite-table proposal evidence, not formal proof or approval",
+          "gaps" => ["permission repair proof is limited to its declared finite Boolean semantics; trusted external approval is not provided",
             ("RV20 Quint/Rails unavailable: #{orders.fetch('missing').join(', ')}" unless orders.fetch("executed")),
             ("RV22 PostgreSQL concurrency unavailable: #{concurrency.fetch('missing').join(', ')}" unless concurrency.fetch("executed")),
             ("second installed-gem replay incomplete" unless second_environment_replay.fetch("verified")),
