@@ -335,6 +335,7 @@ module RubyVow
             message: "verified build output parent directory must already exist" }] }, 2, opts[:format])
         end
         files = manifest.fetch("source_manifest")
+        generated = Array(checked["generated_artifacts"])
         stage = "#{output}.stage-#{Process.pid}-#{Thread.current.object_id}"
         raise ArgumentError, "verified build stage path already exists" if File.exist?(stage)
         FileUtils.mkdir(stage)
@@ -354,6 +355,24 @@ module RubyVow
             destination = File.join(stage, relative)
             FileUtils.mkdir_p(File.dirname(destination))
             FileUtils.copy_file(source, destination)
+          end
+          manifest.fetch("generated_artifacts").each do |record|
+            relative = record.fetch("path")
+            raise ArgumentError, "generated artifact path must be a string" unless relative.is_a?(String)
+            clean = Pathname(relative)
+            raise ArgumentError, "unsafe generated artifact path" if clean.absolute? || clean.each_filename.any? { |part| part == ".." }
+            artifact = generated.find { |entry| entry["target"] == record.fetch("target") }
+            raise ArgumentError, "generated artifact target missing from checked evidence" unless artifact
+            raise ArgumentError, "generated artifact digest mismatch" unless artifact["digest"] == record.fetch("digest") && Digest::SHA256.hexdigest(artifact.fetch("bytes")) == record.fetch("digest")
+            destination = File.join(stage, relative)
+            raise ArgumentError, "generated artifact path collides with staged file" if File.exist?(destination)
+            FileUtils.mkdir_p(File.dirname(destination))
+            File.binwrite(destination, artifact.fetch("bytes"))
+            raise ArgumentError, "generated artifact changed while staging" unless Digest::SHA256.file(destination).hexdigest == record.fetch("digest")
+          end
+          files.each do |record|
+            source = File.expand_path(record.fetch("path"), root)
+            raise ArgumentError, "build source changed while staging: #{record.fetch('path')}" unless Digest::SHA256.file(source).hexdigest == record.fetch("digest")
           end
           File.rename(stage, output)
         rescue StandardError

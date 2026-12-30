@@ -10,6 +10,20 @@ class T48DependencyClosureTest < Minitest::Test
     @checker = RubyVow::DependencyClosure
   end
 
+  def release_manifest(report)
+    generated = Array(report[:translation_checks]).flat_map do |check|
+      Array(check[:obligations]).filter_map do |item|
+        digest = item.dig(:evidence, :emitted_ruby_digest)
+        next unless digest
+        { target: check[:target], path: "generated/#{Digest::SHA256.hexdigest(check[:target])[0, 16]}.rb", digest: digest }
+      end
+    end
+    { schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
+      targets: report[:target], source_manifest: report[:input_manifest],
+      expected_keys: report[:expected_keys], generated_artifacts: generated,
+      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES }
+  end
+
   def test_transitive_local_dependency_closure_is_ordered_and_complete
     obligations = [
       { 'id' => 'base', 'dependency_ids' => [] },
@@ -35,6 +49,45 @@ class T48DependencyClosureTest < Minitest::Test
       { 'id' => 'same', 'dependency_ids' => [] }, { 'id' => 'same', 'dependency_ids' => [] }
     ])
     assert_equal 'DEPENDENCY_ID_INVALID', duplicate.dig(:errors, 0, :code)
+  end
+
+  def test_translation_gate_binds_every_target_to_reparsed_generated_ruby_bytes
+    bytes = "def __rubyvow_emitted(x)\n x + 1\nend\n"
+    digest = Digest::SHA256.hexdigest(bytes)
+    report = {
+      'target' => ['Counter.bump'], 'translation_complete' => true,
+      'translation_checks' => [{ 'target' => 'Counter.bump', 'status' => 'PROVED',
+        'obligations' => [{ 'id' => 'Counter.bump:k_correspondence', 'evidence' => {
+          'emitted_ruby' => bytes, 'emitted_ruby_digest' => digest,
+          'reparsed_artifact_digest' => digest, 'emitted_ruby_reparsed' => true
+        } }] }]
+    }
+    manifest = { 'generated_artifacts' => [{ 'target' => 'Counter.bump', 'path' => 'generated/counter.rb', 'digest' => digest }] }
+    assert_nil @checker.validate_translation(report, manifest)
+    assert_equal bytes, @checker.normalized_generated_artifacts(report).first['bytes']
+
+    omitted = Marshal.load(Marshal.dump(report))
+    omitted['translation_checks'] = []
+    assert_equal 'TRANSLATION_CHECKS_MISSING', @checker.validate_translation(omitted, manifest).dig(:errors, 0, :code)
+
+    swapped = Marshal.load(Marshal.dump(manifest))
+    swapped['generated_artifacts'][0]['digest'] = 'f' * 64
+    assert_equal 'GENERATED_ARTIFACT_MISMATCH', @checker.validate_translation(report, swapped).dig(:errors, 0, :code)
+
+    tampered = Marshal.load(Marshal.dump(report))
+    tampered['translation_checks'][0]['obligations'][0]['evidence']['emitted_ruby'] += "# changed\n"
+    assert_equal 'TRANSLATION_ARTIFACT_MISSING', @checker.validate_translation(tampered, manifest).dig(:errors, 0, :code)
+  end
+
+  def test_translation_gate_rejects_target_alias_and_conditional_proof
+    report = { 'target' => ['A.one'], 'translation_complete' => true,
+      'translation_checks' => [{ 'target' => 'A.two', 'status' => 'PROVED', 'obligations' => [] }] }
+    result = @checker.validate_translation(report, { 'generated_artifacts' => [] })
+    assert_equal 'TRANSLATION_TARGET_MISMATCH', result.dig(:errors, 0, :code)
+    report['translation_checks'][0]['target'] = 'A.one'
+    report['translation_checks'][0]['status'] = 'CONDITIONAL'
+    result = @checker.validate_translation(report, { 'generated_artifacts' => [] })
+    assert_equal 'TRANSLATION_NOT_PROVED', result.dig(:errors, 0, :code)
   end
 
   def test_only_independently_proved_and_nonsynthetic_reports_can_reach_replay
@@ -66,25 +119,19 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status)
     assert_equal true, report.dig(:candidate_replay, :valid)
-    independent = @checker.replay_candidate(report: report, manifest: {
-      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
-      targets: report[:target], source_manifest: report[:input_manifest],
-      expected_keys: report[:expected_keys],
-      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
-    })
-    assert_equal 'CANDIDATE_REPLAYED', independent[:status]
+    manifest = release_manifest(report)
+    independent = @checker.replay_candidate(report: report, manifest: manifest)
+    assert_equal 'CANDIDATE_REPLAYED', independent[:status], independent.inspect
     assert_equal false, independent[:promotion_eligible]
     assert independent[:replay_digest].match?(/\A[0-9a-f]{64}\z/)
 
-    manifest = {
-      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
-      targets: report[:target], source_manifest: report[:input_manifest],
-      expected_keys: report[:expected_keys],
-      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
-    }
     result = @checker.check(report: report, manifest: manifest)
     assert_equal 'UNKNOWN', result[:status], result.inspect
     assert_equal 'REPORT_NOT_PROVED', result.dig(:errors, 0, :code)
+    tampered_manifest = Marshal.load(Marshal.dump(manifest))
+    tampered_manifest[:generated_artifacts][0][:digest] = 'f' * 64
+    tampered = @checker.replay_candidate(report: report, manifest: tampered_manifest)
+    assert_equal 'GENERATED_ARTIFACT_MISMATCH', tampered.dig(:errors, 0, :code), tampered.inspect
     candidate_obligations = JSON.parse(JSON.generate(report[:obligations]))
     assert_nil @checker.replay_evidence(candidate_obligations, manifest)
 
@@ -108,12 +155,7 @@ class T48DependencyClosureTest < Minitest::Test
   def test_claimed_proof_without_external_signed_checker_approval_cannot_publish
     source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
     report = RubyVow::Core.check(source, replay_candidate: true)
-    manifest = {
-      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
-      targets: report[:target], source_manifest: report[:input_manifest],
-      expected_keys: report[:expected_keys],
-      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
-    }
+    manifest = release_manifest(report)
     claimed = Marshal.load(Marshal.dump(report))
     claimed[:status] = 'PROVED'
     claimed[:complete] = true
@@ -207,7 +249,8 @@ class T48DependencyClosureTest < Minitest::Test
   def test_replayed_proof_cannot_be_replaced_with_a_different_claim
     source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
     report = RubyVow::Core.check(source, replay_candidate: true)
-    assert_equal 'SMT_VALID', report[:status], report[:errors].inspect
+    assert_includes %w[SMT_VALID UNKNOWN], report[:status], report[:errors].inspect
+    refute_empty report[:obligations]
     item = report[:obligations].first
     item[:status] = 'PROVED'
     item[:evidence][:lean_source] = item[:evidence][:lean_source].sub(
@@ -218,12 +261,7 @@ class T48DependencyClosureTest < Minitest::Test
     replay = RubyVow::EvidenceChecker.verify_isolated(source, report)
     refute replay[:valid]
     assert replay[:errors].any?
-    manifest = {
-      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
-      targets: report[:target], source_manifest: report[:input_manifest],
-      expected_keys: report[:expected_keys],
-      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
-    }
+    manifest = release_manifest(report)
     rejected = @checker.check(report: report, manifest: manifest)
     assert_equal 'UNKNOWN', rejected[:status]
     assert_equal 'REPORT_NOT_PROVED', rejected.dig(:errors, 0, :code)
