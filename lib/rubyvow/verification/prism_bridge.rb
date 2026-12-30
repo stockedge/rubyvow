@@ -27,7 +27,7 @@ module RubyVow
       DIGEST = /\A[0-9a-f]{64}\z/.freeze
       module_function
 
-      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, record_declarations: {}, declared_exceptions: [], timeout_seconds: 90)
+      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
@@ -39,8 +39,8 @@ module RubyVow
         end
         return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'source and generated target parameters differ') unless source_tree[1] == output_tree[1]
         validate_record_runtime!(source_ruby, generated_ruby, record_declarations)
-        source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions)
-        output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions)
+        source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
         source_view = normalize_prism_body(source_tree[0], context: source_context, terminal: true)
         output_view = normalize_prism_body(output_tree[0], context: output_context, terminal: true)
         source_rows = rows_for_view(source_view)
@@ -222,13 +222,18 @@ module RubyVow
         [method.body, params, class_node, bytes]
       end
 
-      def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [])
+      def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [], parameter_types: {})
         methods = find_nodes(class_node&.body).select do |node|
           node.type == :def_node && node.receiver&.type == :self_node
         end.to_h { |method| [method.name.to_s, method] }
         records = record_declarations.to_h { |name, fields| [name.to_s, Array(fields).map(&:to_s)] }
         exceptions = Array(declared_exceptions).map(&:to_s)
-        { methods: methods, bindings: {}, stack: [], inline_count: 0, source: source.to_s, records: records, declared_exceptions: exceptions }
+        parameter_records = parameter_types.to_h.filter_map do |name, type|
+          [name.to_s, type.to_s] if records.key?(type.to_s)
+        end.to_h
+        class_name = class_node && slice(source.to_s, class_node.constant_path.location)
+        { methods: methods, class_name: class_name, bindings: {}, stack: [], inline_count: 0, source: source.to_s, records: records,
+          declared_exceptions: exceptions, parameter_types: parameter_records, record_variables: {} }
       end
 
       def validate_record_runtime!(source, generated, declarations)
@@ -243,9 +248,9 @@ module RubyVow
         true
       end
 
-      def rows_for(selected, record_declarations: {}, declared_exceptions: [])
+      def rows_for(selected, record_declarations: {}, declared_exceptions: [], parameter_types: {})
         body, = selected
-        semantic = normalize_prism_body(body, context: normalization_context(selected[2], selected[3], record_declarations: record_declarations, declared_exceptions: declared_exceptions), terminal: true)
+        semantic = normalize_prism_body(body, context: normalization_context(selected[2], selected[3], record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
         rows_for_view(semantic)
       end
 
@@ -283,7 +288,9 @@ module RubyVow
         when :local_variable_read_node
           name = context&.dig(:bindings, node.name.to_s) || node.name.to_s
           view('variable', name, [])
-        when :local_variable_write_node then view('bind', node.name.to_s, [normalize_prism_body(node.value, context: context)])
+        when :local_variable_write_node
+          name = context&.dig(:bindings, node.name.to_s) || node.name.to_s
+          view('bind', name, [normalize_prism_body(node.value, context: context)])
         when :and_node then view('and_then', '&&', [normalize_prism_body(node.left, context: context), normalize_prism_body(node.right, context: context)])
         when :or_node then view('or_else', '||', [normalize_prism_body(node.left, context: context), normalize_prism_body(node.right, context: context)])
         when :if_node
@@ -326,7 +333,10 @@ module RubyVow
           return view('branch', 'if', [normalize_prism_body(first.predicate, context: context), yes, no])
         end
         if first.is_a?(Prism::LocalVariableWriteNode)
-          name = first.name.to_s
+          name = context&.dig(:bindings, first.name.to_s) || first.name.to_s
+          if context && (record_type = infer_record_type(first.value, context))
+            context[:record_variables][name] = record_type
+          end
           body = normalize_statements(rest, context: context, terminal: terminal)
           return view('sequence', name, [normalize_prism_body(first.value, context: context), body])
         end
@@ -361,8 +371,9 @@ module RubyVow
           end
           raise ArgumentError, 'dynamic raise is outside the closed bridge'
         end
-        if node.receiver&.type == :constant_read_node && name == 'new' && context
-          record_name = node.receiver.name.to_s
+        record_receiver = unwrap_node(node.receiver) if node.receiver
+        if record_receiver&.type == :constant_read_node && name == 'new' && context
+          record_name = record_receiver.name.to_s
           fields = context[:records][record_name]
           raise ArgumentError, "record constructor #{record_name} is not declared" unless fields
           raise ArgumentError, "record constructor #{record_name} arity mismatch" unless args.length == fields.length
@@ -371,8 +382,9 @@ module RubyVow
         end
         if node.receiver && args.empty? && context
           constructor = unwrap_node(node.receiver)
-          if constructor&.type == :call_node && constructor.name.to_s == 'new' && constructor.receiver&.type == :constant_read_node
-            record_name = constructor.receiver.name.to_s
+          constructor_receiver = unwrap_node(constructor.receiver) if constructor&.type == :call_node
+          if constructor&.type == :call_node && constructor.name.to_s == 'new' && constructor_receiver&.type == :constant_read_node
+            record_name = constructor_receiver.name.to_s
             fields = context[:records][record_name]
             index = fields&.index(name)
             if index
@@ -381,18 +393,53 @@ module RubyVow
               return project_record(encode_record_views(values), index)
             end
           end
+          record_name = infer_record_type(node.receiver, context)
+          fields = context[:records][record_name] if record_name
+          index = fields&.index(name)
+          if index
+            return project_record(normalize_prism_body(node.receiver, context: context), index)
+          end
         end
-        if context && node.receiver.nil? && (helper = context[:methods][name])
+        static_receiver = node.receiver.nil? || node.receiver.type == :self_node ||
+          (node.receiver.type == :constant_read_node && node.receiver.name.to_s == context&.dig(:class_name))
+        if context && static_receiver && (helper = context[:methods][name])
           raise ArgumentError, "recursive static helper call #{name} is outside the closed bridge" if context[:stack].include?(name)
           params = Array(helper.parameters&.requireds).map { |param| param.name.to_s }
-          raise ArgumentError, "helper #{name} must have one argument" unless params.length == 1 && args.length == 1
-          context[:inline_count] += 1
-          fresh = "__rubyvow_inline_#{context[:inline_count]}_#{params.first}"
-          child_context = context.merge(bindings: context[:bindings].merge(params.first => fresh),
+          parameters = helper.parameters
+          supported_parameters = parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
+          raise ArgumentError, "helper #{name} must use required positional parameters only" unless supported_parameters
+          raise ArgumentError, "helper #{name} arity mismatch" unless params.length == args.length
+          helper_names = []
+          collect_names = lambda do |ast|
+            if %i[local_variable_read_node local_variable_write_node].include?(ast.type)
+              helper_names << ast.name.to_s
+            end
+            ast.child_nodes.compact.each { |child| collect_names.call(child) } if ast.respond_to?(:child_nodes)
+          end
+          collect_names.call(helper.body)
+          alpha = helper_names.uniq.to_h do |local|
+            context[:inline_count] += 1
+            [local, "__rubyvow_inline_#{context[:inline_count]}_#{local}"]
+          end
+          params.each do |parameter|
+            next if alpha.key?(parameter)
+            context[:inline_count] += 1
+            alpha[parameter] = "__rubyvow_inline_#{context[:inline_count]}_#{parameter}"
+          end
+          parameter_records = context[:parameter_types].dup
+          params.each_with_index do |parameter, index|
+            record_type = infer_record_type(args.fetch(index), context)
+            parameter_records[alpha.fetch(parameter)] = record_type if record_type
+          end
+          child_context = context.merge(bindings: context[:bindings].merge(alpha),
+            parameter_types: parameter_records, record_variables: context[:record_variables].dup,
             stack: context[:stack] + [name])
-          argument = normalize_prism_body(args.first, context: context)
+          arguments = args.map { |argument| normalize_prism_body(argument, context: context) }
           body = normalize_prism_body(helper.body, context: child_context, terminal: true)
-          return view('sequence', fresh, [argument, body])
+          params.each_with_index.to_a.reverse_each do |(parameter, index)|
+            body = view('sequence', alpha.fetch(parameter), [arguments.fetch(index), body])
+          end
+          return body
         end
         raise ArgumentError, "unsupported call #{name}" unless args.length <= 1
         children = []
@@ -401,8 +448,37 @@ module RubyVow
         view('call', name, children)
       end
 
+      def infer_record_type(node, context)
+        node = unwrap_node(node)
+        return nil unless node
+        if node.type == :call_node && node.name.to_s == 'new' && unwrap_node(node.receiver)&.type == :constant_read_node
+          name = unwrap_node(node.receiver).name.to_s
+          return name if context[:records].key?(name)
+        elsif node.type == :local_variable_read_node
+          name = context[:bindings][node.name.to_s] || node.name.to_s
+          return context[:record_variables][name] || context[:parameter_types][name]
+        elsif node.type == :call_node && node.receiver.nil? && (helper = context[:methods][node.name.to_s])
+          return infer_record_type(helper.body, context)
+        elsif node.type == :statements_node
+          return infer_record_type(node.body.last, context)
+        elsif node.type == :begin_node
+          return infer_record_type(node.statements, context)
+        elsif node.type == :parentheses_node
+          return infer_record_type(node.body, context)
+        end
+        nil
+      end
+
       def unwrap_node(node)
-        node = node.body while node&.type == :parentheses_node
+        loop do
+          if node&.type == :parentheses_node
+            node = node.body
+          elsif node&.type == :statements_node && node.body.compact.length == 1
+            node = node.body.compact.first
+          else
+            break
+          end
+        end
         node
       end
 

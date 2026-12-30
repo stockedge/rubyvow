@@ -4,6 +4,7 @@ require 'digest'
 require 'json'
 require 'openssl'
 require_relative 'verification/lean'
+require_relative 'verification/prism_bridge'
 
 module RubyVow
   # Release evidence gate. This class only validates a previously generated
@@ -105,8 +106,8 @@ module RubyVow
       require_relative 'evidence_checker'
       source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
       return candidate_rejected('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
-      translation_replay = replay_translation(source_paths.first.fetch('path'), doc)
-      return translation_replay if translation_replay
+      translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true)
+      return translation_replay if translation_replay && translation_replay[:status] != 'VALID'
       translation_artifacts = validate_translation(doc, lock, require_proved: false)
       return translation_artifacts if translation_artifacts
 
@@ -123,11 +124,13 @@ module RubyVow
         'checker' => source_replay[:checker_digest],
         'source_manifest' => source_paths,
         'proof_artifacts' => doc.fetch('obligations').map { |item| [item.fetch('id'), item.fetch('artifact_digest')] }.sort,
-        'dependency_closure' => graph.fetch(:closure)
+        'dependency_closure' => graph.fetch(:closure),
+        'translation_bridge_checks' => translation_replay ? translation_replay.fetch(:bridge_checks) : []
       }
       { status: 'CANDIDATE_REPLAYED', valid: true, candidate_only: true,
         promotion_eligible: false, dependency_closure: graph.fetch(:closure),
         replay_digest: Digest::SHA256.hexdigest(JSON.generate(replay_material)),
+        translation_bridge_checks: translation_replay ? translation_replay.fetch(:bridge_checks) : [],
         source_replay: { valid: true, checker_digest: source_replay[:checker_digest] }, errors: [] }
     rescue Errno::ENOENT, ArgumentError => error
       candidate_rejected('SOURCE_MANIFEST_INVALID', error.message)
@@ -282,7 +285,7 @@ module RubyVow
 
     # Regenerate the target mapping and emitted bytes from the current source.
     # Report-supplied booleans and hashes alone cannot establish correspondence.
-    def replay_translation(source_path, doc)
+    def replay_translation(source_path, doc, verify_bridge: false)
       doc = stringify(doc)
       source = File.binread(source_path)
       expected = Array(doc['target']).map do |target|
@@ -301,9 +304,74 @@ module RubyVow
       actual = stable_translation_value(stringify(doc['translation_checks']))
       regenerated = stable_translation_value(expected)
       return rejected('TRANSLATION_REPLAY_MISMATCH', 'reported target translation differs from regenerated source translation') unless actual == regenerated
-      nil
+      return nil unless verify_bridge
+
+      bridge_checks = verify_translation_bridges(expected)
+      unavailable = bridge_checks.reject { |item| item['status'] == 'KERNEL_CHECKED' && item['valid'] == true }
+      unless unavailable.empty?
+        errors = unavailable.flat_map { |item| Array(item['errors']) }
+        return { status: 'CONDITIONAL', valid: false, candidate_only: true, promotion_eligible: false,
+                 translation_bridge_checks: bridge_checks,
+                 errors: errors.empty? ? [{ code: 'K_BRIDGE_UNAVAILABLE', message: 'one or more target node certificates could not be independently checked' }] : errors }
+      end
+      { status: 'VALID', valid: true, candidate_only: true, promotion_eligible: false,
+        bridge_checks: bridge_checks }
     rescue StandardError => error
       unknown('TRANSLATION_REPLAY_FAILED', "#{error.class}: #{error.message}")
+    end
+
+    def verify_translation_bridges(checks)
+      unless checks.is_a?(Array) && !checks.empty?
+        return [bridge_unavailable(nil, 'K_BRIDGE_COVERAGE_MISSING', 'translation checks must be a nonempty target array')]
+      end
+      targets = checks.map { |check| check.is_a?(Hash) ? check['target'] : nil }
+      unless targets.all? { |target| target.is_a?(String) && !target.empty? } && targets.uniq.length == targets.length
+        return [bridge_unavailable(nil, 'K_BRIDGE_COVERAGE_INVALID', 'translation target coverage is malformed or duplicated')]
+      end
+
+      checks.map do |check|
+        obligations = check['obligations']
+        unless obligations.is_a?(Array) && obligations.length == 1 && obligations.first.is_a?(Hash)
+          next bridge_unavailable(check['target'], 'K_BRIDGE_UNAVAILABLE', 'each target must have exactly one correspondence obligation')
+        end
+        evidence = obligations.first['evidence']
+        unless evidence.is_a?(Hash)
+          next bridge_unavailable(check['target'], 'K_BRIDGE_UNAVAILABLE', 'correspondence evidence is missing')
+        end
+        source_ruby = evidence['translation_source_ruby']
+        emitted_ruby = evidence['emitted_ruby']
+        target = evidence['emitted_target']
+        rows = evidence['translation_node_certificate']
+        unless source_ruby.is_a?(String) && emitted_ruby.is_a?(String) && target.is_a?(Hash) && rows.is_a?(Array) && !rows.empty?
+          next bridge_unavailable(check['target'], 'K_BRIDGE_UNAVAILABLE', 'source bytes, generated bytes, target metadata, or node rows are missing')
+        end
+        target_name = [target['class_name'] || target[:class_name], target['method_name'] || target[:method_name]].join('.')
+        unless target_name == check['target'] && (target['singleton'] || target[:singleton]) == true
+          next bridge_unavailable(check['target'], 'K_BRIDGE_TARGET_MISMATCH', 'certificate target metadata differs from the translation target')
+        end
+
+        begin
+          result = Verification::PrismBridge.check_artifacts(source_ruby: source_ruby, emitted_ruby: emitted_ruby,
+            emitted_target: target, translation_node_certificate: rows,
+            record_declarations: evidence['record_declarations'] || {},
+            declared_exceptions: evidence['declared_exceptions'] || [],
+            parameter_types: evidence['parameter_types'] || {})
+          raise TypeError, 'PrismBridge returned a non-object result' unless result.is_a?(Hash)
+        rescue StandardError => error
+          next bridge_unavailable(check['target'], 'K_BRIDGE_UNAVAILABLE', "independent bridge could not run: #{error.class}: #{error.message}")
+        end
+        { 'target' => check['target'], 'status' => result[:status] || result['status'],
+          'valid' => result[:valid] == true || result['valid'] == true,
+          'node_certificate_digest' => evidence['translation_node_certificate_digest'],
+          'source_ruby_digest' => evidence['translation_source_ruby_digest'],
+          'emitted_ruby_digest' => evidence['emitted_ruby_digest'],
+          'errors' => stringify(result[:errors] || result['errors'] || []) }
+      end
+    end
+
+    def bridge_unavailable(target, code, message)
+      { 'target' => target, 'status' => 'UNAVAILABLE', 'valid' => false,
+        'errors' => [{ 'code' => code, 'message' => message }] }
     end
 
     # Lean diagnostics can contain tool-specific output. The claim, emitted

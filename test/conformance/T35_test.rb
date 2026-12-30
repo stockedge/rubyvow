@@ -231,6 +231,11 @@ class T35KCorrespondenceTest < Minitest::Test
     result = K.new.check(source, target: 'Rule.bound')
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result.dig(:obligations, 0, :evidence, :lean_valid)
+    binding_row = result.dig(:obligations, 0, :evidence, :translation_node_certificate).find { |row| row['payload'] == 'amount' }
+    assert_equal 'sequence', binding_row['ast_tag']
+    assert_equal 'amount', binding_row['payload']
+    assert_equal 'bind', binding_row['k_tag']
+    assert_equal 'bind', binding_row['ir_tag']
 
     mutant = K.new.check(source, target: 'Rule.bound', ir_override: '(x + 2) * 2')
     assert_equal 'REFUTED', mutant[:status], mutant.inspect
@@ -299,6 +304,10 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_match(/IRExpr\.bind "__rubyvow_inline_\d+_value"/, result.dig(:obligations, 0, :evidence, :lean_source))
     assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'evalRuby'
     assert_equal true, result.dig(:obligations, 0, :evidence, :emitted_ruby_reparsed)
+    emitted = result.dig(:obligations, 0, :evidence, :emitted_ruby)
+    runtime = Module.new
+    runtime.module_eval(emitted, 'rubyvow-t35-helper-target.rb', 1)
+    assert_equal 8, runtime.const_get(:Rule).apply(3)
 
     recursive = <<~RUBY
       class Rule
@@ -654,8 +663,8 @@ class T35KCorrespondenceTest < Minitest::Test
       assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
       assert_equal({ class_name: 'Rule', method_name: 'apply', singleton: true, parameters: ['x'] }, correspondence.dig(:evidence, :emitted_target))
       node_rows = correspondence.dig(:evidence, :translation_node_certificate)
-      assert_equal 'bind', node_rows.first['ast_tag']
-      assert_equal 'record', node_rows.first['payload']
+      assert_equal 'add', node_rows.first['ast_tag']
+      assert_equal '+', node_rows.first['payload']
       assert_equal 'SOURCE_DERIVED_UNREPLAYED', correspondence.dig(:evidence, :translation_node_certificate_status)
       assert_equal Digest::SHA256.hexdigest(JSON.generate(node_rows)), correspondence.dig(:evidence, :translation_node_certificate_digest)
       assert_match(/class Rule\s+def self\.apply\(x\)/, correspondence.dig(:evidence, :emitted_ruby))

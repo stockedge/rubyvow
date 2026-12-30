@@ -146,8 +146,10 @@ module RubyVow
         if lean[:valid]
           emitted_target = { class_name: @target_class_name, method_name: @target_name, singleton: true, parameters: params }
           node_certificate = begin
-            PrismBridge.rows_for(PrismBridge.selected_body(augmented_source, emitted_target))
-          rescue ArgumentError, KeyError, TypeError => error
+            PrismBridge.rows_for(PrismBridge.selected_body(augmented_source, emitted_target),
+              record_declarations: @record_declarations, declared_exceptions: @declared_exceptions,
+              parameter_types: types)
+          rescue StandardError => error
             { rows: nil, error: error.message }
           end
           node_rows = node_certificate.is_a?(Array) ? node_certificate : node_certificate[:rows]
@@ -177,6 +179,7 @@ module RubyVow
                                      emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true,
                                      emitted_target: emitted_target,
                                      record_declarations: @record_declarations, record_field_types: @record_field_types,
+                                     parameter_types: types,
                                      record_runtime: @record_runtime_source,
                                      record_runtime_digest: Digest::SHA256.hexdigest(@record_runtime_source),
                                      record_runtime_model: @record_declarations.empty? ? nil : 'CRuby Data.define ordered immutable fields',

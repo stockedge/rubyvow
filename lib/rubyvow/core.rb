@@ -50,8 +50,9 @@ module RubyVow
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
       lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
       lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
+      lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb
-      lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/Soundness.lean
+      lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean lean/RubyVow/Soundness.lean
     ].freeze
 
     def self.identity
@@ -351,6 +352,7 @@ module RubyVow
       { status: replay[:status], candidate_only: replay[:candidate_only] == true,
         promotion_eligible: false, replay_digest: replay[:replay_digest],
         certificate_digests: certificates.map { |item| item[:certificate_digest] },
+        translation_bridge_checks: replay[:translation_bridge_checks] || [],
         errors: replay[:errors] || [] }
     rescue StandardError => error
       { status: 'UNKNOWN', candidate_only: true, promotion_eligible: false,

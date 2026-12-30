@@ -171,7 +171,6 @@ class PrismBridgeTest < Minitest::Test
 
   def test_declared_data_record_projection_is_reconstructed_as_pair_and_projection
     source = <<~RUBY
-      Point = Data.define(:left, :right)
       class RecordCase
         def self.project(x)
           Point.new(x, x + 1).right
@@ -180,11 +179,36 @@ class PrismBridgeTest < Minitest::Test
     RUBY
     target = { class_name: "RecordCase", method_name: "project", singleton: true, parameters: ["x"] }
     declarations = { "Point" => %w[left right] }
-    selected = RubyVow::Verification::PrismBridge.selected_body(source, target)
+    report = RubyVow::Verification::KCorrespondence.new.check(source, target: "RecordCase.project",
+      record_declarations: declarations)
+    assert_equal "CONDITIONAL", report.fetch(:status), report.inspect
+    evidence = report.dig(:obligations, 0, :evidence)
+    selected = RubyVow::Verification::PrismBridge.selected_body(evidence.fetch(:translation_source_ruby), target)
     rows = RubyVow::Verification::PrismBridge.rows_for(selected, record_declarations: declarations)
     result = RubyVow::Verification::PrismBridge.check_artifacts(
-      source_ruby: source, emitted_ruby: source, emitted_target: target,
+      source_ruby: evidence.fetch(:translation_source_ruby), emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
       translation_node_certificate: rows, record_declarations: declarations)
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_record_parameter_projection_uses_the_declared_ordered_record_shape
+    source = <<~RUBY
+      Point = Data.define(:left, :right)
+      class RecordParameterCase
+        def self.project(point)
+          point.right
+        end
+      end
+    RUBY
+    target = { class_name: "RecordParameterCase", method_name: "project", singleton: true, parameters: ["point"] }
+    declarations = { "Point" => %w[left right] }
+    rows = RubyVow::Verification::PrismBridge.rows_for(
+      RubyVow::Verification::PrismBridge.selected_body(source, target),
+      record_declarations: declarations, parameter_types: { "point" => "Point" })
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: source, emitted_ruby: source, emitted_target: target,
+      translation_node_certificate: rows, record_declarations: declarations,
+      parameter_types: { "point" => "Point" })
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 end
