@@ -6,9 +6,7 @@ require_relative '../../lib/rubyvow/core'
 
 class T06VacuityRejectionTest < Minitest::Test
   def setup
-    z3 = ENV['RUBYVOW_Z3'] || File.expand_path('../../../../work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe', __dir__)
-    flunk 'T06 requires a real Z3 executable; set RUBYVOW_Z3' unless File.file?(z3)
-    ENV['RUBYVOW_Z3'] = z3
+    flunk 'T06 requires a real Z3 executable; set RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
   end
 
   def check(source)
@@ -32,7 +30,7 @@ class T06VacuityRejectionTest < Minitest::Test
       end
     RBV
     report = check(source)
-    assert_equal 'ERROR', report[:status]
+    assert_equal 'ERROR', report[:status], report.inspect
     assert_includes report[:reason_codes], 'CONTRADICTORY_PRECONDITION'
     refute report[:obligations].any? { |o| %w[PROVED SMT_VALID].include?(o[:status]) }
   end

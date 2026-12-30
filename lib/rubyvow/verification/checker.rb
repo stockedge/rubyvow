@@ -17,7 +17,12 @@ module RubyVow
         post_texts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| c[:text].gsub(/\bresult\b/, "(#{@method[:body]})") }
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
-        parse(@method[:body])
+        body_expression = parse(@method[:body])
+        parameter_types = @method[:params].to_h { |p| [p[:name], p[:type] == 'Integer' ? :integer : :unknown] }
+        inferred_body_type = body_expression.inferred_type(body_expression.tree, parameter_types)
+        if @method[:return_type] == 'Integer' && inferred_body_type != :integer
+          return unknown_result('RETURN_TYPE_MISMATCH', "Integer method body inferred as #{inferred_body_type}")
+        end
         raise IR::ParseError, 'Contract or body expression uses unsupported syntax' unless pre && posts.all?
 
         declarations = params.map { |p| "(declare-const #{p} Int)" }.join("\n")

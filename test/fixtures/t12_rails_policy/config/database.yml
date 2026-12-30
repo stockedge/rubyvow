@@ -1,0 +1,3 @@
+test:
+  adapter: sqlite3
+  database: <%= Rails.root.join("t12.sqlite3") %>

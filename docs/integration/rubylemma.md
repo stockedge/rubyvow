@@ -26,12 +26,12 @@ approved.
 
 ## Environment and experiment status
 
-Host probe: CRuby `4.0.10` (`+PRISM`, x64-mingw-ucrt). Bundler `2.4.19` is
-available through `ruby -S bundle`; standalone `bundle`, `rails`, and `sqlite3`
-executables were not on PATH. An isolated bundle installation into `work/`
-downloaded dependencies but stopped at the native extensions for bigdecimal
-4.1.3 and sqlite3 2.6.0 because `make` is unavailable. No Ruby/Rails
-compatibility pair is reported as fully tested from this host.
+The primary host Ruby probe is CRuby `4.0.10` (`+PRISM`, x64-mingw-ucrt).
+Bundler 2.4.19 was available through `ruby -S bundle`, but native Rails gems
+could not build there because `make` was absent. A separate preinstalled
+portable RubyInstaller runtime at `C:\Ruby34-x64` provides CRuby `3.4.13`,
+Bundler 2.6.9, Rails 8.0.5.2, sqlite3 2.6.0 x64-mingw-ucrt, and RSpec 8.0.5.
+No global gem installation or modification was performed.
 
 Commands requested for a complete V00 experiment, run from a disposable
 checkout, are:
@@ -62,10 +62,11 @@ candidate `admin`, `AdminAndActivePolicy` converged with candidate
 with upstream `runtime_error`, retaining both candidates after one failed
 round. These are fixture-local candidate observations; the adapter never
 labels them approved.
-The neutral Rails integration test exited 1 before app execution because the
-locked Rails 8.0.5.2, sqlite3 2.6.0, rspec-rails 8.0.5 and transitive gems were
-missing locally. The isolated install attempt was blocked by the missing
-native build tool. These are environment-blocked, not passing experiments.
+The neutral Rails integration test passed under the portable Ruby 3.4 runtime:
+1 run, 19 assertions, no failures or skips. The independent T12 Rails fixture
+also passed its Rack/SQLite, migration, reload, gem-only, contract-rejection,
+mutation, and RSpec checks; its Boolean contract remains unsupported by the
+current frontend and was rejected as `ERROR` rather than verified.
 
 ## What this bridge does not establish
 

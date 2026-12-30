@@ -21,6 +21,16 @@ module RubyVow
         ev(tree, env)
       end
 
+      def inferred_type(node = tree, environment = {})
+        case node[0]
+        when :integer then :integer
+        when :nil then :nil
+        when :var then %w[true false].include?(node[1]) ? :boolean : environment.fetch(node[1], :unknown)
+        when :unary then node[1] == '!' ? :boolean : :integer
+        when :binary then %w[&& || == != < <= > >=].include?(node[1]) ? :boolean : :integer
+        end
+      end
+
       def smt
         emit(tree, :smt)
       end

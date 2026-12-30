@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "policy_ir": "same_tenant && (admin || owner)",
+  "truth_table": [
+    { "same_tenant": false, "admin": false, "owner": false, "allowed": false },
+    { "same_tenant": false, "admin": false, "owner": true, "allowed": false },
+    { "same_tenant": false, "admin": true, "owner": false, "allowed": false },
+    { "same_tenant": false, "admin": true, "owner": true, "allowed": false },
+    { "same_tenant": true, "admin": false, "owner": false, "allowed": false },
+    { "same_tenant": true, "admin": false, "owner": true, "allowed": true },
+    { "same_tenant": true, "admin": true, "owner": false, "allowed": true },
+    { "same_tenant": true, "admin": true, "owner": true, "allowed": true }
+  ]
+}

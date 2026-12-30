@@ -6,20 +6,21 @@ require_relative '../../lib/rubyvow/core'
 
 class T07ControlFlowBoundaryTest < Minitest::Test
   CASES = {
-    'if' => "if n > 0\n  n\nelse\n  0\nend",
-    'short circuit' => 'n > 0 && true',
-    'nil' => 'nil',
-    'false' => 'false',
-    'early return' => 'return n',
-    'rescue' => "begin\n n\nrescue RuntimeError\n 0\nend",
-    'ensure' => "begin\n n\nensure\n n\nend"
+    'if' => ["if n > 0\n  n\nelse\n  0\nend", 'UNSUPPORTED_BODY'],
+    'short circuit' => ['n > 0 && true', 'RETURN_TYPE_MISMATCH'],
+    'nil' => ['nil', 'RETURN_TYPE_MISMATCH'],
+    'false' => ['false', 'RETURN_TYPE_MISMATCH'],
+    'early return' => ['return n', 'UNSUPPORTED_EXPRESSION'],
+    'rescue' => ["begin\n n\nrescue RuntimeError\n 0\nend", 'UNSUPPORTED_BODY'],
+    'ensure' => ["begin\n n\nensure\n n\nend", 'UNSUPPORTED_BODY']
   }.freeze
 
   def test_unmodeled_control_and_non_integer_values_are_explicitly_refused
-    CASES.each do |label, body|
+    CASES.each do |label, (body, refusal)|
       report = check(body)
       refute_equal 'SMT_VALID', report[:status], "#{label} must not be promoted by the integer-expression checker"
-      assert report[:errors].any? || report[:obligations].any? { |o| o[:status] == 'UNKNOWN' || o[:status] == 'REFUTED' }, label
+      codes = report[:errors].map { |e| e[:code] } + report[:obligations].flat_map { |o| o[:reason_codes] }
+      assert_includes codes, refusal, label
     end
   end
 

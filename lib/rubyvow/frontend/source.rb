@@ -20,6 +20,7 @@ module RubyVow
         return parse_sidecar_contracts(errors) if File.extname(path) == '.rbvs'
         methods = []
         lines = source.lines
+        @types = parse_type_declarations(lines, errors)
         i = 0
         klass = nil
         while i < lines.length
@@ -46,6 +47,25 @@ module RubyVow
       end
 
       private
+
+      def parse_type_declarations(lines, errors)
+        types = {}
+        lines.each_with_index do |line, index|
+          m = line.strip.match(/\A(type|newtype)\s+([A-Z]\w*)\s*=\s*([A-Z]\w*)(?:\s+where\s+(.+))?\z/)
+          next unless m
+          kind, name, base, refinement = m.captures
+          if types.key?(name)
+            errors << { code: 'DUPLICATE_TYPE', message: "Duplicate type declaration #{name}", line: index + 1, column: 0 }
+          else
+            types[name] = { kind: kind, base: base, refinement: refinement, line: index + 1 }
+          end
+        end
+        types.each do |name, definition|
+          next if definition[:base] == 'Integer' || types.key?(definition[:base])
+          errors << { code: 'UNKNOWN_TYPE', message: "Unknown base type #{definition[:base]} for #{name}", line: definition[:line], column: 0 }
+        end
+        types
+      end
 
       def parse_sidecar_contracts(errors)
         implementation_path = @source_path || path.sub(/\.rbvs\z/, '.rb')
@@ -203,7 +223,8 @@ module RubyVow
           return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
           { name: m[1], type: m[2] }
         end
-        if params.any? { |p| p[:type] != 'Integer' } || return_type.strip != 'Integer'
+        supported = ->(type) { type == 'Integer' || @types&.key?(type.delete_suffix('?')) }
+        if params.any? { |p| !supported.call(p[:type]) } || !supported.call(return_type.strip)
           return [nil, start, err('UNSUPPORTED_TYPES', 'The initial verification kernel supports Integer parameters and results', start, 0)]
         end
         clauses = []
@@ -215,7 +236,7 @@ module RubyVow
             break
           elsif (c = text.match(/\A(requires|ensures|decreases)\s+(.+)\z/))
             clauses << { kind: c[1], text: c[2], line: i + 1 }
-          elsif text.match?(/\Aensu\w*\b/)
+          elsif text.match?(/\Aensuers\b/)
             return [nil, i, err('UNKNOWN_CLAUSE', "Unrecognized contract clause #{text.split.first}", i, 0)]
           elsif text == 'pure'
             clauses << { kind: 'pure', text: '', line: i + 1 }
@@ -239,7 +260,7 @@ module RubyVow
         target = [klass, singleton ? '.' : '#', name].compact.join
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-            params: params, return_type: return_type.strip, clauses: clauses, body: body.first[:text],
+            params: params, return_type: return_type.strip, types: @types || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1 }, i, nil
         ]
       end

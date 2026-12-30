@@ -1,19 +1,16 @@
-require "json"
-
-needs = 40 + 2
-verified = "ordinary local"
-text = <<~TEXT
-  verified def this_is_heredoc_text
-    ensures result == 9
-  end
+# This file intentionally uses ordinary Ruby names and syntax that resemble DSL
+# words. Loading RubyVow must leave the source and observable behavior untouched.
+verified = 7
+heredoc = <<~TEXT
+  verified def ignored(x: Integer) -> Integer
+  ensures result == x
 TEXT
-File.open(ENV.fetch("RUBYVOW_T01_SIDE_EFFECT"), "ab") { |f| f.write("side-effect\0") }
 begin
-  raise ArgumentError, "ordinary exception"
-rescue StandardError => error
-  puts JSON.generate({ needs: needs, verified: verified, text: text, exception: [error.class.name, error.message] })
+  File.binwrite(ENV.fetch('RUBYVOW_T01_SIDE_EFFECT'), [verified, heredoc.bytesize].join(':'))
+  raise 'ordinary fixture exception'
+rescue RuntimeError => error
+  puts "#{verified}:#{heredoc.lines.length}:#{error.class}"
 end
+
 __END__
-verified def this_is_data
-  ensures result == 0
-end
+verified def ignored_after_data

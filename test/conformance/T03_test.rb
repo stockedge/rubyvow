@@ -5,9 +5,7 @@ require_relative '../../lib/rubyvow/core'
 
 class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
   def setup
-    z3 = ENV['RUBYVOW_Z3'] || File.expand_path('../../../../work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe', __dir__)
-    flunk 'T03 requires a real Z3 executable; set RUBYVOW_Z3' unless File.file?(z3)
-    ENV['RUBYVOW_Z3'] = z3
+    flunk 'T03 requires a real Z3 executable; set RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
     @report = RubyVow::Core.check(File.expand_path('../withdraw.rbv', __dir__))
     assert_equal 'SMT_VALID', @report[:status]
   end

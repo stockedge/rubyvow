@@ -9,7 +9,10 @@ class T14Test < Minitest::Test
   def test_native_gem_and_c_extension_execute_normally_but_are_not_silently_verified
     prism_tree = Prism.parse("1 + 1")
     assert prism_tree.success?
-    assert_equal Digest::SHA256.hexdigest("rubyvow"), Digest::SHA256.hexdigest("rubyvow")
+    assert Gem.loaded_specs.key?("prism")
+    assert_nil Digest::SHA256.method(:hexdigest).source_location
+    assert_equal "80d511c2c2a1ab13796e85003e97cbaa482c9808df3f2bf8610f16f2001b5617",
+                 Digest::SHA256.hexdigest("rubyvow")
 
     prism_source = <<~RUBY
       class NativeBoundary

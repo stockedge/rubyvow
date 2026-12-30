@@ -43,7 +43,8 @@ rules.
 
 The integration tests here exercise provider nesting, exception cleanup,
 Fiber isolation, snapshots, SQL classification, resource cleanup, result
-variants, and basic task behavior with synthetic objects. A full acceptance run still needs an independent
-SQLite Rails consumer with real Rack requests, migrations, model records, and
-reload checks. That run is blocked on this host until the fixture's locked
-Rails dependencies can be built in a disposable environment.
+variants, and basic task behavior with synthetic objects. The T12 fixture runs
+an independent Rails consumer with real Rack requests, SQLite migrations,
+model records, Zeitwerk reloads, and an RSpec policy suite under the portable
+Ruby 3.4 runtime. Its explicit unsupported Boolean contract is a recorded
+formal-verification gap.

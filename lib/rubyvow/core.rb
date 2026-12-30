@@ -5,6 +5,7 @@ require 'json'
 require 'open3'
 require 'timeout'
 require 'prism'
+require_relative 'version'
 
 require_relative 'frontend/source'
 require_relative 'ir/expression'
@@ -13,6 +14,7 @@ require_relative 'verification/process_runner'
 require_relative 'verification/lean'
 require_relative 'verification/checker'
 require_relative 'verification/termination'
+require_relative 'ir/ruby_flow'
 
 module RubyVow
   # The first independently replayable checker. It deliberately reports only
@@ -20,6 +22,27 @@ module RubyVow
   module Core
     VERSION = '0.1.0'.freeze
     module_function
+
+    def checker_digest
+      files = %w[core.rb cli.rb evidence_checker.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb verification/checker.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
+      root = File.expand_path(__dir__)
+      material = files.map do |rel|
+        path = File.join(root, rel)
+        "#{rel}:#{File.file?(path) ? Digest::SHA256.file(path).hexdigest : 'missing'}"
+      end
+      owner = method(:check).owner
+      location = method(:check).source_location
+      Digest::SHA256.hexdigest(([VERSION, RubyVow.const_defined?(:VERSION) ? RubyVow::VERSION : 'unknown', owner.name, location].flatten + material).join("\n"))
+    end
+
+    def environment_digest
+      settings = %w[RUBYVOW_Z3 RUBYVOW_LEAN RUBYLEMMA_ROOT Z3_BIN].to_h do |key|
+        value = ENV[key]
+        content = value && File.file?(value) ? Digest::SHA256.file(value).hexdigest : nil
+        [key, { value: value, file_digest: content }]
+      end
+      Digest::SHA256.hexdigest(JSON.generate({ ruby: RUBY_VERSION, prism: Prism::VERSION, settings: settings }))
+    end
 
     def check(path, source_path: nil)
       source = File.binread(path)
@@ -57,8 +80,8 @@ module RubyVow
         obligations: obligations, status: status, errors: errors,
         independent_checker: false, complete: false,
         reason_codes: errors.map { |e| e[:code] }.uniq,
-        environment_digest: Digest::SHA256.hexdigest("ruby=#{RUBY_VERSION};prism=#{Prism::VERSION}"),
-        checker_digest: Digest::SHA256.hexdigest(VERSION), tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'],
+        environment_digest: environment_digest,
+        checker_digest: checker_digest, tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'],
         replay_result: 'not_applicable'
       }
     rescue Errno::ENOENT => e
@@ -66,6 +89,65 @@ module RubyVow
     rescue StandardError => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('CHECKER_ERROR', "#{e.class}: #{e.message}", nil, nil)], reason_codes: ['CHECKER_ERROR'] }
     end
+
+    # Compare two pure source methods after independent Prism lowering. SMT_VALID
+    # is kept distinct from a kernel-checked PROVED result.
+    def equivalent(left_path, right_path, target_a:, target_b:)
+      left = IR::RubyFlow.from_file(left_path, target_a)
+      right = IR::RubyFlow.from_file(right_path, target_b)
+      raise IR::ParseError, 'parameter lists differ' unless left.params == right.params
+      declarations = left.params.map { |p| "(declare-const #{p} Int)" }.join("\n")
+      z3 = Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (not (= #{left.smt} #{right.smt})))")
+      digest = Digest::SHA256.hexdigest(File.binread(left_path) + "\0" + File.binread(right_path))
+      counterexample = nil
+      if z3[:status] == :sat
+        counterexample = find_equiv_counterexample(left, right)
+      end
+      lean_source = if z3[:status] == :unsat
+                      ['import Std', 'set_option autoImplicit false', "theorem rubyvow_equiv #{left.params.map { |p| "(#{p} : Int)" }.join(' ')} : #{left.lean} = #{right.lean} := by omega"].join("\n")
+                    end
+      lean = lean_source ? Verification::Lean.new.check(lean_source) : { valid: false, output: 'Lean skipped because Z3 did not prove equivalence' }
+      status = if counterexample
+                 'REFUTED'
+               elsif z3[:status] == :unsat
+                 'SMT_VALID'
+               else
+                 'UNKNOWN'
+               end
+      obligation = {
+        id: "#{target_a}<=>#{target_b}:equivalence", claim: 'source methods return the same value for every integer input',
+        status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
+        assurance: status == 'SMT_VALID' ? 'smt_valid' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+        basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [],
+        trusted_components: ['Prism', 'RubyVow source lowering', 'Z3', 'Lean kernel', 'CRuby'], dependency_ids: [],
+        source_digest: digest, spec_digest: Digest::SHA256.hexdigest("#{target_a}\0#{target_b}"),
+        artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
+        evidence: { left_smt: left.smt, right_smt: right.smt, lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], z3: z3[:detail] },
+        counterexample: counterexample, reason_codes: status == 'UNKNOWN' ? ['EQUIVALENCE_UNKNOWN'] : []
+      }
+      { schema: 3, target: [target_a, target_b], obligations: [obligation], status: status, errors: [], independent_checker: false, complete: false,
+        source_digest: digest, reason_codes: obligation[:reason_codes], tcb: obligation[:trusted_components] }
+    rescue IR::ParseError => e
+      { schema: 3, target: [target_a, target_b], obligations: [], status: 'UNKNOWN', errors: [{ code: 'EQUIVALENCE_UNSUPPORTED', message: e.message }], reason_codes: ['EQUIVALENCE_UNSUPPORTED'] }
+    end
+
+    def find_equiv_counterexample(left, right)
+      recurse = lambda do |index, env|
+        if index == left.params.length
+          l = left.evaluate(env)
+          r = right.evaluate(env)
+          return env.merge('left_result' => l, 'right_result' => r) unless l == r
+          return nil
+        end
+        (-10..10).each do |value|
+          found = recurse.call(index + 1, env.merge(left.params[index] => value))
+          return found if found
+        end
+        nil
+      end
+      recurse.call(0, {})
+    end
+    private_class_method :find_equiv_counterexample
 
     def error(code, message, line, column)
       { code: code, message: message, line: line, column: column }

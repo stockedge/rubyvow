@@ -1,0 +1,9 @@
+# rubyvow: 1
+class DocumentPolicyContract
+  verified def self.allowed?(same_tenant: Bool, admin: Bool, owner: Bool) -> Bool
+    pure
+    requires true
+    ensures result == (same_tenant && (admin || owner))
+    same_tenant && (admin || owner)
+  end
+end

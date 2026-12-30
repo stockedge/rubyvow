@@ -6,9 +6,7 @@ require_relative '../../lib/rubyvow/core'
 
 class T08DirectRecursionTerminationTest < Minitest::Test
   def setup
-    z3 = ENV['RUBYVOW_Z3'] || File.expand_path('../../../../work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe', __dir__)
-    flunk 'T08 requires a real Z3 executable; set RUBYVOW_Z3' unless File.file?(z3)
-    ENV['RUBYVOW_Z3'] = z3
+    flunk 'T08 requires a real Z3 executable; set RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
   end
 
   def test_n_minus_one_recursive_call_has_a_checked_measure_obligation

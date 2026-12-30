@@ -25,7 +25,18 @@
     },
     "isolated_bundle_install": "blocked: make unavailable for bigdecimal/sqlite3 native extensions"
   },
-  "rails_compatibility": "not measured; fixture dependencies unavailable on probe host",
+  "portable_runtime_probe": {
+    "ruby": "3.4.13",
+    "engine": "ruby",
+    "platform": "x64-mingw-ucrt",
+    "bundler": "2.6.9",
+    "rails": "8.0.5.2",
+    "sqlite3": "2.6.0 x64-mingw-ucrt",
+    "rspec_rails": "8.0.5",
+    "make": "available at C:/Ruby34-x64/msys64/usr/bin/make.exe",
+    "gem_scope": "preinstalled; no packages were installed or changed"
+  },
+  "rails_compatibility": "measured for CRuby 3.4.13 / Rails 8.0.5.2 / SQLite 2.6.0 / RSpec 8.0.5",
   "solver_probe": {
     "z3_executable": "work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe",
     "version": "5.3.3.0",

@@ -1,0 +1,123 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "open3"
+require "json"
+require "pathname"
+require "tmpdir"
+require "fileutils"
+require_relative "../../lib/rubyvow/ir/expression"
+
+class T12Test < Minitest::Test
+  PROJECT_ROOT = Pathname(__dir__).join("../..").realpath
+  FIXTURE = PROJECT_ROOT.join("test/fixtures/t12_rails_policy")
+
+  RAILS_HARNESS = <<~'RUBY'
+    app_root, gem_home, contract_path, spec_path = ARGV
+    ENV["RAILS_ENV"] = "test"
+    Dir.chdir(app_root)
+    require File.join(app_root, "config/environment")
+    require "rack/mock"
+
+    recognized = Rails.application.routes.recognize_path("/documents/1/authorize", method: :post)
+    abort "T12 route did not resolve: #{recognized.inspect}" unless
+      recognized[:controller] == "t12" && recognized[:action] == "authorize"
+    ActiveRecord::MigrationContext.new(File.join(app_root, "db/migrate")).migrate
+    actor = User.create!(tenant_id: 20, admin: true)
+    document = Document.create!(tenant_id: 10, owner_id: 7, status: "pending")
+    rack = Rack::MockRequest.new(Rails.application)
+    request = ->(query = "") do
+      rack.post("/documents/#{document.id}/authorize#{query}",
+                "HTTP_X_ACTOR_ID" => actor.id.to_s, "HTTP_HOST" => "example.test")
+    end
+
+    baseline = request.call
+    baseline_state = Document.find(document.id).status
+    abort "baseline denied result mismatch: #{baseline.status}/#{baseline_state}" unless
+      baseline.status == 403 && baseline_state == "pending"
+
+    require "rubyvow"
+    installed_gem = Gem.loaded_specs.fetch("rubyvow")
+    abort "RubyVow loaded outside isolated GEM_HOME: #{installed_gem.full_gem_path}" unless
+      File.expand_path(installed_gem.full_gem_path).start_with?(File.expand_path(gem_home))
+    gem_stage = request.call
+    gem_stage_state = Document.find(document.id).status
+    abort "gem stage changed request behavior" unless gem_stage.status == baseline.status && gem_stage_state == baseline_state
+
+    contract_report = RubyVow::Core.check(contract_path)
+    contract_codes = contract_report.fetch(:errors).map { |error| error.fetch(:code) }
+    unless contract_report[:status] == "ERROR" && contract_codes == ["UNSUPPORTED_TYPES", "NO_VERIFIED_TARGET"]
+      abort "Boolean policy contract rejection changed: #{contract_report[:status]} #{contract_codes.inspect}"
+    end
+    contract_stage = request.call
+    contract_state = Document.find(document.id).status
+    abort "contract stage changed request behavior" unless contract_stage.status == baseline.status && contract_state == baseline_state
+
+    before_reload = DocumentPolicy
+    Rails.application.reloader.reload!
+    after_reload = DocumentPolicy
+    abort "Zeitwerk reload reused stale DocumentPolicy" if before_reload.equal?(after_reload)
+    reload_stage = request.call
+    reload_state = Document.find(document.id).status
+    abort "reload changed authorization behavior: status=#{reload_stage.status} body=#{reload_stage.body.inspect} state=#{reload_state}" unless
+      reload_stage.status == baseline.status && reload_state == "pending"
+
+    mutant = request.call("?mutant=1")
+    mutant_state = Document.find(document.id).status
+    abort "admin-before-tenant mutant did not expose counterexample" unless mutant.status == 204 && mutant_state == "approved"
+
+    require "rspec/core"
+    rspec_status = RSpec::Core::Runner.run([spec_path])
+    abort "RSpec policy suite failed: #{rspec_status}" unless rspec_status.zero?
+    puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
+          "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
+          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]}:#{contract_codes.join(',')} RSpec=PASS"].join(" ")
+  RUBY
+
+  def test_ir_counterexample_detects_admin_before_tenant_check
+    fixture = JSON.parse(PROJECT_ROOT.join("test/fixtures/document_policy_conformance.json").read)
+    source = RubyVow::IR::Expression.new(fixture.fetch("policy_ir"))
+    mutant = RubyVow::IR::Expression.new("admin || (same_tenant && owner)")
+    env = { "same_tenant" => false, "admin" => true, "owner" => false }
+    assert_equal false, source.evaluate(env)
+    assert_equal true, mutant.evaluate(env)
+  end
+
+  def test_real_rails_migration_gem_contract_reload_rspec_and_rack_counterexample
+    ruby = ENV["RUBYVOW_RUBY"]
+    skip "set RUBYVOW_RUBY to the isolated Ruby with Rails/sqlite3/RSpec" unless ruby && File.file?(ruby)
+    probe, _probe_error, probe_status = Open3.capture3(ruby, "-e", "require 'rails'; require 'sqlite3'; require 'rspec/core'")
+    skip "configured Ruby lacks Rails/sqlite3/RSpec: #{probe}" unless probe_status.success?
+
+    Dir.mktmpdir("rubyvow-t12-rails") do |root|
+      app_root = File.join(root, "rails-app")
+      FileUtils.cp_r(FIXTURE.to_s, app_root)
+      gem_path = File.join(root, "rubyvow-2.0.0.gem")
+      gem_home = File.join(root, "gem-home")
+      Dir.mkdir(gem_home)
+
+      built, build_error, build_status = Open3.capture3(
+        ruby, "-S", "gem", "build", "rubyvow.gemspec", "--output", gem_path,
+        chdir: PROJECT_ROOT.to_s
+      )
+      assert build_status.success?, "local gem build failed: #{build_error}\n#{built}"
+      installed, install_error, install_status = Open3.capture3(
+        ruby, "-S", "gem", "install", "--local", "--ignore-dependencies", "--no-document",
+        "--install-dir", gem_home, gem_path
+      )
+      assert install_status.success?, "isolated gem install failed: #{install_error}\n#{installed}"
+
+      base_gem_path, path_status = Open3.capture2(ruby, "-e", "puts Gem.path.join(File::PATH_SEPARATOR)")
+      assert path_status.success?
+      env = { "RAILS_ENV" => "test", "GEM_HOME" => gem_home,
+              "GEM_PATH" => [gem_home, base_gem_path.strip].join(File::PATH_SEPARATOR) }
+      stdout, stderr, status = Open3.capture3(env, ruby, "-e", RAILS_HARNESS,
+                                              app_root, gem_home,
+                                              File.join(app_root, "specs/document_policy.rbv"),
+                                              File.join(app_root, "spec/document_policy_spec.rb"))
+      assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
+      assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
+      assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=ERROR:UNSUPPORTED_TYPES,NO_VERIFIED_TARGET RSpec=PASS"
+    end
+  end
+end
