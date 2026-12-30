@@ -10,6 +10,8 @@ module RubyVow
         return error('STATE_PUBLICATION', 'A mutable state receiver cannot be published before an invariant check') if lines.any? { |line| line == 'yield self' || line == 'return self' }
         class_line = lines.index { |line| line.match?(/\Averified\s+class\s+[A-Z]\w*\z/) }
         return error('UNSUPPORTED_STATE_CLASS', 'Expected verified class') unless class_line
+        verified_methods = lines.count { |line| line.match?(/\Averified def\s+/) }
+        return error('STATE_MULTIPLE_METHODS', 'The scalar-state adapter handles exactly one verified method per class') unless verified_methods == 1
         fields = lines[class_line + 1..].take_while { |line| !line.start_with?('verified def') && line != 'end' }.filter_map do |line|
           match = line.match(/\A(@[a-z_]\w*):\s*Integer\z/)
           match && match[1]

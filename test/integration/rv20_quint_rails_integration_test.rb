@@ -16,6 +16,12 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
+    require "rubyvow"
+    expected_gem = File.realpath(ENV.fetch("RUBYVOW_EXPECTED_GEM_ROOT"))
+    rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+    abort "RubyVow feature escaped installed gem: #{rubyvow_features.inspect}" if
+      rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_gem + File::SEPARATOR) }
+    puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{expected_gem} FEATURES=#{rubyvow_features.length}"
     ActiveRecord::Schema.define do
       create_table(:orders, force: true) do |t|
         t.string :status, null: false

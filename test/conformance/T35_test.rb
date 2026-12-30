@@ -112,6 +112,7 @@ class T35KCorrespondenceTest < Minitest::Test
     assert result[:valid], result[:output]
     assert_includes result[:output], "'eval_preserved' depends on axioms:"
     assert_includes result[:output], "'erased_preserved' depends on axioms:"
+    assert_includes result[:output], "'accepted_post_soundness' depends on axioms:"
     assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
 
     crlf = "import Std\r\nset_option autoImplicit false\r\ntheorem crlf_kernel_check : (1 : Int) = 1 := by rfl\r\n"
@@ -182,20 +183,24 @@ class T35KCorrespondenceTest < Minitest::Test
     record = <<~RUBY
       class Rule
         def self.project(x)
-          Point.new(x, x + 1).right
+          Point.new(x, x + 1, x + 2).right
         end
       end
     RUBY
-    declarations = { 'Point' => %w[left right] }
+    declarations = { 'Point' => %w[left middle right] }
     record_result = K.new.check(record, target: 'Rule.project', record_declarations: declarations)
     assert_equal 'CONDITIONAL', record_result[:status], record_result.inspect
     assert record_result.dig(:obligations, 0, :evidence, :lean_valid)
-    record_mutant = K.new.check(record, target: 'Rule.project', record_declarations: declarations, ir_override: 'Point.new(x, x + 1).left')
+    record_mutant = K.new.check(record, target: 'Rule.project', record_declarations: declarations, ir_override: 'Point.new(x, x + 1, x + 2).left')
     assert_equal 'UNKNOWN', record_mutant[:status], record_mutant.inspect
     refute record_mutant.dig(:obligations, 0, :evidence, :lean_valid)
     undeclared_record = K.new.check(record, target: 'Rule.project')
     assert_equal 'UNKNOWN', undeclared_record[:status]
     assert_includes undeclared_record[:reason_codes], 'K_UNSUPPORTED'
+    unknown_field_source = record.sub('.right', '.depth')
+    unknown_field = K.new.check(unknown_field_source, target: 'Rule.project', record_declarations: declarations)
+    assert_equal 'UNKNOWN', unknown_field[:status]
+    assert_includes unknown_field[:reason_codes], 'K_UNSUPPORTED'
 
     exception = <<~RUBY
       class Rule
@@ -207,9 +212,60 @@ class T35KCorrespondenceTest < Minitest::Test
     exception_result = K.new.check(exception, target: 'Rule.fail_now', declared_exceptions: ['TypeError'])
     assert_equal 'CONDITIONAL', exception_result[:status], exception_result.inspect
     assert exception_result.dig(:obligations, 0, :evidence, :lean_valid)
+    exception_mutant = K.new.check(exception, target: 'Rule.fail_now', declared_exceptions: %w[TypeError ArgumentError], ir_override: 'raise ArgumentError')
+    assert_equal 'UNKNOWN', exception_mutant[:status]
+    refute exception_mutant.dig(:obligations, 0, :evidence, :lean_valid)
 
     undeclared = K.new.check(exception, target: 'Rule.fail_now')
     assert_equal 'UNKNOWN', undeclared[:status]
     assert_includes undeclared[:reason_codes], 'K_UNSUPPORTED'
+  end
+
+  def test_frontend_bound_record_and_exception_declarations_drive_k_lowering
+    source = <<~RBV
+      record Point(left: Integer, middle: Integer, right: Integer)
+      exception TypeError
+      class Rule
+        verified def self.bump(value: Integer) -> Integer
+          ensures result == value + 1
+          value + 1
+        end
+        verified def self.project(x: Integer) -> Integer
+          ensures result == x + 2
+          Point.new(x, x + 1, bump(x) + 1).right
+        end
+        verified def self.fail_now(x: Integer) -> Integer
+          fails TypeError
+          ensures_on TypeError, true
+          raise TypeError
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('fixture.rbv', source).parse
+    assert_empty parsed.errors
+    assert_equal %w[left middle right], parsed.records.fetch('Point').map { |field| field.fetch(:name) }
+    assert_equal %w[Integer Integer Integer], parsed.records.fetch('Point').map { |field| field.fetch(:type) }
+    assert_equal ['TypeError'], parsed.exceptions.keys
+
+    projected = K.new.check_frontend(source, target: 'Rule.project')
+    assert_equal 'CONDITIONAL', projected[:status], projected.inspect
+    assert_equal %w[left middle right], projected.dig(:frontend_declarations, :records, 'Point').map { |field| field.fetch(:name) }
+    assert projected.dig(:obligations, 0, :evidence, :emitted_ruby_reparsed)
+    assert_equal Digest::SHA256.hexdigest(projected.dig(:obligations, 0, :evidence, :emitted_ruby)),
+                 projected.dig(:obligations, 0, :evidence, :emitted_ruby_digest)
+
+    raised = K.new.check_frontend(source, target: 'Rule.fail_now')
+    assert_equal 'CONDITIONAL', raised[:status], raised.inspect
+    assert_equal ['TypeError'], raised.dig(:frontend_declarations, :exceptions)
+
+    undeclared = source.sub('raise TypeError', 'raise ArgumentError')
+    rejected = K.new.check_frontend(undeclared, target: 'Rule.fail_now')
+    assert_equal 'UNKNOWN', rejected[:status]
+    assert_includes rejected[:reason_codes], 'K_UNSUPPORTED'
+
+    unknown_field = source.sub('.right', '.depth')
+    rejected_field = K.new.check_frontend(unknown_field, target: 'Rule.project')
+    assert_equal 'UNKNOWN', rejected_field[:status]
+    assert_includes rejected_field[:reason_codes], 'K_UNSUPPORTED'
   end
 end

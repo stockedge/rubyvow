@@ -6,6 +6,8 @@ require "json"
 require "open3"
 require "rbconfig"
 require "tmpdir"
+require "fileutils"
+require "pathname"
 require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/evidence_checker"
 require_relative "../../lib/rubyvow/consumers"
@@ -279,11 +281,84 @@ class MutationCorpusSoundnessTest < Minitest::Test
       end
       assert_equal 3, code
       refute File.exist?(output_path)
-      record("F10", observed: [error.message, mixed.dig(:errors, 0, :code), dependency_error.message, "build exit #{code}"],
-        rejected: "SOURCE_MANIFEST_DIGEST_MISMATCH",
+
+      FileUtils.mkdir_p(File.join(ROOT, "work"))
+      outcomes = nil
+      changed_outcomes = nil
+      run_race = lambda do |relative_source, output, before_release: nil|
+        gate_ready = Queue.new
+        gate_release = Queue.new
+        emitted = Queue.new
+        gate = lambda do |**_arguments|
+          gate_ready << true
+          gate_release.pop
+          { status: "VALID", valid: true, dependency_closure: ["controlled-stage-race"], errors: [] }
+        end
+        emit = lambda do |payload, code, _format|
+          emitted << [payload, code]
+          code
+        end
+        opts = { verified: true, evidence: evidence_path, manifest: manifest_path,
+          output: output, format: "json" }
+        with_stub(RubyVow::DependencyClosure, :check, gate) do
+          with_stub(RubyVow::CLI, :emit, emit) do
+            workers = 2.times.map { Thread.new { RubyVow::CLI.build_verified(opts) } }
+            2.times { gate_ready.pop }
+            before_release&.call
+            2.times { gate_release << true }
+            values = workers.map(&:value)
+            [values, 2.times.map { emitted.pop }]
+          end
+        end
+      end
+
+      Dir.mktmpdir("rubyvow-f10-race-", File.join(ROOT, "work")) do |race_root|
+        raced_source = File.join(race_root, "source.rb")
+        File.write(raced_source, "module RaceInput; VALUE = 1; end\n")
+        relative = Pathname.new(raced_source).relative_path_from(Pathname.new(ROOT)).to_s
+        raced_digest = Digest::SHA256.file(raced_source).hexdigest
+        File.write(evidence_path, JSON.generate({ "schema" => 3, "status" => "controlled-promotion-test" }))
+        File.write(manifest_path, JSON.generate({ "schema" => 1, "artifact_kind" => "release_source",
+          "source_manifest" => [{ "path" => relative, "digest" => raced_digest }] }))
+
+        one_winner_path = File.join(race_root, "single-winner")
+        _codes, outcomes = run_race.call(relative, one_winner_path)
+        statuses = outcomes.map { |payload, _code| payload.fetch(:status) }
+        assert_equal 1, statuses.count("VERIFIED_BUILD_STAGED"), statuses.inspect
+        assert_equal 1, statuses.count("ERROR"), statuses.inspect
+        assert_equal "module RaceInput; VALUE = 1; end\n", File.read(File.join(one_winner_path, relative))
+        assert_empty Dir.glob("#{one_winner_path}.stage-*")
+
+        changed_source = File.join(race_root, "changed.rb")
+        File.write(changed_source, "module RaceInput; VALUE = 3; end\n")
+        changed_relative = Pathname.new(changed_source).relative_path_from(Pathname.new(ROOT)).to_s
+        changed_digest = Digest::SHA256.file(changed_source).hexdigest
+        File.write(manifest_path, JSON.generate({ "schema" => 1, "artifact_kind" => "release_source",
+          "source_manifest" => [{ "path" => changed_relative, "digest" => changed_digest }] }))
+        changed_output = File.join(race_root, "changed-output")
+        _codes, changed_outcomes = run_race.call(changed_relative, changed_output,
+          before_release: -> { File.write(changed_source, "module RaceInput; VALUE = 4; end\n") })
+        assert changed_outcomes.all? { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") }
+        refute File.exist?(changed_output)
+        assert_empty Dir.glob("#{changed_output}.stage-*")
+      end
+      race_observation = outcomes.map do |payload, race_code|
+        { "status" => payload.fetch(:status), "exit_code" => race_code,
+          "error_codes" => Array(payload.dig(:errors)).map { |error_item| error_item.fetch(:code) } }
+      end
+      changed_observation = changed_outcomes.map do |payload, race_code|
+        { "status" => payload.fetch(:status), "exit_code" => race_code,
+          "message" => payload.dig(:errors, 0, :message) }
+      end
+      record("F10", observed: [error.message, mixed.dig(:errors, 0, :code), dependency_error.message, race_observation, changed_observation],
+        rejected: "two concurrent promotions produce one winner; post-check source mutation rejects both",
         details: { "path" => "input.rb", "digest_before_change" => digest,
           "digest_after_change" => Digest::SHA256.file(source).hexdigest, "mixed_run_rejected" => mixed.dig(:errors, 0, :code),
-          "dependency_digest_changed" => true, "staging_created" => File.exist?(output_path) })
+          "dependency_digest_changed" => true, "staging_created" => File.exist?(output_path),
+          "concurrent_gate" => "DependencyClosure.check is stubbed VALID to isolate source staging race only",
+          "race_result" => race_observation,
+          "post_gate_mutation_result" => changed_observation,
+          "post_gate_mutation" => "both concurrent build source digest rechecks fail before rename" })
     end
   end
 

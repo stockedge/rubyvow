@@ -32,6 +32,10 @@ module RubyVow
         methods = []
         lines = source.lines
         @types = parse_type_declarations(lines, errors)
+        records = parse_record_declarations(lines, errors, enum_declarations)
+        @records = records
+        exceptions = parse_exception_declarations(lines, errors)
+        @exceptions = exceptions
         @specfuns = parse_specfuns(lines, errors)
         i = 0
         klass = nil
@@ -55,7 +59,7 @@ module RubyVow
           line_no = methods.select { |m| m[:target] == target }.last[:header_line]
           errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
         end
-        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors, enum_declarations)
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors, enum_declarations, records, exceptions)
       end
 
       private
@@ -89,6 +93,70 @@ module RubyVow
           end
         end
         types
+      end
+
+      # Immutable records use an explicit, ordered field declaration. The
+      # frontend retains field types so downstream lowering cannot infer a
+      # record layout from constructor use sites.
+      def parse_record_declarations(lines, errors, enum_declarations)
+        records = {}
+        lines.each_with_index do |line, index|
+          text = line.strip
+          next unless text.match?(/\Arecord\b/)
+          match = text.match(/\Arecord\s+([A-Z]\w*)\s*\((.*)\)\z/)
+          unless match
+            errors << { code: 'INVALID_RECORD', message: 'Expected record Name(field: Type, ...)', line: index + 1, column: 0 }
+            next
+          end
+          name, field_text = match.captures
+          if records.key?(name) || (@types || {}).key?(name) || enum_declarations.key?(name)
+            errors << { code: 'DUPLICATE_TYPE', message: "Duplicate type declaration #{name}", line: index + 1, column: 0 }
+            next
+          end
+          fields = field_text.split(',').map do |item|
+            field = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
+            field && { name: field[1], type: field[2] }
+          end
+          unless !fields.empty? && fields.all?
+            errors << { code: 'INVALID_RECORD', message: 'Record fields must be named and typed', line: index + 1, column: 0 }
+            next
+          end
+          names = fields.map { |field| field[:name] }
+          unless names.uniq.length == names.length
+            errors << { code: 'DUPLICATE_RECORD_FIELD', message: "Duplicate field in #{name}", line: index + 1, column: 0 }
+            next
+          end
+          records[name] = fields
+        end
+        records.each do |name, fields|
+          fields.each do |field|
+            base = field[:type].delete_suffix('?')
+            next if %w[Integer Bool].include?(base) || (@types || {}).key?(base)
+            declaration = lines.index { |line| line.strip.start_with?("record #{name}(", "record #{name} (") }
+            errors << { code: 'UNKNOWN_TYPE', message: "Unknown field type #{field[:type]} for #{name}.#{field[:name]}", line: declaration.to_i + 1, column: 0 }
+          end
+        end
+        records
+      end
+
+      def parse_exception_declarations(lines, errors)
+        exceptions = {}
+        lines.each_with_index do |line, index|
+          text = line.strip
+          next unless text.match?(/\Aexception\b/)
+          match = text.match(/\Aexception\s+([A-Z]\w*(?:::[A-Z]\w*)*)\z/)
+          unless match
+            errors << { code: 'INVALID_EXCEPTION', message: 'Expected exception Name', line: index + 1, column: 0 }
+            next
+          end
+          name = match[1]
+          if exceptions.key?(name)
+            errors << { code: 'DUPLICATE_EXCEPTION', message: "Duplicate exception declaration #{name}", line: index + 1, column: 0 }
+          else
+            exceptions[name] = { name: name, line: index + 1 }
+          end
+        end
+        exceptions
       end
 
       def parse_specfuns(lines, errors)
@@ -277,7 +345,7 @@ module RubyVow
           return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
           { name: m[1], type: m[2] }
         end
-        supported = ->(type) { %w[Integer Integer? Bool].include?(type) || @types&.key?(type.delete_suffix('?')) }
+        supported = ->(type) { %w[Integer Integer? Bool].include?(type) || @types&.key?(type.delete_suffix('?')) || @records&.key?(type.delete_suffix('?')) }
         if params.any? { |p| !supported.call(p[:type]) } || !supported.call(return_type.strip)
           declared_names = @types&.keys || []
           all_names = params.map { |p| p[:type].delete_suffix('?') } + [return_type.strip.delete_suffix('?')]
@@ -330,7 +398,7 @@ module RubyVow
                 if body.length != 1
           target = [klass, singleton ? '.' : '#', name].compact.join
           method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-                     params: params, return_type: return_type.strip, types: @types || {}, specfuns: @specfuns || {},
+                     params: params, return_type: return_type.strip, types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
                      clauses: clauses, body: body.map { |part| part[:text] }.join("\n"), body_line: body.first&.dig(:line),
                      header_line: start + 1, unsupported_body: true }
           return [method, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)]
@@ -346,7 +414,7 @@ module RubyVow
         target = [klass, singleton ? '.' : '#', name].compact.join
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-            params: params, return_type: return_type.strip, types: @types || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
+            params: params, return_type: return_type.strip, types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1 }, i, nil
         ]
       end
@@ -356,6 +424,6 @@ module RubyVow
       end
     end
 
-    Result = Struct.new(:methods, :errors, :enums)
+    Result = Struct.new(:methods, :errors, :enums, :records, :exceptions)
   end
 end

@@ -220,6 +220,7 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     with_installed_rubyvow do |_invoke, gem_root|
       Dir.mktmpdir("rubyvow-t37-installed-real") do |root|
         runtime_libs = t37_runtime_libs(artifact_dir)
+        gem_home = t37_gem_home
         store = File.join(root, "store")
         package_inputs = fixture.fetch("families").map do |family|
           { "family" => family.fetch("family"), "manifest" => real_family_manifest(artifact_dir, family, root),
@@ -312,21 +313,24 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
           }
           puts JSON.generate("commands" => command_results, "list_exit_code" => list_code, "list" => list,
             "loaded_versions" => versions,
-            "loaded_sources" => sources, "runtime_libs" => runtime_libs,
+            "loaded_sources" => sources, "runtime_libs" => runtime_libs, "gem_home" => ENV.fetch("GEM_HOME"),
+            "gem_paths" => Gem.path,
             "audit_exit_code" => audit_code, "audit" => audit, "routes" => routes)
         RUBY
         command = [RbConfig.ruby, *runtime_libs.flat_map { |path| ["-I", path] }, "-I", File.join(gem_root, "lib"), "-e", script,
           store, JSON.generate(package_inputs), JSON.generate(runtime_libs)]
-        output, error, process = Open3.capture3({ "GEM_HOME" => nil, "GEM_PATH" => nil }, *command)
+        output, error, process = Open3.capture3({ "GEM_HOME" => gem_home, "GEM_PATH" => gem_home }, *command)
         assert process.success?, "installed package CLI failed: #{error} #{output}"
         evidence = JSON.parse(output)
         assert_equal({ "active_record" => "8.0.5.2", "pundit" => "2.5.2", "sidekiq" => "8.1.8", "pg" => "1.6.2" }, evidence.fetch("loaded_versions"))
+        assert_equal [evidence.fetch("gem_home").tr("\\", "/")], evidence.fetch("gem_paths").map { |path| path.tr("\\", "/") }
         sources = evidence.fetch("loaded_sources")
         %w[active_record pundit sidekiq pg].each do |family|
           assert sources.fetch(family), "#{family} source path was not loaded"
           artifact_hint = { "active_record" => "activerecord", "pundit" => "pundit", "sidekiq" => "sidekiq", "pg" => "pg-" }.fetch(family)
           runtime_lib = evidence.fetch("runtime_libs").find { |path| path.include?(artifact_hint) }
-          assert sources.fetch(family).start_with?(File.dirname(runtime_lib)), family
+          source_root = File.dirname(runtime_lib).tr("\\", "/")
+          assert sources.fetch(family).tr("\\", "/").start_with?(source_root), "#{family}: #{sources.fetch(family)} not under #{source_root}"
         end
         assert evidence.fetch("commands").all? { |item| item.fetch("exit_code").zero? && item.dig("result", "status") == "TESTED" }
         assert_equal 0, evidence.fetch("list_exit_code")
@@ -464,22 +468,29 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
   end
 
   def t37_runtime_libs(artifact_dir)
-    pinned = %w[activerecord-8.0.5.2.gem pundit-2.5.2.gem sidekiq-8.1.8.gem pg-1.6.2-x64-mingw-ucrt.gem redis-client-0.29.0.gem]
-    runtime_hashes = { "redis-client-0.29.0.gem" => "0c65bf1f8f6dca22063ddb085c0bb2054feef6f03a84869f4161b18a9a15bea3" }
-    pinned.map do |artifact|
-      source = File.join(artifact_dir, artifact)
-      raise "T37 runtime artifact unavailable: #{artifact}; run tools/bootstrap_t37_gems.ps1" unless File.file?(source)
-      digest = Digest::SHA256.file(source).hexdigest
-      expected = runtime_hashes[artifact]
-      raise "T37 runtime artifact digest mismatch: #{artifact}" if expected && digest != expected
-      destination = File.expand_path("../../work/rubyvow-t37-runtime-sources/#{File.basename(artifact, '.gem')}-#{digest[0, 12]}", __dir__)
-      marker = File.join(destination, ".artifact-sha256")
-      unless File.file?(marker) && File.read(marker).strip == digest
-        FileUtils.mkdir_p(destination)
-        Gem::Package.new(source).extract_files(destination)
-        File.write(marker, digest)
-      end
-      File.join(destination, "lib")
+    lock_path = File.expand_path("../fixtures/spec_packages/t37_runtime_lock.json", __dir__)
+    lock = JSON.parse(File.read(lock_path))
+    gem_home = t37_gem_home
+    lock.fetch("packages").each do |package|
+      artifact = File.join(artifact_dir, package.fetch("artifact"))
+      raise "T37 artifact unavailable: #{package.fetch('artifact')}; run tools/bootstrap_t37_runtime.ps1" unless File.file?(artifact)
+      raise "T37 artifact digest mismatch: #{package.fetch('artifact')}" unless Digest::SHA256.file(artifact).hexdigest == package.fetch("sha256")
+      gem_spec = Gem::Package.new(artifact).spec
+      assert_equal package.fetch("name"), gem_spec.name
+      assert_equal package.fetch("version"), gem_spec.version.to_s
+      assert_equal package.fetch("platform"), gem_spec.platform.to_s
+      platform_suffix = package.fetch("platform") == "ruby" ? "" : "-#{package.fetch('platform')}"
+      gem_path = File.join(gem_home, "gems", "#{package.fetch('name')}-#{package.fetch('version')}#{platform_suffix}")
+      raise "T37 isolated gem missing: #{package.fetch('name')}; run tools/bootstrap_t37_runtime.ps1" unless File.directory?(gem_path)
     end
+    lock.fetch("packages").map do |package|
+      suffix = package.fetch("platform") == "ruby" ? "" : "-#{package.fetch('platform')}"
+      File.join(gem_home, "gems", "#{package.fetch('name')}-#{package.fetch('version')}#{suffix}", "lib")
+    end
+  end
+
+  def t37_gem_home
+    configured = ENV["RUBYVOW_T37_GEM_HOME"]
+    configured && !configured.empty? ? configured : File.expand_path("../../work/rubyvow-t37-gem-home", __dir__)
   end
 end

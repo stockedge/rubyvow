@@ -125,6 +125,10 @@ module RubyVow
       invalid_type_graph = input.errors.any? { |e| %w[UNKNOWN_TYPE CYCLIC_TYPE DUPLICATE_TYPE].include?(e[:code]) }
       input.methods.each do |method|
         next if invalid_type_graph
+        # Verified scalar-state methods are normalized and checked by the
+        # state adapter above. Running the ordinary expression checker on the
+        # annotated state body duplicates the target and loses state clauses.
+        next if state_class_source
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         result = Verification::Checker.new(method, digest, path).run
         obligations.concat(result[:obligations])
@@ -156,7 +160,7 @@ module RubyVow
       }
       report = {
         schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}")[0, 24],
-        target: input.methods.map { |m| m[:target] } + (state_result&.dig(:target) || []) + (loop_result ? ['sum'] : []), policy_digest: digest,
+        target: (state_class_source ? [] : input.methods.map { |m| m[:target] }) + (state_result&.dig(:target) || []) + (loop_result ? ['sum'] : []), policy_digest: digest,
         enum_declarations: (input.enums || {}).transform_values { |declaration| { variants: declaration.variants, digest: declaration.digest } },
         input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } },
         expected_keys: obligations.map { |o| o[:id] }, checked_keys: obligations.select { |o| o[:status] != 'UNKNOWN' }.map { |o| o[:id] },

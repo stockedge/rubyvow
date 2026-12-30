@@ -52,6 +52,8 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
 
   def test_unsupported_suite_publication_cannot_become_proved
     Dir.mktmpdir("rubyvow-t53") do |dir|
+      prior_quint = ENV["RUBYVOW_QUINT"]
+      ENV["RUBYVOW_QUINT"] = File.join(dir, "missing-quint")
       path = File.join(dir, "final.json")
       File.write(path, JSON.generate(schema: 3, status: "PROVED", run_id: "stale-success"))
       old = $stdout
@@ -64,6 +66,7 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
       assert_equal "UNSUPPORTED", report.fetch("suites").fetch(0).fetch("status")
     ensure
       $stdout = old
+      ENV["RUBYVOW_QUINT"] = prior_quint
     end
   end
 

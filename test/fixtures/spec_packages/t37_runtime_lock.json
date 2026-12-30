@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "ruby": "3.4.x",
+  "artifact_source": "https://rubygems.org/downloads/<filename>",
+  "packages": [
+    { "name": "activerecord", "version": "8.0.5.2", "platform": "ruby", "artifact": "activerecord-8.0.5.2.gem", "sha256": "f2abc9288493a2ca9617a2287c229daad425d2eeb74f44027a8cdb3b46055d14", "role": "family" },
+    { "name": "activemodel", "version": "8.0.5.2", "platform": "ruby", "artifact": "activemodel-8.0.5.2.gem", "sha256": "8aabf86d1dc1516f47329d0cc8d61dea2af9652606e1bbfa467558bef615f375", "role": "runtime_dependency" },
+    { "name": "activesupport", "version": "8.0.5.2", "platform": "ruby", "artifact": "activesupport-8.0.5.2.gem", "sha256": "673acec3133cc8108a03d5ae0e3a9d0f5c7f818d02db33bcfed527a6c57bcdd1", "role": "runtime_dependency" },
+    { "name": "base64", "version": "0.3.0", "platform": "ruby", "artifact": "base64-0.3.0.gem", "sha256": "27337aeabad6ffae05c265c450490628ef3ebd4b67be58257393227588f5a97b", "role": "runtime_dependency" },
+    { "name": "bigdecimal", "version": "4.1.3", "platform": "ruby", "artifact": "bigdecimal-4.1.3.gem", "sha256": "61ebe1e5e559bdc3cc6f2c0ee7f427321fc838f59611c294356eb04d6e21cf66", "role": "runtime_dependency" },
+    { "name": "benchmark", "version": "0.5.0", "platform": "ruby", "artifact": "benchmark-0.5.0.gem", "sha256": "465df122341aedcb81a2a24b4d3bd19b6c67c1530713fd533f3ff034e419236c", "role": "runtime_dependency" },
+    { "name": "concurrent-ruby", "version": "1.3.8", "platform": "ruby", "artifact": "concurrent-ruby-1.3.8.gem", "sha256": "b2f1be836e968ccc78ccfce277ea79c72a88633f22306782c16ff23fb415d1e1", "role": "runtime_dependency" },
+    { "name": "connection_pool", "version": "3.0.3", "platform": "ruby", "artifact": "connection_pool-3.0.3.gem", "sha256": "e0f8ee3ee0039396753e06e8a2dde0ef028e40f7df29e97f57da7577c489cb5e", "role": "runtime_dependency" },
+    { "name": "drb", "version": "2.2.3", "platform": "ruby", "artifact": "drb-2.2.3.gem", "sha256": "0b00d6fdb50995fe4a45dea13663493c841112e4068656854646f418fda13373", "role": "runtime_dependency" },
+    { "name": "i18n", "version": "1.15.2", "platform": "ruby", "artifact": "i18n-1.15.2.gem", "sha256": "00f9eb62412fe593b2a65a97daa75300d37abb8f7202ec748e94b6d46a9dd1b5", "role": "runtime_dependency" },
+    { "name": "json", "version": "2.18.1", "platform": "ruby", "artifact": "json-2.18.1.gem", "sha256": "fe112755501b8d0466b5ada6cf50c8c3f41e897fa128ac5d263ec09eedc9f986", "role": "runtime_dependency" },
+    { "name": "logger", "version": "1.7.0", "platform": "ruby", "artifact": "logger-1.7.0.gem", "sha256": "196edec7cc44b66cfb40f9755ce11b392f21f7967696af15d274dde7edff0203", "role": "runtime_dependency" },
+    { "name": "minitest", "version": "6.1.0", "platform": "ruby", "artifact": "minitest-6.1.0.gem", "sha256": "ff373595aa8888631e8a5463986a76b3845346ae6d7fa46e139c1633d418076e", "role": "runtime_dependency" },
+    { "name": "pg", "version": "1.6.2", "platform": "x64-mingw-ucrt", "artifact": "pg-1.6.2-x64-mingw-ucrt.gem", "sha256": "6952fb74f2289630da5bf2d5454d51195d40862675c5017db02b1c0ac9e92e09", "role": "family" },
+    { "name": "prism", "version": "2.1.0", "platform": "x64-mingw-ucrt", "artifact": "prism-2.1.0-x64-mingw-ucrt.gem", "sha256": "9cd54b1d4f645cb89fc28d17b7a35e7bdc018e1c93a1d499b09d37f14498235f", "role": "runtime_dependency" },
+    { "name": "pundit", "version": "2.5.2", "platform": "ruby", "artifact": "pundit-2.5.2.gem", "sha256": "e374152baa24f90b630428293faf4b4c5468fc3cc010165f7d8fcb44ce108bbd", "role": "family" },
+    { "name": "rack", "version": "3.2.9", "platform": "ruby", "artifact": "rack-3.2.9.gem", "sha256": "8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc", "role": "runtime_dependency" },
+    { "name": "redis-client", "version": "0.29.0", "platform": "ruby", "artifact": "redis-client-0.29.0.gem", "sha256": "0c65bf1f8f6dca22063ddb085c0bb2054feef6f03a84869f4161b18a9a15bea3", "role": "runtime_dependency" },
+    { "name": "securerandom", "version": "0.4.1", "platform": "ruby", "artifact": "securerandom-0.4.1.gem", "sha256": "cc5193d414a4341b6e225f0cb4446aceca8e50d5e1888743fac16987638ea0b1", "role": "runtime_dependency" },
+    { "name": "sidekiq", "version": "8.1.8", "platform": "ruby", "artifact": "sidekiq-8.1.8.gem", "sha256": "27cde03db00d3b683b75225733a37f9b6537ef8067e7b377e216e553d21f9104", "role": "family" },
+    { "name": "timeout", "version": "0.6.1", "platform": "ruby", "artifact": "timeout-0.6.1.gem", "sha256": "78f57368a7e7bbadec56971f78a3f5ecbcfb59b7fcbb0a3ed6ddc08a5094accb", "role": "runtime_dependency" },
+    { "name": "tzinfo", "version": "2.0.6", "platform": "ruby", "artifact": "tzinfo-2.0.6.gem", "sha256": "8daf828cc77bcf7d63b0e3bdb6caa47e2272dcfaf4fbfe46f8c3a9df087a829b", "role": "runtime_dependency" },
+    { "name": "uri", "version": "1.1.2", "platform": "ruby", "artifact": "uri-1.1.2.gem", "sha256": "89292e98eabbef6248b0a0ed5e7e398e152f83f17560023a6d94a7f492b169fb", "role": "runtime_dependency" }
+  ]
+}

@@ -2,10 +2,36 @@
 
 module RubyVow
   module Verification
-    # K correspondence checker for the primitive expression/control-flow slice.
-    # Both the Prism source AST and RubyFlow IR are independently encoded to
-    # Lean terms; the result is conditional on those encoders matching K.
+    # K correspondence checker for the source subset. Prism nodes are lowered
+    # independently into K and IR trees; emitted Ruby is reparsed before Lean
+    # checks the value and exception outcome relations.
     class KCorrespondence
+      # Parse RubyVow declarations first, then lower the selected, already
+      # checked method body to Ruby for the Prism/K/IR correspondence pass.
+      # Declarations come only from the parsed source; callers cannot supply a
+      # looser record layout or exception set through this entry point.
+      def check_frontend(source, target:, path: 'input.rbv', ir_override: nil)
+        frontend = Frontend::Source.new(path, source).parse
+        unless frontend.errors.empty?
+          return { status: 'UNKNOWN', obligations: [], errors: frontend.errors.map { |error| error.merge(code: "FRONTEND_#{error[:code]}") }, reason_codes: ['K_FRONTEND_REJECTED'] }
+        end
+        method = frontend.methods.find { |item| item[:target] == target.to_s }
+        return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_TARGET_MISSING', message: "Target #{target} is not declared" }], reason_codes: ['K_UNSUPPORTED'] } unless method
+        class_name = method[:class_name]
+        return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_STATIC_REQUIRED', message: 'K frontend lowering currently requires a class static method' }], reason_codes: ['K_UNSUPPORTED'] } unless class_name && method[:singleton]
+
+        ruby = erase_frontend_syntax(source, frontend.methods)
+        exceptions = method[:clauses].select { |clause| clause[:kind] == 'fails' }.flat_map { |clause| clause[:text].split(',').map(&:strip) }
+        records = frontend.records.to_h { |name, fields| [name, fields.map { |field| field[:name] }] }
+        parameter_types = method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
+        result = check(ruby, target: target, parameter_types: parameter_types, ir_override: ir_override,
+                       declared_exceptions: exceptions, record_declarations: records)
+        result[:frontend_declarations] = { records: frontend.records, exceptions: frontend.exceptions.keys.sort }
+        result
+      rescue StandardError => error
+        { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_FRONTEND_LOWERING_FAILED', message: error.message }], reason_codes: ['K_UNSUPPORTED'] }
+      end
+
       def check(source, target:, parameter_types: {}, ir_override: nil, declared_exceptions: [], record_declarations: {})
         flow = begin
           IR::RubyFlow.from_source(source, target)
@@ -18,29 +44,37 @@ module RubyVow
         @static_methods = collect_static_methods(parsed.value, target.to_s.split(/[.#]/).first)
         @declared_exceptions = Array(declared_exceptions).map(&:to_s)
         @record_declarations = record_declarations.to_h { |name, fields| [name.to_s, Array(fields).map(&:to_s)] }
+        @record_declarations.each do |name, fields|
+          raise ArgumentError, "record #{name} has no fields" if fields.empty?
+          raise ArgumentError, "record #{name} has duplicate fields" unless fields.uniq.length == fields.length
+          raise ArgumentError, "record #{name} has invalid field names" unless fields.all? { |field| field.match?(/\A[a-z_]\w*\z/) }
+        end
         @static_stack = []
-        @ir_static_stack = []
         source_tree = compile_sequence(method.body, nil)
         ir_tree = compile_ir_sequence(method.body, nil)
         params = method.parameters ? method.parameters.requireds.map { |p| p.name.to_s } + method.parameters.keywords.map { |p| p.name.to_s } : []
-        emitted_ruby = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(ir_tree)}\nend"
+        source_term = emit_source(source_tree)
+        target_ir_tree = ir_override ? [:expr, ir_override_tree(ir_override, params: params)] : ir_tree
+        target_term = emit_ir_ast(target_ir_tree)
+        emitted_ruby = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(target_ir_tree)}\nend"
         reparsed_ruby = Prism.parse(emitted_ruby)
         raise ArgumentError, 'emitted Ruby does not reparse' unless reparsed_ruby.success?
         reparsed_method = find_method(reparsed_ruby.value, '__rubyvow_emitted')
         reparsed_ir_tree = compile_ir_sequence(reparsed_method.body, nil)
-        raise ArgumentError, 'reparsed emitted Ruby differs from translated IR' unless reparsed_ir_tree == ir_tree
-        source_term = emit_source(source_tree)
-        target_ir_tree = ir_override ? [:expr, ir_override_tree(ir_override)] : ir_tree
-        target_term = emit_ir_ast(target_ir_tree)
+        raise ArgumentError, 'reparsed emitted Ruby differs from selected IR artifact' unless reparsed_ir_tree == target_ir_tree
+        raise ArgumentError, 'independent IR lowering differs from emitted Ruby artifact' if ir_override.nil? && reparsed_ir_tree != ir_tree
         types = params.to_h { |name| [name, parameter_types.fetch(name, 'Integer')] }
         vars = params.map { |name| "(#{name} : #{lean_type(types[name])})" }.join(' ')
-        lean_source = source_semantics_proof(source_tree, target_ir_tree, emitted_ruby)
+        # The proof is emitted from the IR recovered from the exact Ruby
+        # artifact above, after checking it equals the independently lowered IR.
+        # This binds the theorem input to the generated bytes that were parsed.
+        lean_source = source_semantics_proof(source_tree, reparsed_ir_tree)
         lean = Lean.new.check(lean_source)
         if lean[:valid]
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
                          assumptions: ['Prism-to-K and K-to-Lean encoders preserve source semantics'],
-                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term, emitted_ruby: emitted_ruby, emitted_ruby_reparsed: true, record_declarations: @record_declarations, declared_exceptions: @declared_exceptions },
+                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term, emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true, record_declarations: @record_declarations, declared_exceptions: @declared_exceptions },
                          counterexample: nil, reason_codes: ['K_TRANSLATION_TCB'] }
           return { status: 'CONDITIONAL', obligations: [obligation], errors: [] }
         end
@@ -56,6 +90,29 @@ module RubyVow
       end
 
       private
+
+      def erase_frontend_syntax(source, methods)
+        by_line = methods.to_h { |method| [method[:header_line], method] }
+        in_specfun = false
+        source.lines.each_with_index.filter_map do |line, index|
+          number = index + 1
+          stripped = line.strip
+          if in_specfun
+            in_specfun = false if stripped == 'end'
+            next
+          end
+          if stripped.match?(/\Aspecfun\b/)
+            in_specfun = true
+            next
+          end
+          next if stripped.match?(/\A(?:type|newtype|record|exception|enum)\b/)
+          if (method = by_line[number])
+            next "#{' ' * (line.bytesize - line.lstrip.bytesize)}def self.#{method[:name]}(#{method[:params].map { |parameter| parameter[:name] }.join(', ')})\n"
+          end
+          next if stripped.match?(/\A(?:requires|ensures|ensures_on|decreases|fails|no_raise|pure)\b/)
+          line
+        end.join
+      end
 
       def find_method(root, name)
         found = []
@@ -83,12 +140,15 @@ module RubyVow
         found
       end
 
-      def ir_override_tree(text)
-        return IR::Expression.new(text).tree
-      rescue IR::ParseError
-        parsed = Prism.parse(text)
-        raise ArgumentError, 'IR override is not one Ruby expression' unless parsed.success? && parsed.value.statements.body.length == 1
-        ir_expr(parsed.value.statements.body.first)
+      def ir_override_tree(text, params: [])
+        wrapped = "def __rubyvow_override(#{params.join(', ')})\n#{text}\nend"
+        parsed = Prism.parse(wrapped)
+        raise ArgumentError, 'IR override is not one Ruby expression' unless parsed.success?
+        method = find_method(parsed.value, '__rubyvow_override')
+        body = method.body
+        expressions = body.is_a?(Prism::StatementsNode) ? body.body : [body].compact
+        raise ArgumentError, 'IR override is not one Ruby expression' unless expressions.length == 1
+        ir_expr(expressions.first)
       end
 
       def inline_static_call(name, argument_node, mode)
@@ -203,16 +263,16 @@ module RubyVow
             record_name = node.receiver.name.to_s
             fields = @record_declarations[record_name]
             raise ArgumentError, "record #{record_name} is not declared" unless fields
-            raise ArgumentError, "record #{record_name} must declare exactly two fields" unless fields.length == 2
+            raise ArgumentError, "record #{record_name} must declare at least one field" if fields.empty?
             raise ArgumentError, "record #{record_name} constructor arity mismatch" unless args.length == fields.length
-            return [:record, record_name, fields, source_expr(args[0]), source_expr(args[1])]
+            return [:record, record_name, fields, args.map { |arg| source_expr(arg) }]
           end
           if node.receiver && node.arguments.nil?
             record_value = unwrap_parentheses(node.receiver)
             record_name = record_value.is_a?(Prism::CallNode) && record_value.name == :new ? record_value.receiver&.name&.to_s : nil
             fields = @record_declarations[record_name] if record_name
             index = fields&.index(name)
-            return [:field, name, index, source_expr(node.receiver)] if index
+            return field_projection(source_expr(node.receiver), name, index) if index
           end
           if (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) && node.arguments&.arguments&.length == 1 && name.match?(/\A[a-z_]\w*\z/)
             return inline_static_call(name, node.arguments.arguments.first, :source)
@@ -262,15 +322,15 @@ module RubyVow
             record_name = node.receiver.name.to_s
             fields = @record_declarations[record_name]
             raise ArgumentError, "record #{record_name} is not declared" unless fields
-            raise ArgumentError, "record #{record_name} must declare exactly two fields" unless fields.length == 2
+            raise ArgumentError, "record #{record_name} must declare at least one field" if fields.empty?
             raise ArgumentError, "record #{record_name} constructor arity mismatch" unless args.length == fields.length
-            [:record, record_name, fields, ir_expr(args[0]), ir_expr(args[1])]
+            [:record, record_name, fields, args.map { |arg| ir_expr(arg) }]
           elsif node.receiver && node.arguments.nil? && unwrap_parentheses(node.receiver).is_a?(Prism::CallNode) && unwrap_parentheses(node.receiver).name == :new
             record_value = unwrap_parentheses(node.receiver)
             record_name = record_value.receiver&.name&.to_s
             fields = @record_declarations[record_name] if record_name
             index = fields&.index(name)
-            index ? [:field, name, index, ir_expr(node.receiver)] : (raise ArgumentError, "record field #{name} is undeclared")
+            index ? field_projection(ir_expr(node.receiver), name, index) : (raise ArgumentError, "record field #{name} is undeclared")
           elsif (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) && node.arguments&.arguments&.length == 1 && name.match?(/\A[a-z_]\w*\z/)
             inline_static_call(name, node.arguments.arguments.first, :ir)
           elsif node.receiver && node.arguments&.arguments&.length == 1 && %w[+ - * == != < <= > >=].include?(name)
@@ -305,6 +365,22 @@ module RubyVow
         current
       end
 
+      def field_projection(record, name, index)
+        raise ArgumentError, 'record field index is invalid' unless index.is_a?(Integer) && index >= 0
+        [:field, name, index, record]
+      end
+
+      def record_projection(record, index)
+        selected = record
+        index.times { selected = [:second, selected] }
+        [:first, selected]
+      end
+
+      def encode_record(fields)
+        return [:pair, fields.first, [:nil]] if fields.length == 1
+        [:pair, fields.first, encode_record(fields.drop(1))]
+      end
+
       def emit_source(tree)
         case tree[0]
         when :expr then emit_source(tree[1])
@@ -315,7 +391,7 @@ module RubyVow
         when :nil then '(none : Option Int)'
         when :var then tree[1]
         when :pair then "(#{emit_source(tree[1])}, #{emit_source(tree[2])})"
-        when :record then "#{tree[1]}.new(#{emit_source(tree[3])}, #{emit_source(tree[4])})"
+        when :record then "#{tree[1]}.new(#{tree[3].map { |value| emit_source(value) }.join(', ')})"
         when :inline then "(let #{tree[1]} := #{emit_source(tree[2])}; #{emit_source(tree[3])})"
         when :inline then "(let #{tree[1]} := #{emit_source(tree[2])}; #{emit_source(tree[3])})"
         when :first then "#{emit_source(tree[1])}.first"
@@ -350,7 +426,7 @@ module RubyVow
         when :nil then 'nil'
         when :variable, :var then tree[1]
         when :pair then "Pair.new(#{emit_ruby_expr(tree[1])}, #{emit_ruby_expr(tree[2])})"
-        when :record then "#{tree[1]}.new(#{emit_ruby_expr(tree[3])}, #{emit_ruby_expr(tree[4])})"
+        when :record then "#{tree[1]}.new(#{tree[3].map { |value| emit_ruby_expr(value) }.join(', ')})"
         when :first, :second then "(#{emit_ruby_expr(tree[1])}).#{tree[0]}"
         when :field then "(#{emit_ruby_expr(tree[3])}).#{tree[1]}"
         when :inline then "(begin\n#{tree[1]} = #{emit_ruby_expr(tree[2])}\n#{emit_ruby_expr(tree[3])}\nend)"
@@ -414,7 +490,7 @@ module RubyVow
         nil
       end
 
-      def source_semantics_proof(source_tree, ir_tree, emitted_ruby)
+      def source_semantics_proof(source_tree, ir_tree)
         semantics_path = File.expand_path('../../../lean/RubyVow/KSemantics.lean', __dir__)
         semantics = File.binread(semantics_path).force_encoding(Encoding::UTF_8)
         raise ArgumentError, 'K semantics declaration file has invalid UTF-8' unless semantics.valid_encoding?
@@ -458,12 +534,12 @@ module RubyVow
         when :nil then 'KExpr.nil'
         when :var then "KExpr.variable #{tree[1].to_s.dump}"
         when :pair then "KExpr.pair (#{emit_k_expr(tree[1])}) (#{emit_k_expr(tree[2])})"
-        when :record then "KExpr.pair (#{emit_k_expr(tree[3])}) (#{emit_k_expr(tree[4])})"
+        when :record then emit_k_expr(encode_record(tree[3]))
         when :inline then "KExpr.bind #{tree[1].to_s.dump} (#{emit_k_expr(tree[2])}) (#{emit_k_expr(tree[3])})"
         when :branch then "KExpr.branch (#{emit_k_expr(tree[1])}) (#{emit_k_expr(tree[2])}) (#{emit_k_expr(tree[3])})"
         when :first then "KExpr.first (#{emit_k_expr(tree[1])})"
         when :second then "KExpr.second (#{emit_k_expr(tree[1])})"
-        when :field then "KExpr.#{tree[2].zero? ? 'first' : 'second'} (#{emit_k_expr(tree[3])})"
+        when :field then emit_k_expr(record_projection(tree[3], tree[2]))
         when :call then "KExpr.call #{tree[1].to_s.dump} (#{emit_k_expr(tree[2])})"
         when :raise then "KExpr.raise #{tree[1].to_s.dump}"
         when :unary
@@ -491,12 +567,12 @@ module RubyVow
             "IRExpr.variable #{tree[1].to_s.dump}"
           end
         when :pair then "IRExpr.pair (#{emit_ir_expr_ast(tree[1])}) (#{emit_ir_expr_ast(tree[2])})"
-        when :record then "IRExpr.pair (#{emit_ir_expr_ast(tree[3])}) (#{emit_ir_expr_ast(tree[4])})"
+        when :record then emit_ir_expr_ast(encode_record(tree[3]))
         when :inline then "IRExpr.bind #{tree[1].to_s.dump} (#{emit_ir_expr_ast(tree[2])}) (#{emit_ir_expr_ast(tree[3])})"
         when :branch then "IRExpr.branch (#{emit_ir_expr_ast(tree[1])}) (#{emit_ir_expr_ast(tree[2])}) (#{emit_ir_expr_ast(tree[3])})"
         when :first then "IRExpr.first (#{emit_ir_expr_ast(tree[1])})"
         when :second then "IRExpr.second (#{emit_ir_expr_ast(tree[1])})"
-        when :field then "IRExpr.#{tree[2].zero? ? 'first' : 'second'} (#{emit_ir_expr_ast(tree[3])})"
+        when :field then emit_ir_expr_ast(record_projection(tree[3], tree[2]))
         when :call then "IRExpr.call #{tree[1].to_s.dump} (#{emit_ir_expr_ast(tree[2])})"
         when :raise then "IRExpr.raise #{tree[1].to_s.dump}"
         when :unary

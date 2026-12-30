@@ -217,12 +217,8 @@ module RubyVow
       # T48 replays candidate artifacts but release acceptance requires an
       # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
       return false if name == "t48"
-      # T37 currently tests the local integrity store only, not the four real
-      # dependency families and their verified end-to-end contract routes.
-      return false if name == "t37"
-      # T35 now source-lowers simple nonrecursive static helpers, Pair records,
-      # and declared raise exits. General named immutable records and exception
-      # contracts are not yet tied to frontend declarations and proof closure.
+      # T35 source lowering is still a restricted candidate path: it does not
+      # establish full frontend typing or prove the entire Ruby AST language.
       return false if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
     end
@@ -241,15 +237,18 @@ module RubyVow
 
     def self.t37_artifacts_available?
       root = File.expand_path("../..", __dir__)
-      fixture = JSON.parse(File.read(File.join(root, "test/fixtures/spec_packages/real_families.json")))
-      pins = fixture.fetch("families").map { |item| [item.fetch("artifact"), item.fetch("sha256")] }
-      pins << ["redis-client-0.29.0.gem", "0c65bf1f8f6dca22063ddb085c0bb2054feef6f03a84869f4161b18a9a15bea3"]
+      lock = JSON.parse(File.read(File.join(root, "test/fixtures/spec_packages/t37_runtime_lock.json")))
+      return false unless lock["schema"] == 1 && lock["packages"].is_a?(Array) && !lock["packages"].empty?
       configured = ENV["RUBYVOW_T37_ARTIFACT_DIR"].to_s
-      directory = configured.empty? ? File.join(root, "work/rubyvow-t37-artifacts") : configured
-      return false unless File.directory?(directory)
-      pins.all? do |filename, expected|
-        path = File.join(directory, filename)
-        File.file?(path) && Digest::SHA256.file(path).hexdigest == expected
+      artifact_dir = configured.empty? ? File.join(root, "work/rubyvow-t37-artifacts") : configured
+      configured_home = ENV["RUBYVOW_T37_GEM_HOME"].to_s
+      gem_home = configured_home.empty? ? File.join(root, "work/rubyvow-t37-gem-home") : configured_home
+      return false unless File.directory?(artifact_dir) && File.directory?(gem_home)
+      lock["packages"].all? do |package|
+        artifact_path = File.join(artifact_dir, package.fetch("artifact"))
+        suffix = package.fetch("platform") == "ruby" ? "" : "-#{package.fetch('platform')}"
+        gem_dir = File.join(gem_home, "gems", "#{package.fetch('name')}-#{package.fetch('version')}#{suffix}")
+        File.file?(artifact_path) && Digest::SHA256.file(artifact_path).hexdigest == package.fetch("sha256") && File.directory?(gem_dir)
       end
     rescue StandardError
       false

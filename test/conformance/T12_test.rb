@@ -6,16 +6,18 @@ require "json"
 require "pathname"
 require "tmpdir"
 require "fileutils"
-require_relative "../../lib/rubyvow/ir/expression"
+require "rubyvow/ir/expression"
 
 class T12Test < Minitest::Test
   PROJECT_ROOT = Pathname(__dir__).join("../..").realpath
   FIXTURE = PROJECT_ROOT.join("test/fixtures/t12_rails_policy")
 
   RAILS_HARNESS = <<~'RUBY'
-    app_root, gem_home, contract_path, spec_path, truth_table_path = ARGV
+    app_root, gem_home, contract_path, spec_path, truth_table_path, base_gem_path = ARGV
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
+    require "fileutils"
+    require "open3"
     require File.join(app_root, "config/environment")
     require "rack/mock"
 
@@ -40,6 +42,12 @@ class T12Test < Minitest::Test
     installed_gem = Gem.loaded_specs.fetch("rubyvow")
     abort "RubyVow loaded outside isolated GEM_HOME: #{installed_gem.full_gem_path}" unless
       File.expand_path(installed_gem.full_gem_path).start_with?(File.expand_path(gem_home))
+    loaded_rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+    abort "RubyVow feature loaded outside installed gem: #{loaded_rubyvow_features.inspect}" if
+      loaded_rubyvow_features.empty? || loaded_rubyvow_features.any? do |path|
+        !path.start_with?(File.realpath(installed_gem.full_gem_path) + File::SEPARATOR)
+      end
+    puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{File.realpath(installed_gem.full_gem_path)} FEATURES=#{loaded_rubyvow_features.length}"
     gem_stage = request.call
     gem_stage_state = Document.find(document.id).status
     abort "gem stage changed request behavior" unless gem_stage.status == baseline.status && gem_stage_state == baseline_state
@@ -95,9 +103,38 @@ class T12Test < Minitest::Test
     require "rspec/core"
     rspec_status = RSpec::Core::Runner.run([spec_path])
     abort "RSpec policy suite failed: #{rspec_status}" unless rspec_status.zero?
+    gem_path = File.realpath(installed_gem.full_gem_path)
+    gem_spec_path = File.realpath(installed_gem.loaded_from)
+    abort "RubyVow gem path escaped the isolated GEM_HOME" unless gem_path.start_with?(File.expand_path(gem_home) + File::SEPARATOR)
+    abort "RubyVow gemspec escaped the isolated GEM_HOME" unless gem_spec_path.start_with?(File.expand_path(gem_home) + File::SEPARATOR)
+    FileUtils.rm_rf(gem_path)
+    FileUtils.rm_f(gem_spec_path)
+    removed_env = { "GEM_HOME" => gem_home, "GEM_PATH" => [gem_home, base_gem_path].join(File::PATH_SEPARATOR),
+      "RUBYOPT" => nil, "RAILS_ENV" => "test" }
+    removed_probe = <<~'REMOVED_RUBY'
+      app_root = ARGV.fetch(0)
+      gem_home = ARGV.fetch(1)
+      Dir.chdir(app_root)
+      require File.join(app_root, "config/environment")
+      require "rack/mock"
+      abort "RubyVow gemspec remained after removal" unless Dir.glob(File.join(gem_home, "specifications", "rubyvow-*.gemspec")).empty?
+      actor = User.find_by!(tenant_id: 20, admin: true)
+      document = Document.find_by!(tenant_id: 10)
+      document.update!(status: "pending")
+      response = Rack::MockRequest.new(Rails.application).post("/documents/#{document.id}/authorize",
+        "HTTP_X_ACTOR_ID" => actor.id.to_s, "HTTP_HOST" => "example.test")
+      state = Document.find(document.id).status
+      abort "removal changed the baseline policy: #{response.status}/#{state}" unless response.status == 403 && state == "pending"
+      abort "RubyVow unexpectedly loaded after gem removal" if Gem.loaded_specs.key?("rubyvow")
+      rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }
+      abort "RubyVow code remained loaded after gem removal: #{rubyvow_features.inspect}" unless rubyvow_features.empty?
+      puts "GEM_REMOVED=403:pending GEMSPEC=ABSENT LOADED_SPEC=ABSENT"
+    REMOVED_RUBY
+    removed_out, removed_err, removed_status = Open3.capture3(removed_env, RbConfig.ruby, "-e", removed_probe, app_root, gem_home)
+    abort "removed-gem Rails probe failed: #{removed_err} #{removed_out}" unless removed_status.success?
     puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
           "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
-          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS"].join(" ")
+          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS GEM_REMOVED=403:pending GEMSPEC=ABSENT"].join(" ")
   RUBY
 
   def test_ir_counterexample_detects_admin_before_tenant_check
@@ -141,16 +178,18 @@ class T12Test < Minitest::Test
 
       base_gem_path, path_status = Open3.capture2(ruby, "-e", "puts Gem.path.join(File::PATH_SEPARATOR)")
       assert path_status.success?
-      env = { "RAILS_ENV" => "test", "RUBYVOW_Z3" => z3, "GEM_HOME" => gem_home,
+      env = { "RAILS_ENV" => "test", "RUBYVOW_Z3" => z3, "RUBYOPT" => nil, "GEM_HOME" => gem_home,
               "GEM_PATH" => [gem_home, base_gem_path.strip].join(File::PATH_SEPARATOR) }
       stdout, stderr, status = Open3.capture3(env, ruby, "-e", RAILS_HARNESS,
                                               app_root, gem_home,
                                               File.join(app_root, "specs/document_policy.rbv"),
                                               File.join(app_root, "spec/document_policy_spec.rb"),
-                                              PROJECT_ROOT.join("test/fixtures/document_policy_conformance.json").to_s)
+                                              PROJECT_ROOT.join("test/fixtures/document_policy_conformance.json").to_s,
+                                              base_gem_path.strip)
       assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
       assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
+      assert_includes stdout, "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
       evidence_line = stdout.lines.find { |line| line.include?("BOOL_ROWS=8") }
       refute_nil evidence_line, "T12 omitted its compact scenario evidence line"
       puts "E2E_CHILD=T12 #{evidence_line.strip}"

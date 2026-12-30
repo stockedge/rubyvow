@@ -27,6 +27,25 @@ class T28ScalarStateTest < Minitest::Test
     end
   end
 
+  def test_core_rejects_a_mixed_state_file_instead_of_omitting_another_method
+    source = withdraw_source.sub(/\nend\s*\z/, "\n" + <<~RBV.chomp)
+      verified def unsafe(amount: Integer) -> Integer
+        ensures result == amount + 100
+        amount
+      end
+      end
+    RBV
+    assert_equal 2, source.lines.map(&:strip).count { |line| line.match?(/\Averified def\s+/) }, source
+    Dir.mktmpdir('rubyvow-t28-mixed') do |dir|
+      path = File.join(dir, 'account.rbv')
+      File.write(path, source)
+      report = RubyVow::Core.check(path)
+      assert_equal 'ERROR', report[:status], report.inspect
+      assert_includes report[:reason_codes], 'STATE_MULTIPLE_METHODS'
+      refute_equal ['withdraw', 'unsafe'], report[:target]
+    end
+  end
+
   def test_insufficient_funds_exception_preserves_old_scalar_state
     result = RubyVow::Verification::StateChecker.new.check(exception_source)
     assert_equal 'CONDITIONAL', result[:status], result.inspect

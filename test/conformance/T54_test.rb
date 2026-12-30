@@ -37,9 +37,13 @@ class T54FaultControlsTest < Minitest::Test
     proof = obligation("PROVED").merge("assumptions" => [])
     positive = { "status" => "PROVED", "obligations" => [proof], "expected_keys" => [proof.fetch("id")],
       "checked_keys" => [proof.fetch("id")], "independent_checker" => true, "complete" => true }
-    negative = { "status" => "REFUTED", "obligations" => [obligation("REFUTED")] }
+    malformed_negative = { "status" => "REFUTED", "obligations" => [obligation("REFUTED")] }
     oracle = ->(report) { RubyVow::CLI.adjudicate(report) }
     assert_equal 0, oracle.call(positive)
+    assert_equal 4, oracle.call(malformed_negative)
+    replayed_refutation = obligation("REFUTED").merge(
+      "assurance" => "independently_replayed_counterexample", "counterexample" => { "x" => 1 })
+    negative = { "status" => "REFUTED", "obligations" => [replayed_refutation] }
     assert_equal 1, oracle.call(negative)
 
     decision_controls = [[positive, 0], [negative, 1]]
@@ -50,6 +54,21 @@ class T54FaultControlsTest < Minitest::Test
     always_false = ->(_report) { 1 }
     assert mutation_detected.call(always_true), "always-true decision mutant survived negative control"
     assert mutation_detected.call(always_false), "always-false decision mutant survived positive control"
+  end
+
+  def test_general_k_acceptance_soundness_is_kernel_checked_and_mutation_sensitive
+    path = File.expand_path("../../lean/RubyVow/KSemantics.lean", __dir__)
+    source = File.read(path)
+    checked = RubyVow::Verification::Lean.new.check(source, timeout_seconds: 180)
+    assert checked[:valid], checked[:output]
+    assert_includes checked[:output], "'accepted_post_soundness' depends on axioms:"
+    assert_equal [], checked[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+
+    mutant = source.sub("  unfold accepts at haccepted\n  rw [eval_preserved, erased_preserved]\n  exact haccepted",
+                        "  unfold accepts at haccepted\n  exact haccepted")
+    refute_equal source, mutant
+    rejected = RubyVow::Verification::Lean.new.check(mutant, timeout_seconds: 180)
+    refute rejected[:valid], "K acceptance soundness theorem mutation unexpectedly compiled"
   end
 
   private

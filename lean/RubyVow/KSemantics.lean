@@ -471,3 +471,19 @@ theorem erased_preserved (functions : StaticCall) (environment : Environment) (e
 theorem eval_preserved (functions : StaticCall) (environment : Environment) (expression : KExpr) :
     evalK functions environment expression = evalIR functions environment (lower expression) := by
   induction expression generalizing environment <;> simp [evalK, evalIR, lower, *]
+
+def accepts (functions : StaticCall) (environment : Environment) (expression : KExpr)
+    (post : Outcome → Prop) : Prop :=
+  post (evalRuby functions environment (eraseIR (lower expression)))
+
+-- If the checker discharges a postcondition on erased Ruby, equality of the
+-- complete Outcome values transports that result back to the K source term.
+-- This covers normal values, declared raises, and invalid outcomes together.
+theorem accepted_post_soundness
+    (functions : StaticCall) (environment : Environment) (expression : KExpr)
+    (post : Outcome → Prop)
+    (haccepted : accepts functions environment expression post) :
+    post (evalK functions environment expression) := by
+  unfold accepts at haccepted
+  rw [eval_preserved, erased_preserved]
+  exact haccepted

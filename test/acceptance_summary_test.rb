@@ -38,4 +38,27 @@ class AcceptanceSummaryTest < Minitest::Test
   ensure
     previous ? ENV["RUBYVOW_T37_ARTIFACT_DIR"] = previous : ENV.delete("RUBYVOW_T37_ARTIFACT_DIR")
   end
+
+  def test_t37_preflight_requires_pinned_lock_artifacts_and_isolated_gem_home
+    prior_artifacts = ENV["RUBYVOW_T37_ARTIFACT_DIR"]
+    prior_home = ENV["RUBYVOW_T37_GEM_HOME"]
+    Dir.mktmpdir("rubyvow-t37-preflight") do |dir|
+      artifact_dir = File.join(dir, "artifacts")
+      gem_home = File.join(dir, "gem-home")
+      Dir.mkdir(artifact_dir)
+      Dir.mkdir(gem_home)
+      ENV["RUBYVOW_T37_ARTIFACT_DIR"] = artifact_dir
+      ENV["RUBYVOW_T37_GEM_HOME"] = gem_home
+      refute RubyVow::Acceptance.t37_artifacts_available?
+
+      lock = JSON.parse(File.read(File.expand_path("../test/fixtures/spec_packages/t37_runtime_lock.json", __dir__)))
+      lock.fetch("packages").each do |package|
+        File.write(File.join(artifact_dir, package.fetch("artifact")), "pinned")
+      end
+      refute RubyVow::Acceptance.t37_artifacts_available?, "unverified artifact bytes must not satisfy T37 preflight"
+    end
+  ensure
+    ENV["RUBYVOW_T37_ARTIFACT_DIR"] = prior_artifacts
+    ENV["RUBYVOW_T37_GEM_HOME"] = prior_home
+  end
 end
