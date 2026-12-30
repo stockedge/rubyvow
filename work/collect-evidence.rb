@@ -55,6 +55,9 @@ module RubyVowEvidenceAudit
     plan = JSON.parse(File.read(plan_path))
     item = plan.fetch("items").find { |entry| entry.fetch("id") == item_id }
     raise "unknown plan ID" unless item
+    return capture_v00(root, plan_path, plan, item,
+      candidate_path: File.join(root, "artifacts", "v00-baseline-candidate.json"),
+      independent_path: File.expand_path("../../work/review-v00gate6/artifacts/baseline.json", root)) if item_id == "V00"
     return capture_v01(root, plan_path, plan, item) if item_id == "V01"
     match = /\Abin\/acceptance --suite (t\d{2}) --target full-spec\z/.match(item.fetch("command"))
     raise "item has no direct acceptance suite" unless item_id.match?(/\AT\d{2}\z/) && match && match[1].upcase == item_id
@@ -98,6 +101,139 @@ module RubyVowEvidenceAudit
   rescue JSON::ParserError, KeyError, Errno::ENOENT
     { "status" => "ERROR", "complete" => false, "item_id" => item_id }
   end
+
+  def capture_v00(root, plan_path, plan, item, candidate_path:, independent_path:)
+    previous_state = item.fetch("state")
+    previous_summary = if previous_state == "VERIFYING" && item.dig("evidence", "path") == "work/evidence/V00.json"
+      JSON.parse(File.read(File.join(root, "work/evidence/V00.json")))
+    end
+    unless previous_state == "TODO" && item["evidence"].nil? || previous_summary.is_a?(Hash)
+      raise "V00 evidence can only be captured from TODO or refreshed from its VERIFYING evidence"
+    end
+
+    candidate = JSON.parse(File.read(candidate_path))
+    independent = JSON.parse(File.read(independent_path))
+
+    candidate_bind = candidate.fetch("plan_binding")
+    binding = previous_summary ? previous_summary.fetch("pre_transition_binding") : {
+      "plan_sha256" => Digest::SHA256.file(plan_path).hexdigest,
+      "ledger_sha256" => Digest::SHA256.file(File.join(root, "WORK_LEDGER.md")).hexdigest
+    }
+    candidate_plan_match = candidate_bind["plan_sha256"] == binding.fetch("plan_sha256") &&
+      candidate_bind["ledger_sha256"] == binding.fetch("ledger_sha256") && candidate_bind["state"] == "TODO" &&
+      candidate_bind["evidence_is_empty"] == true
+    raise "V00 candidate report is not bound to the captured pre-transition plan and ledger" unless candidate_plan_match
+
+    local_manifest = normalize_source_bindings(candidate.fetch("source_bindings"))
+    independent_manifest = normalize_source_bindings(independent.fetch("source_bindings"))
+    paths = (local_manifest.keys | independent_manifest.keys).sort
+    manifests_have_same_paths = local_manifest.keys.sort == independent_manifest.keys.sort
+    source_rows = paths.map do |relative|
+      local = local_manifest[relative]
+      replay = independent_manifest[relative]
+      { "path" => relative, "candidate_raw_sha256" => local && local["raw"],
+        "independent_raw_sha256" => replay && replay["raw"],
+        "canonical_lf_sha256" => local && local["canonical"],
+        "independent_canonical_lf_sha256" => replay && replay["canonical"],
+        "raw_match" => local && replay && local["raw"] == replay["raw"],
+        "canonical_match" => local && replay && local["canonical"] == replay["canonical"] }
+    end
+    raw_match_count = source_rows.count { |row| row.fetch("raw_match") == true }
+    source_match_count = source_rows.count { |row| row.fetch("canonical_match") == true }
+    raw_sources_match = manifests_have_same_paths && raw_match_count == paths.length && paths.length.positive?
+    normalized_sources_match = manifests_have_same_paths && source_match_count == paths.length && paths.length.positive?
+    candidate_tests = candidate.fetch("test_execution")
+    independent_tests = independent.fetch("test_execution")
+    candidate_counts = candidate_tests.fetch("test_counts")
+    independent_counts = independent_tests.fetch("test_counts")
+    candidate_tests_pass = candidate_tests.fetch("status") == 0 && candidate_counts.fetch("runs").positive? &&
+      candidate_counts.fetch("failures").zero? && candidate_counts.fetch("errors").zero? && candidate_counts.fetch("skips").zero?
+    independent_tests_pass = independent_tests.fetch("status") == 0 && independent_counts.fetch("runs").positive? &&
+      independent_counts.fetch("failures").zero? && independent_counts.fetch("errors").zero? && independent_counts.fetch("skips").zero?
+    independent_bind = independent.fetch("plan_binding")
+    independent_plan_match = independent_bind["plan_sha256"] == binding.fetch("plan_sha256") &&
+      independent_bind["ledger_sha256"] == binding.fetch("ledger_sha256") && independent_bind["state"] == "TODO" &&
+      independent_bind["evidence_is_empty"] == true
+    bootstrap = candidate.fetch("bootstrap_replay")
+    bootstrap_pass = bootstrap.fetch("status") == "READY" && bootstrap.fetch("exit_code") == 0
+    candidate_baseline = baseline_summary(candidate.fetch("unchanged_app_baseline"))
+    independent_baseline = baseline_summary(independent.fetch("unchanged_app_baseline"))
+    baseline_manifest_match = candidate_baseline.fetch("fixture_manifest_sha256") == independent_baseline.fetch("fixture_manifest_sha256")
+    baseline_controls_match = candidate_baseline.fetch("controls") == independent_baseline.fetch("controls")
+    baselines_verified = [candidate_baseline, independent_baseline].all? do |baseline|
+      baseline.fetch("status") == "VERIFIED" && baseline.fetch("source_unchanged_after_run") == true &&
+        baseline.fetch("fixture_file_count").is_a?(Integer) && baseline.fetch("fixture_file_count").positive?
+    end
+    expected = candidate_counts.fetch("runs")
+    observed = candidate_counts.fetch("runs")
+    reports_valid = [candidate, independent].all? do |report|
+      report["status"] == "CAPTURED_UNREVIEWED" && report["complete"] == true && report["approved"] == false &&
+        report["plan_state_effect"] == "NONE"
+    end
+    complete = reports_valid && raw_sources_match && normalized_sources_match && candidate_tests_pass && independent_tests_pass &&
+      independent_plan_match && bootstrap_pass && baselines_verified && baseline_manifest_match && baseline_controls_match &&
+      expected.positive? && expected == observed
+    summary = {
+      "schema" => 1, "kind" => "task_evidence_summary", "item_id" => "V00",
+      "status" => complete ? "CAPTURED_UNREVIEWED" : "VERIFYING_WITH_GAPS", "complete" => complete,
+      "approved" => false, "plan_state_effect" => "VERIFYING_ONLY",
+      "candidate_report_sha256" => Digest::SHA256.file(candidate_path).hexdigest,
+      "independent_report_sha256" => Digest::SHA256.file(independent_path).hexdigest,
+      "pre_transition_binding" => { "plan_sha256" => binding.fetch("plan_sha256"), "ledger_sha256" => binding.fetch("ledger_sha256"),
+        "candidate_match" => candidate_plan_match, "independent_report_match" => independent_plan_match,
+        "report_status_valid" => reports_valid },
+      "source_manifest" => { "entry_count" => paths.length, "raw_match_count" => raw_match_count,
+        "canonical_match_count" => source_match_count, "all_raw_sources_match" => raw_sources_match,
+        "all_canonical_sources_match" => normalized_sources_match, "entries" => source_rows },
+      "candidate_tests" => { "status" => candidate_tests.fetch("status"), "counts" => candidate_counts,
+        "replay_command" => "ruby -I lib test/v00_baseline_capture_test.rb" },
+      "independent_tests" => { "status" => independent_tests.fetch("status"), "counts" => independent_counts,
+        "replay_command" => "ruby -I lib test/v00_baseline_capture_test.rb" },
+      "bootstrap_replay" => { "status" => bootstrap.fetch("status"), "exit_code" => bootstrap.fetch("exit_code"),
+        "command" => "ruby bin/bootstrap --profile full --format json" },
+      "unchanged_app_baseline" => { "candidate" => candidate_baseline, "independent" => independent_baseline,
+        "fixture_manifest_match" => baseline_manifest_match, "controls_match" => baseline_controls_match },
+      "independent_binding" => independent_plan_match ? "MATCHED_PRE_TRANSITION" : "REPORT_METADATA_MISMATCH",
+      "obligations" => { "expected" => expected, "observed" => observed },
+      "command" => "ruby -I lib test/v00_baseline_capture_test.rb", "exit_code" => candidate_tests.fetch("status")
+    }
+
+    relative = "work/evidence/V00.json"
+    evidence_path = File.join(root, relative)
+    FileUtils.mkdir_p(File.dirname(evidence_path))
+    write_lf(evidence_path, JSON.pretty_generate(summary) + "\n")
+    previous_state = item.fetch("state")
+    item["state"] = "VERIFYING" if item["state"] == "TODO"
+    item["evidence"] = { "path" => relative, "sha256" => Digest::SHA256.file(evidence_path).hexdigest,
+      "command" => summary.fetch("command"), "exit_code" => summary.fetch("exit_code"),
+      "expected_obligations" => expected, "observed_obligations" => observed }
+    write_lf(plan_path, JSON.pretty_generate(plan) + "\n")
+    update_ledger_states(root, plan.fetch("items"))
+    sanitize(summary.merge("previous_plan_state" => previous_state, "plan_state" => item.fetch("state"),
+      "evidence_path" => relative, "evidence_sha256" => item.fetch("evidence").fetch("sha256")))
+  end
+  private_class_method :capture_v00
+
+  def baseline_summary(baseline)
+    { "status" => baseline.fetch("status"), "fixture_file_count" => baseline.fetch("fixture_file_count"),
+      "fixture_manifest_sha256" => baseline.fetch("fixture_manifest_sha256"),
+      "source_unchanged_after_run" => baseline.fetch("source_unchanged_after_run"),
+      "controls" => baseline.fetch("controls") }
+  end
+  private_class_method :baseline_summary
+
+  def normalize_source_bindings(bindings)
+    Array(bindings).each_with_object({}) do |entry, normalized|
+      path = entry.fetch("source_path")
+      raise "unsafe source binding path" unless path.is_a?(String) && !path.start_with?("/", "\\") && !path.split(/[\\\/]/).include?("..")
+      raise "duplicate source binding path" if normalized.key?(path)
+      raw = entry.fetch("sha256")
+      canonical = entry.fetch("canonical_lf_sha256")
+      raise "invalid source binding digest" unless [raw, canonical].all? { |digest| digest.is_a?(String) && /\A[0-9a-f]{64}\z/.match?(digest) }
+      normalized[path] = { "raw" => raw, "canonical" => canonical }
+    end
+  end
+  private_class_method :normalize_source_bindings
 
   def capture_v01(root, plan_path, plan, item)
     commands = {

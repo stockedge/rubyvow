@@ -71,7 +71,11 @@ module RubyVow
           real_root = File.realpath(root)
           real_path = File.file?(path) ? File.realpath(path) : path
           raise "#{item['id']} evidence path escapes repository" unless real_path.start_with?(real_root + File::SEPARATOR)
-          item["state"] = "STALE" unless File.file?(path) && Digest::SHA256.file(path).hexdigest == ev["sha256"]
+          unless File.file?(path) && Digest::SHA256.file(path).hexdigest == ev["sha256"]
+            item["state"] = "STALE"
+            next
+          end
+          validate_done_approval!(item, path)
         end
       end
       raise "plan priorities must be unique" unless priorities.uniq.length == priorities.length
@@ -85,6 +89,18 @@ module RubyVow
       end
       ids.each { |id| walk.call(id) }
     end
+
+    def self.validate_done_approval!(item, evidence_path)
+      evidence = JSON.parse(File.read(evidence_path))
+      review = evidence["independent_review"]
+      approved = evidence["status"] == "REVIEWED_APPROVED" && evidence["approved"] == true &&
+        review.is_a?(Hash) && review["status"] == "PASSED"
+      raise "#{item.fetch('id')} DONE requires explicit passed independent review and approval" unless approved
+      true
+    rescue JSON::ParserError, Errno::ENOENT
+      raise "#{item.fetch('id')} DONE requires readable reviewed evidence"
+    end
+    private_class_method :validate_done_approval!
 
     def self.refresh_stale!(items, root: ROOT)
       by_id = items.to_h { |i| [i["id"], i] }

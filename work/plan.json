@@ -8,7 +8,7 @@
       "id": "V00",
       "title": "上流固定、環境ロック、台帳、テスト基盤",
       "kind": "milestone",
-      "state": "TODO",
+      "state": "VERIFYING",
       "priority": 0,
       "depends_on": [],
       "command": "bin/bootstrap --profile full --format json",
@@ -24,7 +24,14 @@
         "source and evidence SHA-256"
       ],
       "spec_reference": "RubyVow-Agent sections 7 and 8.2",
-      "evidence": null
+      "evidence": {
+        "path": "work/evidence/V00.json",
+        "sha256": "513e1e2b3602ee94edfd70dd4dbc2b188c7e1a8aeb0ad6a7053207d2fed51835",
+        "command": "ruby -I lib test/v00_baseline_capture_test.rb",
+        "exit_code": 0,
+        "expected_obligations": 11,
+        "observed_obligations": 11
+      }
     },
     {
       "id": "V01",

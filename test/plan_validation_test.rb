@@ -29,8 +29,9 @@ class PlanValidationTest < Minitest::Test
     ledger_counts = counts_from_ledger
     assert_equal plan_counts, ledger_counts, "plan and ledger independently describe the same state inventory"
     assert_equal ledger_counts, result.fetch("state_counts")
-    assert_equal "V00", RubyVow::Ledger.choose(@items).fetch("id")
     first = @items.find { |item| item.fetch("id") == "V00" }
+    assert_equal "VERIFYING", first.fetch("state")
+    assert_nil RubyVow::Ledger.choose(@items), "downstream TODO items stay blocked until V00 is DONE"
     assert_equal ["AGENT-V00"], first.fetch("requirement_ids")
     assert_includes first.fetch("acceptance_criteria"), "CRuby"
     assert_equal "bin/bootstrap --profile full --format json", first.fetch("command")
@@ -86,11 +87,16 @@ class PlanValidationTest < Minitest::Test
     items = duplicate_items
     item = items.find { |entry| entry.fetch("id") == "V00" }
     item["state"] = "DONE"
-    assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items) }
+    error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items) }
+    assert_match(/V00 DONE requires explicit passed independent review and approval/, error.message)
+    item["evidence"] = nil
+    error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items) }
+    assert_match(/DONE without evidence/, error.message)
 
     Dir.mktmpdir("rubyvow-plan-evidence") do |root|
       path = File.join(root, "proof.json")
-      File.write(path, "{}\n")
+      File.write(path, JSON.generate({ "status" => "REVIEWED_APPROVED", "approved" => true,
+        "independent_review" => { "status" => "PASSED" } }) + "\n")
       relative = "proof.json"
       item["evidence"] = { "path" => relative, "sha256" => Digest::SHA256.file(path).hexdigest,
         "command" => "ruby proof-check.rb", "exit_code" => 0, "expected_obligations" => 1,
@@ -117,6 +123,39 @@ class PlanValidationTest < Minitest::Test
       error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(dependent, root: root) }
       assert_match(/DONE before dependencies/, error.message)
     end
+  end
+
+  def test_v01_and_t01_unreviewed_summaries_cannot_be_forged_done
+    {
+      "V01" => { "approved_ancestors" => %w[V00], "source" => "V01.json" },
+      "T01" => { "approved_ancestors" => %w[V00 V01], "source" => "T01.json" }
+    }.each do |id, configuration|
+      Dir.mktmpdir("rubyvow-unreviewed-#{id.downcase}") do |root|
+        items = duplicate_items
+        configuration.fetch("approved_ancestors").each do |ancestor_id|
+          ancestor = items.find { |entry| entry.fetch("id") == ancestor_id }
+          attach_reviewed_done(ancestor, root, "#{ancestor_id}.json")
+        end
+        item = items.find { |entry| entry.fetch("id") == id }
+        source = File.join(ROOT, "work", "evidence", configuration.fetch("source"))
+        summary = JSON.parse(File.read(source))
+        item["state"] = "DONE"
+        attach_summary(item, root, "#{id}.json", summary,
+          command_exit: 0, expected: 1, observed: 1)
+
+        error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items, root: root) }
+        assert_match(/#{id} DONE requires explicit passed independent review and approval/, error.message)
+      end
+    end
+  end
+
+  def test_agent_next_reports_no_ready_item_when_v00_is_verifying
+    script = File.join(ROOT, "bin", "agent-next")
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, script, "--format", "json")
+    assert_equal 3, status.exitstatus, stderr
+    result = JSON.parse(stdout)
+    assert_nil result.fetch("item")
+    assert_equal "full-spec", result.fetch("target")
   end
 
   def test_work_ledger_mismatch_blocks_candidate_plan
@@ -211,5 +250,21 @@ class PlanValidationTest < Minitest::Test
     states_by_id = plan_ids.to_h { |id| [id, "TODO"] }
     rows.each { |id, state| states_by_id[id] = state }
     counts_from_states(states_by_id)
+  end
+
+  def attach_reviewed_done(item, root, filename)
+    attach_summary(item, root, filename,
+      { "status" => "REVIEWED_APPROVED", "approved" => true,
+        "independent_review" => { "status" => "PASSED" } },
+      command_exit: 0, expected: 1, observed: 1)
+    item["state"] = "DONE"
+  end
+
+  def attach_summary(item, root, filename, summary, command_exit:, expected:, observed:)
+    path = File.join(root, filename)
+    File.write(path, JSON.generate(summary) + "\n")
+    item["evidence"] = { "path" => filename, "sha256" => Digest::SHA256.file(path).hexdigest,
+      "command" => "ruby verification.rb", "exit_code" => command_exit,
+      "expected_obligations" => expected, "observed_obligations" => observed }
   end
 end

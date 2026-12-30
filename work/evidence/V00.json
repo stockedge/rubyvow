@@ -1,0 +1,174 @@
+{
+  "schema": 1,
+  "kind": "task_evidence_summary",
+  "item_id": "V00",
+  "status": "CAPTURED_UNREVIEWED",
+  "complete": true,
+  "approved": false,
+  "plan_state_effect": "VERIFYING_ONLY",
+  "candidate_report_sha256": "3acce4a79fde36e33acc6da304b2d67f145d3602725e4ec52d1b921ab5905380",
+  "independent_report_sha256": "94608c7f39e0d8d419f17ad968e19972fb75ee5e8e3f01f8eeda8cbbb9d9e241",
+  "pre_transition_binding": {
+    "plan_sha256": "a6faf08632100fa518e02f38adee559cefdbbf01257aeabf55343497f079b3c1",
+    "ledger_sha256": "bc890843fed9ecbb569e3784c08916bad3f73c81f3fce36c0ab5c465b04061e0",
+    "candidate_match": true,
+    "independent_report_match": true,
+    "report_status_valid": true
+  },
+  "source_manifest": {
+    "entry_count": 7,
+    "raw_match_count": 7,
+    "canonical_match_count": 7,
+    "all_raw_sources_match": true,
+    "all_canonical_sources_match": true,
+    "entries": [
+      {
+        "path": "WORK_LEDGER.md",
+        "candidate_raw_sha256": "bc890843fed9ecbb569e3784c08916bad3f73c81f3fce36c0ab5c465b04061e0",
+        "independent_raw_sha256": "bc890843fed9ecbb569e3784c08916bad3f73c81f3fce36c0ab5c465b04061e0",
+        "canonical_lf_sha256": "35a3542de70a0bf35a8a3f06aac0e4d50e33c9b4e25667412da137d484cb01b8",
+        "independent_canonical_lf_sha256": "35a3542de70a0bf35a8a3f06aac0e4d50e33c9b4e25667412da137d484cb01b8",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "bootstrap.lock.json",
+        "candidate_raw_sha256": "f007192451ea6aaaf098a9be7e26f3ce4e4516a9cc4adf7f44bd734e4e7c95c5",
+        "independent_raw_sha256": "f007192451ea6aaaf098a9be7e26f3ce4e4516a9cc4adf7f44bd734e4e7c95c5",
+        "canonical_lf_sha256": "f007192451ea6aaaf098a9be7e26f3ce4e4516a9cc4adf7f44bd734e4e7c95c5",
+        "independent_canonical_lf_sha256": "f007192451ea6aaaf098a9be7e26f3ce4e4516a9cc4adf7f44bd734e4e7c95c5",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "test/fixtures/t12_rails_policy/Gemfile.lock",
+        "candidate_raw_sha256": "046e490e3adac9171d37dbbb78509b741d10369f7bc24f964edad8ab49364516",
+        "independent_raw_sha256": "046e490e3adac9171d37dbbb78509b741d10369f7bc24f964edad8ab49364516",
+        "canonical_lf_sha256": "046e490e3adac9171d37dbbb78509b741d10369f7bc24f964edad8ab49364516",
+        "independent_canonical_lf_sha256": "046e490e3adac9171d37dbbb78509b741d10369f7bc24f964edad8ab49364516",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "test/v00_baseline_capture_test.rb",
+        "candidate_raw_sha256": "1c191e0f8c17a71020814399bc9d769d378ff9aaa5bad43c5da632f1f5c7cf65",
+        "independent_raw_sha256": "1c191e0f8c17a71020814399bc9d769d378ff9aaa5bad43c5da632f1f5c7cf65",
+        "canonical_lf_sha256": "1c191e0f8c17a71020814399bc9d769d378ff9aaa5bad43c5da632f1f5c7cf65",
+        "independent_canonical_lf_sha256": "1c191e0f8c17a71020814399bc9d769d378ff9aaa5bad43c5da632f1f5c7cf65",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "upstream.lock.json",
+        "candidate_raw_sha256": "d064b079896db003636e1d12fdeb3c23d4a6e52c43c7f5c279cdeb6c8258b552",
+        "independent_raw_sha256": "d064b079896db003636e1d12fdeb3c23d4a6e52c43c7f5c279cdeb6c8258b552",
+        "canonical_lf_sha256": "d064b079896db003636e1d12fdeb3c23d4a6e52c43c7f5c279cdeb6c8258b552",
+        "independent_canonical_lf_sha256": "d064b079896db003636e1d12fdeb3c23d4a6e52c43c7f5c279cdeb6c8258b552",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "work/capture-v00-baseline.rb",
+        "candidate_raw_sha256": "19a71c45000cc82602126c0a57b8b22dc10dc235479b9e163af746c25d35ebc8",
+        "independent_raw_sha256": "19a71c45000cc82602126c0a57b8b22dc10dc235479b9e163af746c25d35ebc8",
+        "canonical_lf_sha256": "19a71c45000cc82602126c0a57b8b22dc10dc235479b9e163af746c25d35ebc8",
+        "independent_canonical_lf_sha256": "19a71c45000cc82602126c0a57b8b22dc10dc235479b9e163af746c25d35ebc8",
+        "raw_match": true,
+        "canonical_match": true
+      },
+      {
+        "path": "work/plan.json",
+        "candidate_raw_sha256": "a6faf08632100fa518e02f38adee559cefdbbf01257aeabf55343497f079b3c1",
+        "independent_raw_sha256": "a6faf08632100fa518e02f38adee559cefdbbf01257aeabf55343497f079b3c1",
+        "canonical_lf_sha256": "a6faf08632100fa518e02f38adee559cefdbbf01257aeabf55343497f079b3c1",
+        "independent_canonical_lf_sha256": "a6faf08632100fa518e02f38adee559cefdbbf01257aeabf55343497f079b3c1",
+        "raw_match": true,
+        "canonical_match": true
+      }
+    ]
+  },
+  "candidate_tests": {
+    "status": 0,
+    "counts": {
+      "runs": 11,
+      "assertions": 57,
+      "failures": 0,
+      "errors": 0,
+      "skips": 0
+    },
+    "replay_command": "ruby -I lib test/v00_baseline_capture_test.rb"
+  },
+  "independent_tests": {
+    "status": 0,
+    "counts": {
+      "runs": 11,
+      "assertions": 57,
+      "failures": 0,
+      "errors": 0,
+      "skips": 0
+    },
+    "replay_command": "ruby -I lib test/v00_baseline_capture_test.rb"
+  },
+  "bootstrap_replay": {
+    "status": "READY",
+    "exit_code": 0,
+    "command": "ruby bin/bootstrap --profile full --format json"
+  },
+  "unchanged_app_baseline": {
+    "candidate": {
+      "status": "VERIFIED",
+      "fixture_file_count": 14,
+      "fixture_manifest_sha256": "192ad2977bf5e98bbeddc128d9b455c2a7240b2c35da731c008493e7fa3d7509",
+      "source_unchanged_after_run": true,
+      "controls": {
+        "ruby": "3.4.13",
+        "rails": "8.0.5.2",
+        "rubyvow_loaded": false,
+        "cross_tenant_admin": {
+          "status": 403,
+          "db_state": "pending"
+        },
+        "same_tenant_owner": {
+          "status": 204,
+          "db_state": "approved"
+        },
+        "unsafe_mutant_control": {
+          "status": 204,
+          "db_state": "approved"
+        }
+      }
+    },
+    "independent": {
+      "status": "VERIFIED",
+      "fixture_file_count": 14,
+      "fixture_manifest_sha256": "192ad2977bf5e98bbeddc128d9b455c2a7240b2c35da731c008493e7fa3d7509",
+      "source_unchanged_after_run": true,
+      "controls": {
+        "ruby": "3.4.13",
+        "rails": "8.0.5.2",
+        "rubyvow_loaded": false,
+        "cross_tenant_admin": {
+          "status": 403,
+          "db_state": "pending"
+        },
+        "same_tenant_owner": {
+          "status": 204,
+          "db_state": "approved"
+        },
+        "unsafe_mutant_control": {
+          "status": 204,
+          "db_state": "approved"
+        }
+      }
+    },
+    "fixture_manifest_match": true,
+    "controls_match": true
+  },
+  "independent_binding": "MATCHED_PRE_TRANSITION",
+  "obligations": {
+    "expected": 11,
+    "observed": 11
+  },
+  "command": "ruby -I lib test/v00_baseline_capture_test.rb",
+  "exit_code": 0
+}
