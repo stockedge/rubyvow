@@ -1,0 +1,9 @@
+# rubyvow: 1
+type Positive = Integer where self > 0
+newtype TenantId = Positive
+class T22Positive
+  verified def self.copy(tenant: TenantId) -> TenantId
+    ensures result == tenant
+    tenant
+  end
+end

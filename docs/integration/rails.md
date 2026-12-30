@@ -46,5 +46,7 @@ Fiber isolation, snapshots, SQL classification, resource cleanup, result
 variants, and basic task behavior with synthetic objects. The T12 fixture runs
 an independent Rails consumer with real Rack requests, SQLite migrations,
 model records, Zeitwerk reloads, and an RSpec policy suite under the portable
-Ruby 3.4 runtime. Its explicit unsupported Boolean contract is a recorded
-formal-verification gap.
+Ruby 3.4 runtime. The contract reports `SMT_VALID` with Lean-valid and Z3-unsat
+evidence, all eight fixture truth-table rows are checked, and an implementation
+mutation is refuted. It is not kernel-checked `PROVED` and does not establish
+source correspondence to the production policy.

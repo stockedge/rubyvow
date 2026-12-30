@@ -18,6 +18,8 @@ class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
       assert_includes obligation.dig(:evidence, :lean_source), 'theorem rubyvow_post_'
       assert obligation.dig(:evidence, :lean_valid), obligation.dig(:evidence, :lean_output)
       refute_match(/error:/i, obligation.dig(:evidence, :lean_output))
+      assert_equal %w[Classical.choice Quot.sound propext], obligation.dig(:evidence, :used_axioms).sort
+      assert_equal %w[Classical.choice Quot.sound propext], obligation.dig(:evidence, :approved_axiom_types).keys.sort
       assert_equal 'unsat', obligation.dig(:evidence, :z3).lines.last.strip
     end
   end

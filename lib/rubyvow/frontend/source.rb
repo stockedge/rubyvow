@@ -21,6 +21,7 @@ module RubyVow
         methods = []
         lines = source.lines
         @types = parse_type_declarations(lines, errors)
+        @specfuns = parse_specfuns(lines, errors)
         i = 0
         klass = nil
         while i < lines.length
@@ -64,7 +65,44 @@ module RubyVow
           next if definition[:base] == 'Integer' || types.key?(definition[:base])
           errors << { code: 'UNKNOWN_TYPE', message: "Unknown base type #{definition[:base]} for #{name}", line: definition[:line], column: 0 }
         end
+        types.each_key do |name|
+          seen = []
+          current = name
+          while (definition = types[current])
+            if seen.include?(current)
+              errors << { code: 'CYCLIC_TYPE', message: "Cyclic type declaration involving #{current}", line: types[name][:line], column: 0 }
+              break
+            end
+            seen << current
+            current = definition[:base]
+          end
+        end
         types
+      end
+
+      def parse_specfuns(lines, errors)
+        functions = {}
+        lines.each_with_index do |line, index|
+          match = line.strip.match(/\Aspecfun\s+([a-z_]\w*[!?]?)\((.*?)\)\s*->\s*(Integer|Bool)\s*\z/)
+          next unless match
+          name, params_text, result_type = match.captures
+          if functions.key?(name)
+            errors << { code: 'DUPLICATE_SPECFUN', message: "Duplicate specfun #{name}", line: index + 1, column: 0 }
+            next
+          end
+          params = params_text.split(',').reject { |p| p.strip.empty? }.map do |item|
+            p = item.strip.match(/\A([a-z_]\w*)\s*:\s*Integer\z/)
+            p && p[1]
+          end
+          expression = lines[index + 1]&.strip
+          close = lines[index + 2]&.strip
+          unless params.all? && expression && close == 'end'
+            errors << { code: 'INVALID_SPECFUN', message: 'specfun requires Integer parameters, one expression, and end', line: index + 1, column: 0 }
+            next
+          end
+          functions[name] = { params: params, return_type: result_type, body: expression, line: index + 1 }
+        end
+        functions
       end
 
       def parse_sidecar_contracts(errors)
@@ -128,7 +166,12 @@ module RubyVow
                        params: params, return_type: return_type.strip, clauses: clauses, body: body.strip,
                        body_line: definition[:line] + 1, header_line: j + 1 }
         end
-        Result.new(methods, errors)
+        duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
+        duplicates.each do |target|
+          line_no = methods.select { |m| m[:target] == target }.last[:header_line]
+          errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
+        end
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
       end
 
       def parse_comment_contracts(errors)
@@ -223,9 +266,15 @@ module RubyVow
           return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
           { name: m[1], type: m[2] }
         end
-        supported = ->(type) { type == 'Integer' || @types&.key?(type.delete_suffix('?')) }
+        supported = ->(type) { %w[Integer Integer? Bool].include?(type) || @types&.key?(type.delete_suffix('?')) }
         if params.any? { |p| !supported.call(p[:type]) } || !supported.call(return_type.strip)
-          return [nil, start, err('UNSUPPORTED_TYPES', 'The initial verification kernel supports Integer parameters and results', start, 0)]
+          declared_names = @types&.keys || []
+          all_names = params.map { |p| p[:type].delete_suffix('?') } + [return_type.strip.delete_suffix('?')]
+          unknown = all_names.find { |type| type != 'Integer' && !declared_names.include?(type) }
+          if unknown
+            return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
+          end
+          return [nil, start, err('UNSUPPORTED_TYPES', 'The verification kernel supports Integer and Bool parameters and results', start, 0)]
         end
         clauses = []
         body = []
@@ -234,8 +283,10 @@ module RubyVow
           text = lines[i].strip
           if text == 'end'
             break
-          elsif (c = text.match(/\A(requires|ensures|decreases)\s+(.+)\z/))
+          elsif (c = text.match(/\A(requires|ensures|decreases|fails)\s+(.+)\z/))
             clauses << { kind: c[1], text: c[2], line: i + 1 }
+          elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
+            clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: i + 1 }
           elsif text.match?(/\Aensuers\b/)
             return [nil, i, err('UNKNOWN_CLAUSE', "Unrecognized contract clause #{text.split.first}", i, 0)]
           elsif text == 'pure'
@@ -248,10 +299,19 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures decreases]
+        allowed = %w[requires ensures decreases fails ensures_on]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
-        return [nil, i, err('MISSING_ENSURES', 'A verified method needs at least one ensures clause', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' }
+        exception_only = clauses.any? { |c| c[:kind] == 'fails' } && clauses.any? { |c| c[:kind] == 'ensures_on' }
+        return [nil, i, err('MISSING_ENSURES', 'A verified method needs ensures or a complete exception-only contract', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' } || exception_only
+        if exception_only
+          failures = clauses.select { |c| c[:kind] == 'fails' }.flat_map { |c| c[:text].split(',').map(&:strip) }
+          exception_posts = clauses.select { |c| c[:kind] == 'ensures_on' }.map { |c| c[:exception] }
+          missing = failures - exception_posts
+          extra = exception_posts - failures
+          return [nil, i, err('MISSING_EXCEPTION_POST', "Missing ensures_on for #{missing.join(', ')}", start, 0)] unless missing.empty?
+          return [nil, i, err('UNDECLARED_EXCEPTION', "ensures_on names undeclared exception #{extra.first}", start, 0)] unless extra.empty?
+        end
         return [nil, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)] unless body.length == 1
         # Prism parses the Ruby body independently. Contract expressions are parsed by
         # the restricted RubyVow expression parser, never evaluated as Ruby.
@@ -260,7 +320,7 @@ module RubyVow
         target = [klass, singleton ? '.' : '#', name].compact.join
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-            params: params, return_type: return_type.strip, types: @types || {}, clauses: clauses, body: body.first[:text],
+            params: params, return_type: return_type.strip, types: @types || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1 }, i, nil
         ]
       end

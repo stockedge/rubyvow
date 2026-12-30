@@ -13,7 +13,7 @@ class T12Test < Minitest::Test
   FIXTURE = PROJECT_ROOT.join("test/fixtures/t12_rails_policy")
 
   RAILS_HARNESS = <<~'RUBY'
-    app_root, gem_home, contract_path, spec_path = ARGV
+    app_root, gem_home, contract_path, spec_path, truth_table_path = ARGV
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
@@ -45,9 +45,35 @@ class T12Test < Minitest::Test
     abort "gem stage changed request behavior" unless gem_stage.status == baseline.status && gem_stage_state == baseline_state
 
     contract_report = RubyVow::Core.check(contract_path)
-    contract_codes = contract_report.fetch(:errors).map { |error| error.fetch(:code) }
-    unless contract_report[:status] == "ERROR" && contract_codes == ["UNSUPPORTED_TYPES", "NO_VERIFIED_TARGET"]
-      abort "Boolean policy contract rejection changed: #{contract_report[:status]} #{contract_codes.inspect}"
+    unless contract_report[:status] == "SMT_VALID" && contract_report[:complete] == false &&
+        contract_report.fetch(:obligations).all? do |obligation|
+          obligation[:status] == "SMT_VALID" && obligation.dig(:evidence, :lean_valid) == true &&
+            obligation.dig(:evidence, :z3).to_s.match?(/unsat/i)
+        end
+      abort "Boolean policy proof failed: #{contract_report[:status]} #{contract_report[:obligations].inspect}"
+    end
+    parsed_contract = RubyVow::Frontend::Source.new(contract_path, File.read(contract_path)).parse
+    parsed_method = parsed_contract.methods.fetch(0)
+    expression = RubyVow::IR::Expression.new(parsed_method.fetch(:body))
+    oracle = JSON.parse(File.read(truth_table_path)).fetch("truth_table")
+    oracle.each do |row|
+      env = row.slice("same_tenant", "admin", "owner")
+      actual = expression.evaluate(env)
+      abort "Bool truth table mismatch for #{env.inspect}: #{actual.inspect}" unless actual == row.fetch("allowed")
+    end
+    mutant_source = File.read(contract_path).sub(
+      "    same_tenant && (admin || owner)\n",
+      "    admin || (same_tenant && owner)\n"
+    )
+    mutant_path = File.join(app_root, "specs/document_policy_mutant.rbv")
+    File.write(mutant_path, mutant_source)
+    mutant_report = RubyVow::Core.check(mutant_path)
+    unless mutant_report[:status] == "REFUTED" && mutant_report.fetch(:obligations).any? { |obligation| obligation[:status] == "REFUTED" }
+      abort "inverted Boolean policy was not refuted: #{mutant_report[:status]} #{mutant_report[:obligations].inspect}"
+    end
+    witness = mutant_report.fetch(:obligations).find { |obligation| obligation[:status] == "REFUTED" }.fetch(:counterexample)
+    unless witness && witness["same_tenant"] == false && witness["admin"] == true && witness["owner"] == false
+      abort "policy mutant lacks cross-tenant admin witness: #{witness.inspect}"
     end
     contract_stage = request.call
     contract_state = Document.find(document.id).status
@@ -71,7 +97,7 @@ class T12Test < Minitest::Test
     abort "RSpec policy suite failed: #{rspec_status}" unless rspec_status.zero?
     puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
           "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
-          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]}:#{contract_codes.join(',')} RSpec=PASS"].join(" ")
+          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS"].join(" ")
   RUBY
 
   def test_ir_counterexample_detects_admin_before_tenant_check
@@ -88,6 +114,12 @@ class T12Test < Minitest::Test
     skip "set RUBYVOW_RUBY to the isolated Ruby with Rails/sqlite3/RSpec" unless ruby && File.file?(ruby)
     probe, _probe_error, probe_status = Open3.capture3(ruby, "-e", "require 'rails'; require 'sqlite3'; require 'rspec/core'")
     skip "configured Ruby lacks Rails/sqlite3/RSpec: #{probe}" unless probe_status.success?
+
+    z3 = ENV["RUBYVOW_Z3"]
+    unless z3 && File.file?(z3)
+      z3 = File.expand_path("../../../../work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe", __dir__)
+    end
+    skip "explicit RUBYVOW_Z3 is unavailable" unless File.file?(z3)
 
     Dir.mktmpdir("rubyvow-t12-rails") do |root|
       app_root = File.join(root, "rails-app")
@@ -109,15 +141,16 @@ class T12Test < Minitest::Test
 
       base_gem_path, path_status = Open3.capture2(ruby, "-e", "puts Gem.path.join(File::PATH_SEPARATOR)")
       assert path_status.success?
-      env = { "RAILS_ENV" => "test", "GEM_HOME" => gem_home,
+      env = { "RAILS_ENV" => "test", "RUBYVOW_Z3" => z3, "GEM_HOME" => gem_home,
               "GEM_PATH" => [gem_home, base_gem_path.strip].join(File::PATH_SEPARATOR) }
       stdout, stderr, status = Open3.capture3(env, ruby, "-e", RAILS_HARNESS,
                                               app_root, gem_home,
                                               File.join(app_root, "specs/document_policy.rbv"),
-                                              File.join(app_root, "spec/document_policy_spec.rb"))
+                                              File.join(app_root, "spec/document_policy_spec.rb"),
+                                              PROJECT_ROOT.join("test/fixtures/document_policy_conformance.json").to_s)
       assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
-      assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=ERROR:UNSUPPORTED_TYPES,NO_VERIFIED_TARGET RSpec=PASS"
+      assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
     end
   end
 end

@@ -11,21 +11,47 @@ module RubyVow
         termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
+          if @method[:clauses].any? { |c| c[:kind] == 'fails' } && @method[:clauses].none? { |c| c[:kind] == 'ensures' }
+            exception_obligations = check_exception_exit(params)
+            exception_errors = exception_obligations.flat_map do |obligation|
+              obligation[:reason_codes].to_a.select { |code| %w[EXCEPTION_UNSUPPORTED UNDECLARED_EXCEPTION MISSING_EXCEPTION_POST].include?(code) }.map do |code|
+                { code: code, message: obligation[:claim], line: @method[:body_line], column: 0 }
+              end
+            end
+            return { obligations: termination_obligations + exception_obligations, errors: exception_errors }
+          end
           return error_result('NO_NORMAL_EXIT', 'Normal postconditions cannot be proved when every path raises')
         end
-        pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| c[:text] }
-        post_texts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| c[:text].gsub(/\bresult\b/, "(#{@method[:body]})") }
+        types = @method[:types] || {}
+        nullable_guards = nullable_guard_names
+        pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }.reject { |text| nullable_guard_text?(text) }
+        @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
+        declared_posts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| expand_specfuns(c[:text]) }
+        return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
+        post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
+        post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{@method[:body]})") }
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
         body_expression = parse(@method[:body])
-        parameter_types = @method[:params].to_h { |p| [p[:name], p[:type] == 'Integer' ? :integer : :unknown] }
+        parameter_types = @method[:params].to_h do |p|
+          type = p[:type] == 'Integer?' && nullable_guards.include?(p[:name]) ? 'Integer' : p[:type]
+          [p[:name], type == 'Bool' ? :boolean : type == 'Integer' ? :integer : type]
+        end
         inferred_body_type = body_expression.inferred_type(body_expression.tree, parameter_types)
-        if @method[:return_type] == 'Integer' && inferred_body_type != :integer
-          return unknown_result('RETURN_TYPE_MISMATCH', "Integer method body inferred as #{inferred_body_type}")
+        expected_ir_type = { 'Integer' => :integer, 'Bool' => :boolean }.fetch(@method[:return_type], @method[:return_type])
+        compatible = inferred_body_type == expected_ir_type || Analysis::Types.compatible?(inferred_body_type.to_s, @method[:return_type], types)
+        if @method[:return_type] == 'Integer' && inferred_body_type == :integer
+          compatible = true
+        elsif @method[:return_type] == 'Integer' && %w[boolean nil].include?(inferred_body_type.to_s)
+          compatible = false
+        end
+        if !compatible
+          code = @method[:params].any? { |p| p[:type].to_s.end_with?('?') } ? 'NULLABLE_NOT_NARROWED' : (@method[:params].any? { |p| types[p[:type]]&.dig(:kind).to_s == 'newtype' } ? 'TYPE_MISMATCH' : 'RETURN_TYPE_MISMATCH')
+          return unknown_result(code, "Body type #{inferred_body_type} is not compatible with return type #{@method[:return_type]}")
         end
         raise IR::ParseError, 'Contract or body expression uses unsupported syntax' unless pre && posts.all?
 
-        declarations = params.map { |p| "(declare-const #{p} Int)" }.join("\n")
+        declarations = @method[:params].map { |p| "(declare-const #{p[:name]} #{p[:type] == 'Bool' ? 'Bool' : 'Int'})" }.join("\n")
         smt = Z3.new
         domain = smt.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})")
         witness = find_witness(params, pre)
@@ -46,16 +72,24 @@ module RubyVow
         lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: 'Lean skipped: SMT did not establish all obligations' }
         obligations = posts.each_with_index.map do |post, ix|
           checked, candidate = checked_posts[ix]
-          status = candidate ? 'REFUTED' : checked[:status] == :unsat && lean[:valid] ? 'SMT_VALID' : 'UNKNOWN'
+          status = if candidate && checked[:status] == :unsat
+                     'UNKNOWN'
+                   elsif candidate
+                     'REFUTED'
+                   elsif checked[:status] == :unsat && lean[:valid]
+                     'SMT_VALID'
+                   else
+                     'UNKNOWN'
+                   end
           {
-            id: "#{@method[:target]}:ensures:#{ix + 1}", claim: "requires -> #{@method[:clauses].select { |c| c[:kind] == 'ensures' }[ix][:text]}",
+            id: "#{@method[:target]}:ensures:#{ix + 1}", claim: "requires -> #{post_claims[ix]}",
             status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : checked[:status] == :unsat ? 'lean' : 'z3',
             assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
             basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
-            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], z3: checked[:detail], witness: witness },
-            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? ['SOLVER_OR_PROOF_UNKNOWN'] : []
+            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness },
+            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'SOLVER_OR_PROOF_UNKNOWN'] : []
           }
         end
         { obligations: termination_obligations + obligations, errors: [] }
@@ -95,6 +129,129 @@ module RubyVow
 
       private
 
+      def check_exception_exit(params)
+        match = @method[:body].to_s.strip.match(/\A(?:raise|fail)\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*\z/)
+        return [error_obligation('EXCEPTION_UNSUPPORTED', 'Only a direct declared exception class raise is supported')] unless match
+        exception = match[1]
+        declared = @method[:clauses].select { |c| c[:kind] == 'fails' }.flat_map { |c| c[:text].split(',').map(&:strip) }
+        return [error_obligation('UNDECLARED_EXCEPTION', "#{exception} is absent from fails")] unless declared.include?(exception)
+        return [error_obligation('UNDECLARED_EXCEPTION', "Declared failures #{(declared - [exception]).join(', ')} are not raised by this body")] unless declared == [exception]
+        clauses = @method[:clauses].select { |c| c[:kind] == 'ensures_on' && c[:exception] == exception }
+        missing = declared.reject { |name| @method[:clauses].any? { |c| c[:kind] == 'ensures_on' && c[:exception] == name } }
+        return [error_obligation('MISSING_EXCEPTION_POST', "Missing ensures_on for #{missing.join(', ')}")] unless missing.empty?
+
+        types = @method[:types] || {}
+        pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }
+        @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
+        post_texts = clauses.map { |c| expand_specfuns(c[:text].gsub(/\bold\(([a-z_]\w*)\)/, '\\1')) }
+        pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
+        posts = post_texts.map { |s| parse(s) }
+        declarations = params.map { |p| "(declare-const #{p} Int)" }.join("\n")
+        z3 = Z3.new
+        domain = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})")
+        witness = find_witness(params, pre)
+        return [error_obligation('CONTRADICTORY_PRECONDITION', 'No input satisfies the exception contract precondition')] if witness.nil? && domain[:status] == :unsat
+        return [unknown_obligation('EXCEPTION_DOMAIN_UNKNOWN', domain[:detail])] unless witness
+        obligations = posts.each_with_index.map do |post, index|
+          checked = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})\n(assert (not #{post.smt}))")
+          candidate = find_exception_counterexample(params, pre, post)
+          lean_source = if checked[:status] == :unsat && candidate.nil?
+                          lean_source(params, pre, posts, witness)
+                        end
+          lean = lean_source ? Lean.new.check(lean_source) : { valid: false, output: 'Lean skipped because exception postcondition was not SMT-valid' }
+          status = if candidate && checked[:status] == :unsat
+                     'UNKNOWN'
+                   elsif candidate
+                     'REFUTED'
+                   elsif checked[:status] == :unsat && lean[:valid]
+                     'SMT_VALID'
+                   else
+                     'UNKNOWN'
+                   end
+          { id: "#{@method[:target]}:ensures_on:#{exception}:#{index + 1}", claim: "on #{exception}: #{clauses[index][:text]}",
+            status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
+            assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: Lean::APPROVED_AXIOM_TYPES.keys, assumptions: [],
+            trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'], dependency_ids: [],
+            source_digest: @source_digest, spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
+            artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
+            evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness },
+            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'EXCEPTION_POST_UNKNOWN'] : [] }
+        end
+        obligations
+      rescue IR::ParseError => e
+        [unknown_obligation('EXCEPTION_POST_UNSUPPORTED', e.message)]
+      end
+
+      def expand_specfuns(text, stack = [])
+        functions = @method[:specfuns] || {}
+        output = +''
+        index = 0
+        while index < text.length
+          match = text[index..].match(/\A([a-z_]\w*[!?]?)\s*\(/)
+          function = match && functions[match[1]]
+          unless function
+            output << text[index]
+            index += 1
+            next
+          end
+          name = match[1]
+          raise IR::ParseError, "recursive specfun #{name}" if stack.include?(name)
+          open = index + match[0].rindex('(')
+          close = matching_paren(text, open)
+          args = split_arguments(text[(open + 1)...close])
+          raise IR::ParseError, "arity mismatch in specfun #{name}" unless args.length == function[:params].length
+          body = function[:body].dup
+          function[:params].zip(args).each { |param, arg| body.gsub!(/\b#{Regexp.escape(param)}\b/, "(#{arg})") }
+          output << "(#{expand_specfuns(body, stack + [name])})"
+          index = close + 1
+        end
+        output
+      end
+
+      def find_exception_counterexample(params, pre, post)
+        each_env(params) do |env|
+          next unless pre.evaluate(env) == true
+          return env unless post.evaluate(env) == true
+        end
+        nil
+      end
+
+      def matching_paren(text, opening)
+        depth = 0
+        (opening...text.length).each do |i|
+          depth += 1 if text[i] == '('
+          depth -= 1 if text[i] == ')'
+          return i if depth.zero?
+        end
+        raise IR::ParseError, 'unclosed specfun call'
+      end
+
+      def split_arguments(text)
+        return [] if text.strip.empty?
+        depth = 0
+        start = 0
+        args = []
+        text.each_char.with_index do |char, i|
+          depth += 1 if char == '('
+          depth -= 1 if char == ')'
+          if char == ',' && depth.zero?
+            args << text[start...i].strip
+            start = i + 1
+          end
+        end
+        args << text[start..].strip
+        args
+      end
+
+      def error_obligation(code, message)
+        { id: "#{@method[:target]}:exception", claim: message, status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }
+      end
+
+      def unknown_obligation(code, message)
+        error_obligation(code, message)
+      end
+
       def call_result(id, status, message, arguments)
         { id: id, claim: "call satisfies declared preconditions", status: status,
           scope: "concrete call input", backend: "independent_ir_evaluator",
@@ -110,6 +267,17 @@ module RubyVow
       end
 
       def parse(text) = IR::Expression.new(text)
+
+      def nullable_guard_names
+        @method[:clauses].select { |clause| clause[:kind] == 'requires' }.filter_map do |clause|
+          match = clause[:text].strip.match(/\A([a-z_]\w*)\s*!=\s*nil\z|\Anil\s*!=\s*([a-z_]\w*)\z/)
+          match && (match[1] || match[2])
+        end
+      end
+
+      def nullable_guard_text?(text)
+        text.strip.match?(/\A(?:[a-z_]\w*\s*!=\s*nil|nil\s*!=\s*[a-z_]\w*)\z/)
+      end
 
       def find_witness(params, pre)
         each_env(params) { |env| return env if pre.evaluate(env) == true }
@@ -127,10 +295,11 @@ module RubyVow
       end
 
       def each_env(params, &block)
-        values = (-10..10).to_a
+        types = @method[:params].to_h { |p| [p[:name], p[:type]] }
+        domains = params.map { |name| types[name] == 'Bool' ? [false, true] : (-10..10).to_a }
         recurse = lambda do |ix, env|
           return yield(env) if ix == params.length
-          values.each do |v|
+          domains[ix].each do |v|
             found = recurse.call(ix + 1, env.merge(params[ix] => v))
             return found if found
           end
@@ -140,11 +309,16 @@ module RubyVow
       end
 
       def lean_source(params, pre, posts, witness)
-        vars = params.map { |p| "(#{p} : Int)" }.join(' ')
+        types = @method[:params].to_h { |p| [p[:name], p[:type]] }
+        vars = params.map { |p| "(#{p} : #{types[p] == 'Bool' ? 'Bool' : 'Int'})" }.join(' ')
         out = ['import Std', 'set_option autoImplicit false']
-        posts.each_with_index { |post, i| out << "theorem rubyvow_post_#{i + 1} #{vars} (hpre : #{pre.lean}) : #{post.lean} := by omega" }
+        proof = params.select { |p| types[p] == 'Bool' }.map { |p| "cases #{p} <;> " }.join + 'simp_all <;> omega'
+        posts.each_with_index { |post, i| out << "theorem rubyvow_post_#{i + 1} #{vars} (hpre : #{pre.lean}) : #{post.lean} := by #{proof}" }
         out << "theorem rubyvow_admissible : ∃ #{params.join(' ')} : Int, #{pre.lean} := by"
-        out << "  exact ⟨#{params.map { |p| witness.fetch(p) }.join(', ')}, by omega⟩"
+        witnesses = params.map { |p| types[p] == 'Bool' ? (witness.fetch(p) ? 'true' : 'false') : witness.fetch(p).to_s }
+        binders = params.map { |p| "(#{p} : #{types[p] == 'Bool' ? 'Bool' : 'Int'})" }.join(' ')
+        out[-1] = "theorem rubyvow_admissible : ∃ #{binders}, #{pre.lean} := by"
+        out << "  exact ⟨#{witnesses.join(', ')}, by simp_all <;> omega⟩"
         out.join("\n")
       end
     end

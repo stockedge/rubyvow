@@ -64,7 +64,7 @@ module RubyVow
            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [],
            trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3'], dependency_ids: [], source_digest: @source_digest,
            spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + measure + @method[:body]), artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src),
-           evidence: { lean_source: lean_src, lean_output: lean[:output], z3: sat_bad[:detail] }, counterexample: bad,
+           evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: sat_bad[:detail] }, counterexample: bad,
            reason_codes: status == 'UNKNOWN' ? ['TERMINATION_UNKNOWN'] : [] }]
       rescue IR::ParseError => e
         [unknown('TERMINATION_UNSUPPORTED', e.message)]

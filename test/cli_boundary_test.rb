@@ -142,12 +142,15 @@ class RubyVowCliBoundaryTest < Minitest::Test
       File.write(source, "# rubyvow: 1\n")
       File.write(report_path, "{}\n")
       report_digest = Digest::SHA256.file(report_path).hexdigest
+      repository_manifest = RubyVow::Acceptance.source_inventory
+      repository_manifest_digest = RubyVow::Acceptance.source_inventory_digest(repository_manifest)
       fake_suites = RubyVow::Acceptance::SUITES.map do |name|
         { name: name, status: "PROVED", independent_checker: true, exit_code: 0, expected: 1, executed: 1, evidence_digest: "a" * 64, command: "test" }
       end
       doc = { schema: 3, run_id: "tamper", target: "2.0", status: "PROVED", complete: true,
         independent_checker: true, source_digest: "x", plan_digest: "y", suites: fake_suites,
-        sources: [{ source_path: "source.rbv", report_path: "report.json", source_digest: "0" * 64, report_digest: report_digest }] }
+        repository_manifest: repository_manifest, repository_manifest_digest: repository_manifest_digest,
+        sources: [] }
       File.write(input, JSON.generate(doc))
       oldout = $stdout; sink = StringIO.new; $stdout = sink
       code = RubyVow::Evidence.replay(["--input", input])

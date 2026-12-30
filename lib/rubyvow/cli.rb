@@ -5,6 +5,7 @@ require "optparse"
 require "digest"
 require "pathname"
 require_relative "evidence_checker"
+require_relative "spec_diff"
 
 module RubyVow
   module CLI
@@ -17,15 +18,30 @@ module RubyVow
       return usage unless command
       return status_line("ERROR", "unknown command: #{command}", 2) unless COMMANDS.include?(command)
 
-      opts = { format: "text", backend: nil }
+      opts = { format: "text", backend: nil, approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
       parser = OptionParser.new do |o|
         o.on("--format FORMAT", %w[text json]) { |v| opts[:format] = v }
         o.on("--backend NAME") { |v| opts[:backend] = v }
+        o.on("--approval-lock PATH") { |v| opts[:approval_lock] = v }
       end
       begin
         parser.parse!(args)
       rescue OptionParser::ParseError => e
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: e.message }] }, 2, opts[:format])
+      end
+      if command == "spec-diff"
+        old_path, new_path = args.shift(2)
+        unless old_path && new_path && File.file?(old_path) && File.file?(new_path)
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "SPEC_DIFF_INPUT", message: "spec-diff requires two existing source files" }] }, 2, opts[:format])
+        end
+        result = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: opts[:approval_lock])
+        code = case result[:status]
+               when "UNCHANGED", "APPROVED_CHANGE" then 0
+               when "UNAPPROVED_CHANGE", "UNSUPPORTED" then 3
+               when "ERROR" then Array(result[:errors]).any? { |e| e[:code] == "APPROVAL_LOCK_CHANGED_DURING_CHECK" } ? 4 : 2
+               else 4
+               end
+        return emit(result, code, opts[:format])
       end
       if %w[init build].include?(command)
         payload = { schema: 3, status: "UNSUPPORTED", command: command, message: "#{command} is not implemented in this build" }
@@ -81,6 +97,12 @@ module RubyVow
       return 4 if states.any? { |s| !%w[PROVED REFUTED BOUNDED TESTED ASSUMED UNKNOWN UNSUPPORTED STALE CONDITIONAL SMT_VALID].include?(s) }
       return 1 if states.include?("REFUTED")
       return 3 unless states.all? { |s| s == "PROVED" }
+      obligation_ids = obligations.map { |o| o["id"].to_s }
+      expected_keys = result["expected_keys"]
+      checked_keys = result["checked_keys"]
+      return 3 unless obligation_ids.uniq.length == obligation_ids.length
+      return 3 unless expected_keys.is_a?(Array) && expected_keys.map(&:to_s).sort == obligation_ids.sort
+      return 3 unless checked_keys.is_a?(Array) && checked_keys.map(&:to_s).sort == obligation_ids.sort
       # PROVED requires independent kernel evidence and no unreviewed assumptions.
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true

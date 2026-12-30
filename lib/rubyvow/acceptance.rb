@@ -10,6 +10,28 @@ module RubyVow
   module Acceptance
     SUITES = (%w[cli core integration language11 ownership sql transactions quint concurrency translation synthesis packages lsp layers linear results tasks history guarantees models proof-closure soundness checker-mutants end-to-end] + (1..54).map { |n| format("t%02d", n) }).freeze
 
+    def self.repository_root
+      File.expand_path("../..", __dir__)
+    end
+
+    def self.source_inventory(root: repository_root)
+      root = File.expand_path(root)
+      patterns = %w[.gitignore README.md Gemfile Gemfile.lock *.gemspec upstream.lock.json bin/* exe/* schemas/* lean/**/*.lean lib/**/*.rb test/**/* docs/**/* work/plan.json work/generate-plan.rb work/resume.md]
+      paths = patterns.flat_map { |pattern| Dir[File.join(root, pattern)] }.select { |path| File.file?(path) }.uniq.sort
+      paths.map do |path|
+        { "source_path" => path.delete_prefix(root + File::SEPARATOR).tr("\\", "/"),
+          "digest" => Digest::SHA256.file(path).hexdigest }
+      end
+    end
+
+    def self.source_inventory_digest(inventory = source_inventory)
+      Digest::SHA256.hexdigest(JSON.generate(inventory.sort_by { |entry| entry.fetch("source_path") }))
+    end
+
+    def self.plan_digest(root: repository_root)
+      Digest::SHA256.file(File.join(File.expand_path(root), "work", "plan.json")).hexdigest
+    end
+
     def self.run(argv)
       suite = nil; all = false; target = "2.0"; output = nil
       OptionParser.new do |o|
@@ -41,7 +63,8 @@ module RubyVow
                results.all? { |r| %w[TESTED PROVED].include?(r[:status]) } ? 0 : 3
              end
       aggregate = code == 1 ? "REFUTED" : (results.all? { |r| r[:status] == "PROVED" } ? "PROVED" : (code.zero? ? "TESTED" : "UNKNOWN"))
-      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: target, status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: "not-captured", plan_digest: Digest::SHA256.file(File.expand_path("../../work/plan.json", __dir__)).hexdigest, suites: results,
+      inventory = source_inventory
+      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: target, status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
         totals: {
           suites_expected: results.length,
           suites_executed: results.count { |r| r[:skipped].to_i.zero? },
@@ -96,6 +119,8 @@ module RubyVow
       if name.match?(/\At\d{2}\z/)
         fixture_prefix = File.expand_path("../../test/conformance/fixtures/#{name.upcase}", __dir__)
         manifest_files.concat(Dir["#{fixture_prefix}*"].map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) })
+        fixture_root = File.expand_path("../../test/fixtures", __dir__)
+        manifest_files.concat(Dir[File.join(fixture_root, "**/*")].select { |path| File.file?(path) }.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) })
         manifest_files << "upstream.lock.json"
       end
       source_root = File.expand_path("../../lib/rubyvow", __dir__)
@@ -107,11 +132,16 @@ module RubyVow
                        end
       manifest_files.concat(shared_sources.map { |rel| "lib/rubyvow/#{rel}" })
       manifest_digest = Digest::SHA256.hexdigest(manifest_files.sort.map { |rel| "#{rel}:#{Digest::SHA256.file(File.expand_path("../../#{rel}", __dir__)).hexdigest}" }.join("\n"))
-      { name: name, status: code.zero? && runs.positive? && failures.zero? && skipped.zero? ? "TESTED" : "REFUTED", expected: runs, executed: [runs - skipped, 0].max,
+      result = { name: name, status: code.zero? && runs.positive? && failures.zero? && skipped.zero? ? "TESTED" : "REFUTED", expected: runs, executed: [runs - skipped, 0].max,
         unexecuted_suites: 0, unexecuted_tests: skipped, assertions: assertions, failed: failures,
         skipped: skipped, output: stdout, error: stderr,
         evidence_digest: Digest::SHA256.hexdigest(stdout + stderr), test_manifest_digest: manifest_digest,
         command: tests.map { |t| "ruby -I lib #{t}" }.join(" && "), exit_code: code }
+      result[:execution_log_digest] = Digest::SHA256.hexdigest(JSON.generate({
+        command: result[:command], output: result[:output], error: result[:error], exit_code: result[:exit_code],
+        expected: result[:expected], executed: result[:executed], failed: result[:failed], skipped: result[:skipped]
+      }))
+      result
     end
 
     def self.supported_suite?(name)

@@ -13,7 +13,7 @@ module RubyVow
       }.freeze
 
       def check(source, timeout_seconds: 90)
-        declarations = source.scan(/^\s*(?:private\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)/).flatten.uniq
+        declarations = theorem_names(source)
         return { valid: false, output: "RubyVow rejects Lean input with no auditable theorem or lemma" } if declarations.empty?
         type_checks = APPROVED_AXIOM_TYPES.keys.map { |name| "#check #{name}" }
         audit = (type_checks + declarations.map { |name| "#print axioms #{name}" }).join("\n")
@@ -40,6 +40,28 @@ module RubyVow
         end
       rescue Errno::ENOENT, Timeout::Error => e
         { valid: false, output: "Lean unavailable: #{e.message}" }
+      end
+
+      private
+
+      def theorem_names(source)
+        namespace = []
+        names = []
+        source.each_line do |line|
+          if (match = line.match(/^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)/))
+            namespace.concat(match[1].split("."))
+          elsif (match = line.match(/^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*(?:--.*)?$/))
+            if match[1]
+              closing = match[1].split(".")
+              namespace.pop(closing.length) if namespace.last(closing.length) == closing
+            else
+              namespace.pop unless namespace.empty?
+            end
+          elsif (match = line.match(/^\s*(?:private\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)/))
+            names << (namespace.empty? ? match[1] : (namespace + match[1].split(".")).join("."))
+          end
+        end
+        names.uniq
       end
     end
   end

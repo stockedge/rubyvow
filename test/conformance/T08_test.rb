@@ -17,6 +17,8 @@ class T08DirectRecursionTerminationTest < Minitest::Test
     assert_equal 'smt', termination[:backend]
     assert_includes termination.dig(:evidence, :lean_source), 'rubyvow_measure'
     assert_includes termination.dig(:evidence, :lean_source), 'rubyvow_callee_pre'
+    assert_equal %w[Classical.choice Quot.sound propext], termination.dig(:evidence, :used_axioms).sort
+    assert_equal %w[Classical.choice Quot.sound propext], termination.dig(:evidence, :approved_axiom_types).keys.sort
   end
 
   def test_recursive_call_without_decrease_is_refuted_with_model

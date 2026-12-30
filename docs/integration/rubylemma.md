@@ -64,9 +64,9 @@ round. These are fixture-local candidate observations; the adapter never
 labels them approved.
 The neutral Rails integration test passed under the portable Ruby 3.4 runtime:
 1 run, 19 assertions, no failures or skips. The independent T12 Rails fixture
-also passed its Rack/SQLite, migration, reload, gem-only, contract-rejection,
-mutation, and RSpec checks; its Boolean contract remains unsupported by the
-current frontend and was rejected as `ERROR` rather than verified.
+also passed its Rack/SQLite, migration, reload, gem-only, Bool contract,
+mutation, and RSpec checks. Its contract result is `SMT_VALID` with Lean-valid
+and Z3-unsat evidence, not kernel-checked `PROVED`.
 
 ## What this bridge does not establish
 

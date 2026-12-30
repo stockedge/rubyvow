@@ -23,22 +23,8 @@ module RubyVow
       doc = JSON.parse(File.read(input))
       raise "evidence must be a JSON object" unless doc.is_a?(Hash)
 
-      if clean && doc["suites"].is_a?(Array)
-        doc["suites"].each do |saved|
-          next unless saved.is_a?(Hash) && RubyVow::Acceptance.supported_suite?(saved["name"])
-          actual = RubyVow::Acceptance.run_test_suite(saved["name"])
-          replayed_suites << {
-            name: saved["name"], saved_status: saved["status"], rerun_status: actual[:status],
-            saved_expected: saved["expected"], rerun_expected: actual[:expected],
-            saved_executed: saved["executed"], rerun_executed: actual[:executed],
-            saved_failed: saved["failed"], rerun_failed: actual[:failed],
-            saved_skipped: saved["skipped"], rerun_skipped: actual[:skipped],
-            saved_test_manifest_digest: saved["test_manifest_digest"],
-            rerun_test_manifest_digest: actual[:test_manifest_digest]
-          }
-        end
-      end
-
+      # Validate the full inventory before launching any test process. A malformed
+      # report must never cause replay to execute a suite (including this suite).
       missing = REQUIRED.reject { |k| doc.key?(k) }
       raise "missing evidence fields: #{missing.join(', ')}" unless missing.empty?
       raise "schema must be 3" unless doc["schema"] == 3
@@ -49,6 +35,46 @@ module RubyVow
       raise "malformed suite entry" if names.any?(&:nil?)
       raise "duplicate suite entries" unless names.uniq.length == names.length
       raise "suite inventory mismatch" unless names.sort == RubyVow::Acceptance::SUITES.sort
+
+      # The acceptance report is self-contained for auditing, but its inventory
+      # is checked against a fresh inventory rooted at this checkout.
+      repository_manifest = doc["repository_manifest"]
+      raise "trusted repository manifest is missing" unless repository_manifest.is_a?(Array) && !repository_manifest.empty?
+      normalized_repository_manifest = repository_manifest.map do |entry|
+        raise "source manifest entry malformed" unless entry.is_a?(Hash) && entry["source_path"] && entry["digest"]
+        { "source_path" => entry["source_path"].to_s, "digest" => entry["digest"].to_s }
+      end.sort_by { |entry| entry["source_path"] }
+      manifest_digest = Digest::SHA256.hexdigest(JSON.generate(normalized_repository_manifest))
+      current_manifest = RubyVow::Acceptance.source_inventory
+      current_digest = RubyVow::Acceptance.source_inventory_digest(current_manifest)
+      raise "repository manifest digest mismatch" unless doc["repository_manifest_digest"] == manifest_digest
+      raise "source inventory does not match current checkout" unless normalized_repository_manifest == current_manifest
+      raise "source digest mismatch" unless doc["source_digest"] == current_digest
+      raise "plan digest mismatch" unless doc["plan_digest"] == RubyVow::Acceptance.plan_digest
+      validate_execution_logs!(suites)
+
+      if clean
+        raise "nested clean replay is forbidden" if ENV["RUBYVOW_REPLAY_ACTIVE"] == "1"
+        previous_replay_state = ENV["RUBYVOW_REPLAY_ACTIVE"]
+        ENV["RUBYVOW_REPLAY_ACTIVE"] = "1"
+        begin
+          suites.each do |saved|
+            next unless RubyVow::Acceptance.supported_suite?(saved["name"])
+            actual = RubyVow::Acceptance.run_test_suite(saved["name"])
+            replayed_suites << {
+              name: saved["name"], saved_status: saved["status"], rerun_status: actual[:status],
+              saved_expected: saved["expected"], rerun_expected: actual[:expected],
+              saved_executed: saved["executed"], rerun_executed: actual[:executed],
+              saved_failed: saved["failed"], rerun_failed: actual[:failed],
+              saved_skipped: saved["skipped"], rerun_skipped: actual[:skipped],
+              saved_test_manifest_digest: saved["test_manifest_digest"],
+              rerun_test_manifest_digest: actual[:test_manifest_digest]
+            }
+          end
+        ensure
+          previous_replay_state ? ENV["RUBYVOW_REPLAY_ACTIVE"] = previous_replay_state : ENV.delete("RUBYVOW_REPLAY_ACTIVE")
+        end
+      end
 
       if clean
         supported_saved = suites.select { |s| RubyVow::Acceptance.supported_suite?(s["name"]) }
@@ -63,6 +89,7 @@ module RubyVow
       end
 
       unless doc["status"] == "PROVED" && doc["complete"] == true
+        validate_execution_logs!(suites)
         reasons = suites.filter_map do |s|
           if s["status"] == "UNSUPPORTED"
             "UNSUPPORTED_SUITE:#{s['name']}"
@@ -78,7 +105,20 @@ module RubyVow
       end
 
       raise "final evidence needs independent checker provenance" unless doc["independent_checker"] == true
+      manifest = doc["source_manifest"]
+      raise "trusted source manifest is missing" unless manifest.is_a?(Array) && !manifest.empty?
+      normalized_manifest = manifest.map do |entry|
+        raise "source manifest entry malformed" unless entry.is_a?(Hash) && entry["source_path"] && entry["digest"]
+        { "source_path" => entry["source_path"].to_s, "digest" => entry["digest"].to_s }
+      end.sort_by { |entry| entry["source_path"] }
+      source_manifest_digest = Digest::SHA256.hexdigest(JSON.generate(normalized_manifest))
+      raise "source manifest digest mismatch" unless doc["source_manifest_digest"] == source_manifest_digest
       raise "source report inventory is empty" unless doc["sources"].is_a?(Array) && !doc["sources"].empty?
+      supplied_manifest = doc["sources"].map do |entry|
+        raise "source report entry malformed" unless entry.is_a?(Hash) && entry["source_path"] && entry["source_digest"]
+        { "source_path" => entry["source_path"].to_s, "digest" => entry["source_digest"].to_s }
+      end.sort_by { |e| e["source_path"] }
+      raise "source report inventory does not match trusted manifest" unless supplied_manifest == normalized_manifest
       suites.each do |s|
         raise "suite is not independently PROVED" unless s["status"] == "PROVED" && s["independent_checker"] == true
         raise "suite has nonzero or missing exit code" unless s["exit_code"] == 0
@@ -120,6 +160,18 @@ module RubyVow
     def self.fail_replay(code, message, replayed = [])
       puts(JSON.generate({ schema: 1, status: "REJECTED", replayed_suites: replayed, errors: [{ code: code, message: message }] }))
       3
+    end
+
+    def self.validate_execution_logs!(suites)
+      suites.each do |suite|
+        next unless suite.key?("exit_code")
+        required_log = %w[command output error exit_code expected executed failed skipped execution_log_digest evidence_digest test_manifest_digest]
+        raise "execution log fields missing: #{suite['name']}" unless required_log.all? { |key| suite.key?(key) }
+        log = { command: suite["command"], output: suite["output"], error: suite["error"], exit_code: suite["exit_code"],
+          expected: suite["expected"], executed: suite["executed"], failed: suite["failed"], skipped: suite["skipped"] }
+        raise "execution log digest mismatch: #{suite['name']}" unless suite["execution_log_digest"] == Digest::SHA256.hexdigest(JSON.generate(log))
+        raise "suite output digest mismatch: #{suite['name']}" unless suite["evidence_digest"] == Digest::SHA256.hexdigest(suite["output"].to_s + suite["error"].to_s)
+      end
     end
 
     def self.stringify(value)

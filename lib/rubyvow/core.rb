@@ -15,6 +15,7 @@ require_relative 'verification/lean'
 require_relative 'verification/checker'
 require_relative 'verification/termination'
 require_relative 'ir/ruby_flow'
+require_relative 'analysis/types'
 
 module RubyVow
   # The first independently replayable checker. It deliberately reports only
@@ -24,7 +25,7 @@ module RubyVow
     module_function
 
     def checker_digest
-      files = %w[core.rb cli.rb evidence_checker.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb verification/checker.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
+      files = %w[core.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb analysis/types.rb verification/checker.rb verification/termination.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
       root = File.expand_path(__dir__)
       material = files.map do |rel|
         path = File.join(root, rel)
@@ -47,10 +48,17 @@ module RubyVow
     def check(path, source_path: nil)
       source = File.binread(path)
       input = Frontend::Source.new(path, source, source_path: source_path).parse
-      digest = Digest::SHA256.hexdigest(source)
+      source_parts = [[File.expand_path(path), source]]
+      if File.extname(path) == '.rbvs'
+        implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
+        source_parts << [File.expand_path(implementation), File.binread(implementation)] if File.file?(implementation)
+      end
+      digest = Digest::SHA256.hexdigest(source_parts.map { |name, bytes| "#{name}\0#{Digest::SHA256.hexdigest(bytes)}" }.join("\n"))
       obligations = []
       errors = input.errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
+      invalid_type_graph = input.errors.any? { |e| %w[UNKNOWN_TYPE CYCLIC_TYPE DUPLICATE_TYPE].include?(e[:code]) }
       input.methods.each do |method|
+        next if invalid_type_graph
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         result = Verification::Checker.new(method, digest, path).run
         obligations.concat(result[:obligations])
@@ -61,7 +69,7 @@ module RubyVow
       end
       status = if obligations.any? { |o| o[:status] == 'REFUTED' }
                  'REFUTED'
-               elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND INVALID_SIDECAR CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT].include?(e[:code]) }
+                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION].include?(e[:code]) }
                  'ERROR'
                elsif errors.any? || obligations.empty?
                  'UNKNOWN'
@@ -75,7 +83,7 @@ module RubyVow
       {
         schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{VERSION}")[0, 24],
         target: input.methods.map { |m| m[:target] }, policy_digest: digest,
-        input_manifest: [{ path: File.expand_path(path), digest: digest }],
+        input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } },
         expected_keys: obligations.map { |o| o[:id] }, checked_keys: obligations.select { |o| o[:status] != 'UNKNOWN' }.map { |o| o[:id] },
         obligations: obligations, status: status, errors: errors,
         independent_checker: false, complete: false,
@@ -122,7 +130,7 @@ module RubyVow
         trusted_components: ['Prism', 'RubyVow source lowering', 'Z3', 'Lean kernel', 'CRuby'], dependency_ids: [],
         source_digest: digest, spec_digest: Digest::SHA256.hexdigest("#{target_a}\0#{target_b}"),
         artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
-        evidence: { left_smt: left.smt, right_smt: right.smt, lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], z3: z3[:detail] },
+        evidence: { left_smt: left.smt, right_smt: right.smt, lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: z3[:detail] },
         counterexample: counterexample, reason_codes: status == 'UNKNOWN' ? ['EQUIVALENCE_UNKNOWN'] : []
       }
       { schema: 3, target: [target_a, target_b], obligations: [obligation], status: status, errors: [], independent_checker: false, complete: false,

@@ -27,6 +27,9 @@ module RubyVow
         declared = normalize_effects(declared_effects)
         return unknown("DECLARED_EFFECTS_INVALID", "declared effects must contain arrays", Digest::SHA256.hexdigest(source)) unless declared
         external = external_effects.to_h { |key, value| [key.to_s, normalize_effects(value)] }
+        contract_index = index_contracts(external_effects)
+        assumptions = {}
+        contract_errors = []
 
         actual = empty_effects
         resolved_calls = []
@@ -47,10 +50,28 @@ module RubyVow
               resolved_calls << { "call" => label, "target" => internal[:target], "visibility" => internal[:visibility], "chain" => chain + [internal[:target]] }
               walk.call(internal, chain + [internal[:target]])
             else
-              contract = external[label]
-              unless contract
+              raw_contract = external_effects[label] || external_effects[label.to_sym]
+              unless raw_contract
                 unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "unregistered external or unresolved dispatch" }
                 next
+              end
+              if contract_record?(raw_contract)
+                contract_id = raw_contract["id"] || raw_contract[:id]
+                closure = contract_closure(contract_id, contract_index)
+                if closure[:error]
+                  contract_errors << { "contract_id" => contract_id, "chain" => chain + [label], "reason" => closure[:error] }
+                  unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => closure[:error] }
+                  next
+                end
+                closure[:contracts].each { |entry| assumptions[entry["id"]] ||= entry }
+                contract = normalize_effects(raw_contract["effects"] || raw_contract[:effects])
+                unless contract
+                  contract_errors << { "contract_id" => contract_id, "chain" => chain + [label], "reason" => "invalid external effect contract" }
+                  unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "invalid external effect contract" }
+                  next
+                end
+              else
+                contract = external[label]
               end
               if contract.nil?
                 unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "invalid external effect contract" }
@@ -61,7 +82,9 @@ module RubyVow
                 next unless EFFECT_KEYS.include?(key) && values.is_a?(Array)
                 values.each { |value| chains["#{key}:#{value}"] ||= chain + [label] }
               end
-              resolved_calls << { "call" => label, "target" => label, "kind" => "external_contract", "chain" => chain + [label] }
+              call_result = { "call" => label, "target" => label, "kind" => "external_contract", "chain" => chain + [label] }
+              call_result["contract_id"] = raw_contract["id"] || raw_contract[:id] if contract_record?(raw_contract)
+              resolved_calls << call_result
             end
           end
         end
@@ -82,6 +105,8 @@ module RubyVow
           "declared_effects" => declared, "observed_effects" => actual,
           "excess_effects" => extra, "resolved_calls" => resolved_calls,
           "unresolved_calls" => unresolved_calls, "effect_chains" => chains,
+          "assumption_closure" => assumptions.values.sort_by { |item| item["id"] },
+          "contract_errors" => contract_errors,
           "trust_boundary" => ["Prism AST and this call resolver", "supplied external effect contracts"],
           "reason_codes" => (extra.any? ? ["EFFECT_EXCESS"] : []) + (unresolved_calls.empty? ? [] : ["UNRESOLVED_DISPATCH"]) }
       rescue StandardError => error
@@ -165,6 +190,57 @@ module RubyVow
         effects
       end
       private_class_method :normalize_effects
+
+      def contract_record?(value)
+        value.is_a?(Hash) && (value.key?("id") || value.key?(:id)) && (value.key?("effects") || value.key?(:effects))
+      end
+      private_class_method :contract_record?
+
+      def index_contracts(external_effects)
+        external_effects.each_with_object({}) do |(key, value), index|
+          next unless contract_record?(value)
+          id = value["id"] || value[:id]
+          index[id.to_s] = value if id.is_a?(String) && !id.empty?
+          index[key.to_s] ||= value
+        end
+      end
+      private_class_method :index_contracts
+
+      def contract_closure(root_id, index)
+        return { error: "trusted contract id is missing" } unless root_id.is_a?(String) && !root_id.empty?
+        found = {}
+        active = {}
+        visit = lambda do |id|
+          return "contract dependency cycle" if active[id]
+          return nil if found.key?(id)
+          record = index[id]
+          return "missing transitive contract dependency: #{id}" unless record
+          approved = record["approved"].nil? ? record[:approved] : record["approved"]
+          revoked = record["revoked"].nil? ? record[:revoked] : record["revoked"]
+          return "contract is not approved: #{id}" unless approved == true
+          return "contract has been revoked: #{id}" if revoked == true
+          dependencies = record["dependencies"] || record[:dependencies] || []
+          return "contract dependencies must be an array: #{id}" unless dependencies.is_a?(Array)
+          active[id] = true
+          dependency_ids = dependencies.map { |dependency| contract_record?(dependency) ? (dependency["id"] || dependency[:id]) : dependency }
+          return "invalid contract dependency id: #{id}" unless dependency_ids.all? { |dep| dep.is_a?(String) && !dep.empty? }
+          dependency_ids.sort.each do |dependency_id|
+            error = visit.call(dependency_id)
+            return error if error
+          end
+          active.delete(id)
+          effects = normalize_effects(record["effects"] || record[:effects])
+          return "invalid external effect contract: #{id}" unless effects
+          digest_payload = { "id" => id, "effects" => effects, "dependencies" => dependency_ids.sort,
+                             "approved" => approved, "revoked" => revoked }
+          found[id] = { "id" => id, "digest" => Digest::SHA256.hexdigest(JSON.generate(digest_payload)),
+                        "dependency_ids" => dependency_ids.sort }
+          nil
+        end
+        error = visit.call(root_id)
+        error ? { error: error } : { contracts: found.values }
+      end
+      private_class_method :contract_closure
 
       def empty_effects
         { "needs" => [], "reads" => [], "writes" => [], "fails" => [], "unknown" => false }

@@ -1,4 +1,5 @@
 /artifacts/
+/.rubyvow/
 /*.gem
 /work/gem-home*/
 /test/conformance/*.evidence.json

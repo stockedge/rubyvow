@@ -2,6 +2,9 @@
 
 require "digest"
 require "prism"
+require_relative "core"
+require_relative "ir/expression"
+require_relative "verification/lean"
 
 module RubyVow
   module EvidenceChecker
@@ -17,6 +20,8 @@ module RubyVow
       # parser extensions. Prism's recovered tree is used for target discovery;
       # the producer still reports parse diagnostics separately.
       found = []
+      contracts = []
+      bodies = {}
       visit = lambda do |node, namespace|
         return unless node.respond_to?(:type)
         if node.type == :class_node
@@ -31,11 +36,24 @@ module RubyVow
             receiver = def_node.receiver ? slice(source, def_node.receiver.location) : nil
             sep = receiver ? "." : "#"
             target = [namespace.empty? ? nil : namespace, sep, def_node.name].compact.join
+            wrapper = def_node.body.respond_to?(:body) ? Array(def_node.body.body).find { |child| child.type == :lambda_node } : nil
+            lambda_body = wrapper&.body
+            statements = lambda_body.respond_to?(:body) ? lambda_body.body : []
+            method_body_node = Array(statements).reverse.find do |stmt|
+              !(stmt.type == :call_node && %i[pure requires ensures].include?(stmt.name))
+            end
+            bodies[target] = method_body_node ? slice(source, method_body_node.location) : nil
             claims = []
+            preconditions = []
             walk = lambda do |child|
               return unless child.respond_to?(:type)
-              if child.type == :call_node && child.name == :ensures
-                claims << slice(source, child.arguments.location)
+              if child.type == :call_node && %i[requires ensures].include?(child.name)
+                clause = slice(source, child.arguments.location)
+                if child.name == :ensures
+                  claims << clause
+                else
+                  preconditions << clause
+                end
               else
                 child.compact_child_nodes.each { |c| walk.call(c) } if child.respond_to?(:compact_child_nodes)
               end
@@ -44,13 +62,15 @@ module RubyVow
             claims.each_with_index do |claim, i|
               found << { "target" => target, "id" => "#{target}:ensures:#{i + 1}", "claim" => claim }
             end
+            preconditions.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "requires", "ordinal" => i + 1, "claim" => claim } }
+            claims.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "ensures", "ordinal" => i + 1, "claim" => claim } }
             return
           end
         end
         node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
       end
       result.value.compact_child_nodes.each { |node| visit.call(node, "") }
-      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found }
+      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies }
     end
 
     def verify(path, report)
@@ -61,6 +81,15 @@ module RubyVow
       targets = Array(report["target"]).map(&:to_s)
       errors << "TARGET_SET_MISMATCH" unless targets.sort == expected_targets.sort
       errors << "SOURCE_DIGEST_MISMATCH" unless report["policy_digest"] == expected[:digest]
+      errors << "CHECKER_DIGEST_MISMATCH" if report.key?("checker_digest") && report["checker_digest"] != RubyVow::Core.checker_digest
+      errors << "ENVIRONMENT_DIGEST_MISMATCH" if report.key?("environment_digest") && report["environment_digest"] != RubyVow::Core.environment_digest
+      if report.key?("input_manifest")
+        manifest = report["input_manifest"]
+        expected_path = File.expand_path(path)
+        good = manifest.is_a?(Array) && manifest.length == 1 && manifest.first.is_a?(Hash) &&
+          File.expand_path(manifest.first["path"].to_s) == expected_path && manifest.first["digest"] == expected[:digest]
+        errors << "INPUT_MANIFEST_MISMATCH" unless good
+      end
       obligations = report["obligations"]
       unless obligations.is_a?(Array)
         errors << "OBLIGATIONS_MISSING"
@@ -77,6 +106,27 @@ module RubyVow
         declared_claim = o["claim"].to_s.split(" -> ", 2).last.to_s
         errors << "CLAIM_MISMATCH:#{want['id']}" unless declared_claim == want["claim"]
         errors << "OBLIGATION_SOURCE_MISMATCH:#{want['id']}" unless o["source_digest"] == expected[:digest]
+        if o["status"] == "PROVED"
+          evidence = o["evidence"]
+          unless evidence.is_a?(Hash) && evidence["lean_source"].is_a?(String) && o["artifact_digest"] == Digest::SHA256.hexdigest(evidence["lean_source"])
+            errors << "PROOF_ARTIFACT_MISSING_OR_TAMPERED:#{want['id']}"
+            next
+          end
+          ordinal = want["id"].split(":ensures:", 2).last.to_i
+          body = expected[:bodies][want["target"]]
+          begin
+            formula = IR::Expression.new(want["claim"].gsub(/\bresult\b/, "(#{body})")).lean
+            theorem_line = evidence["lean_source"].lines.find { |line| line.include?("theorem rubyvow_post_#{ordinal} ") }
+            unless theorem_line && theorem_line.include?(": #{formula} := by")
+              errors << "PROOF_CLAIM_MISMATCH:#{want['id']}"
+              next
+            end
+            proof_check = Verification::Lean.new.check(evidence["lean_source"])
+            errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless proof_check[:valid]
+          rescue StandardError
+            errors << "PROOF_MODEL_UNSUPPORTED:#{want['id']}"
+          end
+        end
       end
       expected_keys = report["expected_keys"]
       errors << "EXPECTED_KEYS_MISMATCH" unless expected_keys.is_a?(Array) && expected_keys.map(&:to_s).sort == expected_ids.sort
@@ -86,7 +136,7 @@ module RubyVow
       errors << "CHECKED_KEYS_MISMATCH" unless checked_keys.is_a?(Array) && checked_keys.map(&:to_s).sort == derived_checked
       { valid: errors.empty?, expected_targets: expected_targets, expected_obligations: expected[:obligations], errors: errors }
     rescue StandardError => e
-      { valid: false, expected_targets: [], expected_obligations: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
+      { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
     end
 
     def slice(source, location)
