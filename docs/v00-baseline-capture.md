@@ -12,14 +12,18 @@ Use the selected portable CRuby and the pinned read-only RubyLemma checkout:
 ```powershell
 $env:RUBYLEMMA_ROOT = 'C:/path/to/clean/rubylemma'
 $env:RUBYVOW_RUBY = 'C:/Ruby34-x64/bin/ruby.exe'
+$env:RUBYVOW_Z3 = 'C:/path/to/locked/z3.exe'
+$env:RUBYVOW_LEAN = 'C:/path/to/locked/lean.exe'
 C:/Ruby34-x64/bin/ruby.exe work/capture-v00-baseline.rb `
-  --output work/evidence/v00-baseline-candidate.json
+  --output artifacts/v00-baseline-candidate.json
 ```
 
 The command runs only the locked local app fixture and, if the pinned clean
-RubyLemma checkout is supplied, RubyLemma's spec-only demo and CEGIS against
-its `admin_policy` fixture. It uses argv-based subprocesses, a timeout, and
-temporary copies for app execution. It does not install gems, update a
+RubyLemma checkout is supplied, RubyLemma's spec-only demo, CEGIS controls,
+and neutral Rails integration test. Upstream runs use a selected set of
+tracked files copied into a disposable checkout; the integration test creates
+its SQLite database inside its own temporary app. It uses argv-based
+subprocesses and a timeout. It does not install gems, update the pinned
 checkout, connect to a database outside the temporary app, or change plan
 state. A missing upstream checkout is `UNVERIFIED` and produces exit 3.
 
@@ -45,6 +49,9 @@ state. A missing upstream checkout is `UNVERIFIED` and produces exit 3.
 - RubyLemma experiment stdout, stderr, argv, exit codes, and timeout outcomes
   are retained. Successful process exits remain unreviewed observations; they
   do not approve a candidate rule.
+- The upstream neutral Rails integration test records its own Minitest counts
+  and asserts request statuses, persisted SQLite state, replay behavior, and
+  audit events. It runs from the disposable tracked-file copy.
 
 ## Current local run
 
@@ -66,11 +73,22 @@ converged to `admin and active`, and the raising implementation returned
 temporary copy of tracked upstream files; the pinned checkout remained clean.
 The observations remain candidate-only and unapproved.
 
-The local test suite passed 7 runs and 33 assertions with no failures, errors,
-or skips. The capture candidate is written to ignored
-`artifacts/v00-baseline-candidate.json`; its machine-recorded SHA-256 and
-experiment outcomes belong to that local report. It records exact source and
-lock bindings and always has `approved=false` and `plan_state_effect=NONE`.
+The local test suite passed 11 runs and 57 assertions with no failures, errors,
+or skips. Full `bin/bootstrap --profile full --format json` returned READY with
+exit 0. The upstream neutral Rails integration test passed 1 run and 19
+assertions with no failures, errors, or skips. The capture candidate is written
+to ignored `artifacts/v00-baseline-candidate.json`. The report does not include
+its own digest; calculate that externally with
+`(Get-FileHash -Algorithm SHA256 artifacts/v00-baseline-candidate.json).Hash.ToLower()`.
+The independent rerun matched all seven canonical-LF source-binding digests.
+The report records exact source and lock bindings and has `approved=false` and
+`plan_state_effect=NONE`. The report includes the test command, parsed
+run/assertion/failure/error/skip counts, process exit code, full-profile
+bootstrap command/report, and plan and ledger raw digests. It also records
+canonical LF digests for line-ending-portable lock comparisons. Here the raw
+lock digests differ from LF checkouts, while the canonical digests match:
+bootstrap `f007192451ea6aaaf098a9be7e26f3ce4e4516a9cc4adf7f44bd734e4e7c95c5`,
+upstream `d064b079896db003636e1d12fdeb3c23d4a6e52c43c7f5c279cdeb6c8258b552`.
 Even a complete capture remains `CAPTURED_UNREVIEWED`; V00 stays TODO until an
 independent review and plan evidence replay are recorded.
 

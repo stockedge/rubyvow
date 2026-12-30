@@ -34,10 +34,13 @@ module RubyVowV00Baseline
       "bootstrap_lock_sha256" => Digest::SHA256.file(bootstrap_lock_path).hexdigest,
       "ruby_executable" => ruby_exe,
       "source_bindings" => source_bindings(root, lock_path, bootstrap_lock_path),
+      "plan_binding" => plan_binding(root),
       "upstream" => verify_upstream(upstream_root, upstream_lock),
       "runtime_matrix" => runtime_matrix(root, ruby_exe, bootstrap_lock, timeout_seconds),
       "fail_closed_controls" => fail_closed_controls,
-      "unchanged_app_baseline" => rails_baseline(root, ruby_exe, timeout_seconds)
+      "unchanged_app_baseline" => rails_baseline(root, ruby_exe, timeout_seconds),
+      "test_execution" => run_test_suite(root, ruby_exe, timeout_seconds),
+      "bootstrap_replay" => run_full_bootstrap(root, ruby_exe, upstream_root, timeout_seconds)
     }
     report["upstream_experiments"] = run_upstream_experiments(upstream_root, ruby_exe, upstream_lock, timeout_seconds)
     report["status"] = capture_complete?(report) ? "CAPTURED_UNREVIEWED" : "INCOMPLETE_CAPTURE"
@@ -198,7 +201,8 @@ module RubyVowV00Baseline
     root = upstream.fetch("path")
     Dir.mktmpdir("rubyvow-v00-rubylemma-") do |temporary|
       disposable = File.join(temporary, "checkout")
-      copy_tracked_checkout(root, disposable)
+      copy = copy_tracked_checkout(root, disposable)
+      FileUtils.mkdir_p(File.join(disposable, "rails_formal", "evidence"))
       isolated_env = { "RUBYLEMMA_ROOT" => nil }
       demo = run([ruby_exe, File.join(disposable, "tools", "run_spec_only_demo.rb")], env: isolated_env, chdir: disposable,
         timeout_seconds: timeout_seconds)
@@ -237,9 +241,21 @@ module RubyVowV00Baseline
         end
         result
       end
-      { "status" => demo["observation_status"] == "MATCHED_EXPECTATION" && controls.all? { |item| item["observation_status"] == "MATCHED_EXPECTATION" } ? "OBSERVED" : "INCOMPLETE",
-        "disposable_copy" => true, "copy_file_count" => Dir[File.join(disposable, "**", "*")].count { |path| File.file?(path) },
-        "demo" => demo, "cegis_controls" => controls }
+      neutral_path = File.join(disposable, "test", "neutral_rails_real_integration_test.rb")
+      neutral_env = isolated_env.merge("PATH" => [File.dirname(ruby_exe), ENV.fetch("PATH", "")].reject(&:empty?).join(File::PATH_SEPARATOR),
+        "BUNDLE_GEMFILE" => nil, "ML50_RAILS_REPORT" => nil)
+      neutral = run([ruby_exe, neutral_path], env: neutral_env, chdir: disposable, timeout_seconds: timeout_seconds)
+      neutral["test_counts"] = parse_test_counts(neutral.fetch("stdout"))
+      neutral["observation_status"] = neutral.fetch("status") == 0 && neutral.fetch("test_counts").then do |counts|
+        counts && counts.fetch("runs").positive? && counts.fetch("assertions").positive? &&
+          counts.fetch("failures").zero? && counts.fetch("errors").zero? && counts.fetch("skips").zero?
+      end ? "VERIFIED" : "MISMATCH"
+      { "status" => demo["observation_status"] == "MATCHED_EXPECTATION" &&
+          controls.all? { |item| item["observation_status"] == "MATCHED_EXPECTATION" } &&
+          neutral["observation_status"] == "VERIFIED" ? "OBSERVED" : "INCOMPLETE",
+        "disposable_copy" => true, "copy_file_count" => copy.fetch("file_count"),
+        "copy_manifest_sha256" => copy.fetch("manifest_sha256"),
+        "demo" => demo, "cegis_controls" => controls, "neutral_rails_integration" => neutral }
     end
   rescue StandardError => error
     { "status" => "INCOMPLETE", "reason" => "#{error.class}: #{error.message}", "experiments" => [] }
@@ -249,11 +265,11 @@ module RubyVowV00Baseline
     FileUtils.mkdir_p(destination)
     stdout, stderr, status = Open3.capture3("git", "-C", source, "ls-files", "-z")
     raise "cannot enumerate pinned checkout files: #{stderr}" unless status.success?
-    files = stdout.split("\0").reject(&:empty?)
+    files = stdout.split("\0").reject(&:empty?).select { |path| required_upstream_path?(path) }
     raise "pinned checkout has no tracked files" if files.empty?
     root = File.realpath(source)
     target = File.realpath(destination)
-    files.each do |relative_path|
+    manifest = files.sort.map do |relative_path|
       relative_path = relative_path.tr("/", File::SEPARATOR)
       raise "unsafe tracked path" if Pathname.new(relative_path).absolute? || relative_path.split(File::SEPARATOR).include?("..")
       original = File.join(root, relative_path)
@@ -264,8 +280,19 @@ module RubyVowV00Baseline
       raise "copy target escapes temporary checkout" unless output.start_with?(target + File::SEPARATOR)
       FileUtils.mkdir_p(File.dirname(output))
       FileUtils.copy_file(original, output)
+      { "path" => relative_path.tr("\\", "/"), "sha256" => Digest::SHA256.file(original).hexdigest }
     end
-    files.length
+    manifest.compact!
+    { "file_count" => manifest.length,
+      "manifest_sha256" => Digest::SHA256.hexdigest(JSON.generate(manifest)) }
+  end
+
+  def required_upstream_path?(path)
+    path == "tools/run_spec_only_demo.rb" || path == "tools/version_space_cegis.rb" || path.start_with?("lib/") ||
+      path == "test/neutral_rails_real_integration_test.rb" ||
+      path.start_with?("test/fixtures/version_space/") ||
+      path.start_with?("test/fixtures/rails_demo/neutral_rails_consumer/") ||
+      path == "test/fixtures/rspec_expectation_extractor/amount_approval_rule.rb"
   end
 
   def capture_complete?(report)
@@ -273,14 +300,76 @@ module RubyVowV00Baseline
       report.dig("runtime_matrix", "status") == "VERIFIED" &&
       report.dig("fail_closed_controls", "status") == "VERIFIED" &&
       report.dig("unchanged_app_baseline", "status") == "VERIFIED" &&
+      report.dig("test_execution", "status_label") == "VERIFIED" &&
+      report.dig("bootstrap_replay", "status") == "READY" &&
       report.dig("upstream_experiments", "status") == "OBSERVED"
+  end
+
+  def run_test_suite(root, ruby_exe, timeout_seconds)
+    test_path = File.join(root, "test", "v00_baseline_capture_test.rb")
+    env = { "PATH" => [File.dirname(ruby_exe), ENV.fetch("PATH", "")].reject(&:empty?).join(File::PATH_SEPARATOR),
+      "BUNDLE_GEMFILE" => nil, "RUBYLEMMA_ROOT" => nil, "ML50_RAILS_REPORT" => nil }
+    command = [ruby_exe, "-I", File.join(root, "lib"), test_path]
+    result = run(command, env: env, chdir: root, timeout_seconds: timeout_seconds)
+    counts = parse_test_counts(result.fetch("stdout"))
+    valid = result.fetch("status") == 0 && counts && counts.fetch("runs").positive? &&
+      counts.fetch("failures").zero? && counts.fetch("errors").zero? && counts.fetch("skips").zero?
+    result.merge("status_label" => valid ? "VERIFIED" : "FAILED", "test_counts" => counts,
+      "replay_command" => command)
+  end
+
+  def run_full_bootstrap(root, ruby_exe, upstream_root, timeout_seconds)
+    command = [ruby_exe, File.join(root, "bin", "bootstrap"), "--profile", "full", "--format", "json"]
+    env = { "PATH" => [File.dirname(ruby_exe), ENV.fetch("PATH", "")].reject(&:empty?).join(File::PATH_SEPARATOR),
+      "RUBYVOW_RUBY" => ruby_exe, "RUBYLEMMA_ROOT" => upstream_root,
+      "RUBYVOW_Z3" => ENV["RUBYVOW_Z3"], "RUBYVOW_LEAN" => ENV["RUBYVOW_LEAN"] }
+    result = run(command, env: env, chdir: root, timeout_seconds: timeout_seconds)
+    parsed = JSON.parse(result.fetch("stdout"))
+    { "status" => result.fetch("status") == 0 && parsed["status"] == "READY" ? "READY" : "INCOMPLETE",
+      "command" => command, "exit_code" => result.fetch("status"), "report" => parsed,
+      "stderr" => result.fetch("stderr") }
+  rescue JSON::ParserError => error
+    { "status" => "INCOMPLETE", "command" => command, "exit_code" => result && result["status"],
+      "parse_error" => error.message, "stdout" => result && result["stdout"], "stderr" => result && result["stderr"] }
+  end
+
+  def parse_test_counts(output)
+    match = output.to_s.scan(/^\s*(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?\s*$/).last
+    return unless match
+    %w[runs assertions failures errors skips].zip(match.map(&:to_i)).to_h
+  end
+
+  def plan_binding(root)
+    plan_path = File.join(root, "work", "plan.json")
+    ledger_path = File.join(root, "WORK_LEDGER.md")
+    plan = JSON.parse(File.read(plan_path))
+    item = plan.fetch("items").find { |candidate| candidate.fetch("id") == "V00" }
+    raise "V00 plan item is missing" unless item
+    { "plan_path" => "work/plan.json", "plan_sha256" => Digest::SHA256.file(plan_path).hexdigest,
+      "ledger_path" => "WORK_LEDGER.md", "ledger_sha256" => Digest::SHA256.file(ledger_path).hexdigest,
+      "item_id" => "V00", "state" => item.fetch("state"),
+      "evidence_is_empty" => item["evidence"].nil?, "plan_state_effect" => "NONE" }
   end
 
   def write_report(report, path, root: File.expand_path("..", __dir__))
     root = File.realpath(root)
     destination = File.expand_path(path, root)
     raise ArgumentError, "output path must stay inside repository" unless destination.start_with?(root + File::SEPARATOR)
-    FileUtils.mkdir_p(File.dirname(destination))
+    parent = File.dirname(destination)
+    relative_parent = parent == root ? "" : parent.delete_prefix(root + File::SEPARATOR)
+    cursor = root
+    relative_parent.split(File::SEPARATOR).reject(&:empty?).each do |component|
+      cursor = File.join(cursor, component)
+      raise ArgumentError, "output directory cannot traverse symlinks" if File.symlink?(cursor)
+      if File.exist?(cursor)
+        raise ArgumentError, "output parent is not a directory" unless File.directory?(cursor)
+      else
+        Dir.mkdir(cursor)
+      end
+    end
+    real_parent = File.realpath(parent)
+    raise ArgumentError, "output directory resolves outside repository" unless real_parent == root || real_parent.start_with?(root + File::SEPARATOR)
+    raise ArgumentError, "output file cannot be a symlink" if File.symlink?(destination)
     File.binwrite(destination, JSON.pretty_generate(report) + "\n")
     destination
   end
@@ -304,10 +393,18 @@ module RubyVowV00Baseline
 
   def source_bindings(root, upstream_lock_path, bootstrap_lock_path)
     paths = [__FILE__, File.join(root, "test", "v00_baseline_capture_test.rb"), upstream_lock_path,
-      bootstrap_lock_path, File.join(root, "test", "fixtures", "t12_rails_policy", "Gemfile.lock")]
+      bootstrap_lock_path, File.join(root, "WORK_LEDGER.md"), File.join(root, "work", "plan.json"),
+      File.join(root, "test", "fixtures", "t12_rails_policy", "Gemfile.lock")]
     paths.select { |path| File.file?(path) }.map do |path|
-      { "source_path" => relative(path, root), "sha256" => Digest::SHA256.file(path).hexdigest }
+      { "source_path" => relative(path, root), "sha256" => Digest::SHA256.file(path).hexdigest,
+        "canonical_lf_sha256" => canonical_lf_sha256(path) }
     end.sort_by { |entry| entry.fetch("source_path") }
+  end
+
+  def canonical_lf_sha256(path)
+    text = File.binread(path).force_encoding(Encoding::UTF_8)
+    return unless text.valid_encoding?
+    Digest::SHA256.hexdigest(text.gsub(/\r\n?/, "\n"))
   end
 
   def file_manifest(path)
