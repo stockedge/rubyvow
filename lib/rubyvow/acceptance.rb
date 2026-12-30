@@ -6,6 +6,7 @@ require "digest"
 require "fileutils"
 require "open3"
 require "securerandom"
+require "rubygems/package"
 require_relative "consumers"
 
 module RubyVow
@@ -248,7 +249,10 @@ module RubyVow
         artifact_path = File.join(artifact_dir, package.fetch("artifact"))
         suffix = package.fetch("platform") == "ruby" ? "" : "-#{package.fetch('platform')}"
         gem_dir = File.join(gem_home, "gems", "#{package.fetch('name')}-#{package.fetch('version')}#{suffix}")
-        File.file?(artifact_path) && Digest::SHA256.file(artifact_path).hexdigest == package.fetch("sha256") && File.directory?(gem_dir)
+        next false unless File.file?(artifact_path) && Digest::SHA256.file(artifact_path).hexdigest == package.fetch("sha256") && File.directory?(gem_dir)
+        specification = Gem::Package.new(artifact_path).spec
+        specification.name == package.fetch("name") && specification.version.to_s == package.fetch("version") &&
+          specification.platform.to_s == package.fetch("platform")
       end
     rescue StandardError
       false

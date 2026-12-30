@@ -487,3 +487,206 @@ theorem accepted_post_soundness
   unfold accepts at haccepted
   rw [eval_preserved, erased_preserved]
   exact haccepted
+
+namespace RubyVow.Soundness
+
+structure Policy where
+  requiredTargets : List String
+  requiresTotal : Bool
+
+inductive Contract where
+  | withdraw
+deriving Repr, DecidableEq
+
+def observationsK (functions : StaticCall) (environment : Environment) (source : KExpr) : List Outcome :=
+  [evalK functions environment source]
+
+def observationsIR (functions : StaticCall) (environment : Environment) (body : IRExpr) : List Outcome :=
+  [evalIR functions environment body]
+
+def terminates (functions : StaticCall) (environment : Environment) (body : IRExpr) : Prop :=
+  ∃ outcome, evalIR functions environment body = outcome
+
+def intAt (environment : Environment) (name : String) : Int :=
+  match lookup environment name with
+  | some (.integer value) => value
+  | _ => 0
+
+def admitted (environment : Environment) : Prop :=
+  ∃ balance amount : Int,
+    lookup environment "balance" = some (.integer balance) ∧
+    lookup environment "amount" = some (.integer amount)
+
+def pre (contract : Contract) (environment : Environment) : Prop :=
+  match contract with
+  | .withdraw =>
+      intAt environment "balance" >= 0 ∧
+      intAt environment "amount" > 0 ∧
+      intAt environment "amount" ≤ intAt environment "balance"
+
+def allowed (contract : Contract) (environment : Environment) (outcome : Outcome) : Prop :=
+  match contract, outcome with
+  | .withdraw, .normal (.integer result) =>
+      result = intAt environment "balance" - intAt environment "amount" ∧ result >= 0
+  | _, _ => False
+
+def withdrawSource : KExpr :=
+  .subtract (.variable "balance") (.variable "amount")
+
+def withdrawBody : IRExpr := lower withdrawSource
+
+def withdrawFunctions : StaticCall := fun _ _ => .invalid
+
+def withdrawPolicy : Policy := {
+  requiredTargets := ["Account.withdraw"]
+  requiresTotal := true
+}
+
+def withdrawContract : Contract := .withdraw
+
+structure Evidence where
+  targetKeys : List String
+deriving Repr, DecidableEq
+
+def covers (policy : Policy) (evidence : Evidence) : Prop :=
+  evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ []
+
+def accept (policy : Policy) (source : KExpr) (contract : Contract) (body : IRExpr) (evidence : Evidence) : Bool :=
+  decide (policy.requiredTargets = ["Account.withdraw"] ∧
+    policy.requiresTotal = true ∧
+    source = withdrawSource ∧
+    contract = .withdraw ∧
+    body = withdrawBody ∧
+    evidence.targetKeys = policy.requiredTargets ∧
+    policy.requiredTargets.Nodup)
+
+theorem accept_sound
+    (functions : StaticCall) (policy : Policy) (source : KExpr) (contract : Contract) (body : IRExpr)
+    (evidence : Evidence)
+    (haccepted : accept policy source contract body evidence = true) :
+    covers policy evidence ∧
+    (∃ environment, admitted environment ∧ pre contract environment) ∧
+    (∀ environment, admitted environment → pre contract environment →
+      (observationsK functions environment source = observationsIR functions environment body ∧
+       (∀ outcome, outcome ∈ observationsIR functions environment body → allowed contract environment outcome) ∧
+       (policy.requiresTotal = true → terminates functions environment body))) := by
+  have hcheck : policy.requiredTargets = ["Account.withdraw"] ∧ policy.requiresTotal = true ∧
+      source = withdrawSource ∧ contract = .withdraw ∧ body = withdrawBody ∧
+      evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup := of_decide_eq_true haccepted
+  rcases hcheck with ⟨htarget, htotal, hsource, hcontract, hbody, hkeys, hnodup⟩
+  have hcoverage : covers policy evidence := by
+    refine ⟨hkeys, hnodup, ?_⟩
+    rw [htarget]
+    simp
+  constructor
+  · exact hcoverage
+  constructor
+  · refine ⟨[("balance", .integer 2), ("amount", .integer 1)], ?_, ?_⟩
+    · exact ⟨2, 1, rfl, rfl⟩
+    · simp [pre, intAt, lookup]
+  · intro environment hadmitted hpre
+    constructor
+    · rw [hsource, hbody]
+      simpa [observationsK, observationsIR, withdrawBody] using
+        (eval_preserved functions environment withdrawSource)
+    constructor
+    · intro outcome observed
+      rw [hbody] at observed
+      rw [hcontract] at hpre ⊢
+      have houtcome : outcome = evalIR functions environment withdrawBody := List.mem_singleton.mp observed
+      subst outcome
+      rcases hadmitted with ⟨balance, amount, hbalance, hamount⟩
+      rcases hpre with ⟨hnonnegative, hpositive, hbounded⟩
+      simp [intAt, hbalance, hamount] at hnonnegative hpositive hbounded
+      simp [allowed, withdrawBody, withdrawSource, lower, evalIR, intAt, hbalance, hamount]
+      omega
+    · intro _
+      exact ⟨evalIR functions environment body, rfl⟩
+
+-- Full-K certificate boundary. Unlike the minimal withdraw checker above,
+-- this interface accepts any K constructor. The executable guard checks exact
+-- target coverage and exact `lower` output identity; Lean then checks the
+-- certificate terms against the concrete policy, source AST, contract, and
+-- output AST types below.
+structure FullKPolicy where
+  requiredTargets : List String
+  admitted : Environment → Prop
+  requiresTotal : Bool
+
+structure FullKContract where
+  pre : Environment → Prop
+  allowed : Environment → Outcome → Prop
+
+structure FullKCertificate (functions : StaticCall) (policy : FullKPolicy)
+    (source : KExpr) (contract : FullKContract) (body : IRExpr) where
+  targetKeys : List String
+  contractAllowed : ∀ environment, policy.admitted environment → contract.pre environment →
+    ∀ outcome, outcome ∈ observationsIR functions environment body → contract.allowed environment outcome
+  nonVacuous : ∃ environment, policy.admitted environment ∧ contract.pre environment
+  totality : ∀ environment, policy.admitted environment → contract.pre environment →
+    terminates functions environment body
+
+def fullKCovers {functions : StaticCall} {source : KExpr} {contract : FullKContract} {body : IRExpr}
+    (policy : FullKPolicy) (certificate : FullKCertificate functions policy source contract body) : Prop :=
+  certificate.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ []
+
+def fullKAccept {functions : StaticCall} (policy : FullKPolicy) (source : KExpr)
+    (contract : FullKContract) (body : IRExpr)
+    (certificate : FullKCertificate functions policy source contract body) : Bool :=
+  decide (certificate.targetKeys = policy.requiredTargets ∧
+    policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source)
+
+theorem fullK_accept_sound
+    (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
+    (contract : FullKContract) (body : IRExpr)
+    (certificate : FullKCertificate functions policy source contract body)
+    (haccepted : fullKAccept policy source contract body certificate = true) :
+    fullKCovers policy certificate ∧
+    (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
+    (∀ environment, policy.admitted environment → contract.pre environment →
+      (observationsK functions environment source = observationsIR functions environment body ∧
+       (∀ outcome, outcome ∈ observationsIR functions environment body → contract.allowed environment outcome) ∧
+       (policy.requiresTotal = true → terminates functions environment body))) := by
+  have hcheck : certificate.targetKeys = policy.requiredTargets ∧
+      policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source :=
+    of_decide_eq_true haccepted
+  rcases hcheck with ⟨hkeys, hnodup, hnonempty, hbody⟩
+  constructor
+  · exact ⟨hkeys, hnodup, hnonempty⟩
+  constructor
+  · exact certificate.nonVacuous
+  · intro environment hadmitted hpre
+    constructor
+    · rw [hbody]
+      simpa [observationsK, observationsIR] using (eval_preserved functions environment source)
+    constructor
+    · intro outcome observed
+      exact certificate.contractAllowed environment hadmitted hpre outcome observed
+    · intro _
+      exact certificate.totality environment hadmitted hpre
+
+def withdrawPositiveEnvironment : Environment :=
+  [("balance", .integer 2), ("amount", .integer 1)]
+
+def withdrawPositiveEvidence : Evidence := { targetKeys := ["Account.withdraw"] }
+
+theorem withdraw_positive_accepted :
+    accept withdrawPolicy withdrawSource withdrawContract withdrawBody withdrawPositiveEvidence = true := by
+  rfl
+
+theorem withdraw_positive_is_sound :
+    covers withdrawPolicy withdrawPositiveEvidence ∧
+    (∃ environment, admitted environment ∧ pre withdrawContract environment) ∧
+    (∀ environment, admitted environment → pre withdrawContract environment →
+      ∀ outcome, outcome ∈ observationsIR withdrawFunctions environment withdrawBody →
+        allowed withdrawContract environment outcome) := by
+  have h := accept_sound withdrawFunctions withdrawPolicy withdrawSource withdrawContract withdrawBody
+    withdrawPositiveEvidence withdraw_positive_accepted
+  constructor
+  · exact h.1
+  constructor
+  · exact h.2.1
+  · intro environment hadmitted hpre outcome houtcome
+    exact (h.2.2 environment hadmitted hpre).2.1 outcome houtcome
+
+end RubyVow.Soundness

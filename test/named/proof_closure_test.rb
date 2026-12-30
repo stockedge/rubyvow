@@ -42,15 +42,26 @@ class NamedProofClosureTest < Minitest::Test
   end
 
   def test_candidate_or_fabricated_proved_report_cannot_cross_protected_boundary
+    source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
+    source_digest = Digest::SHA256.file(source).hexdigest
+    obligation_id = 'ProofClosure.case:ensures'
+    obligation = { 'id' => obligation_id, 'claim' => 'result = result',
+      'dependency_ids' => [], 'assumptions' => [], 'artifact_digest' => 'd' * 64,
+      'evidence' => { 'used_axioms' => [], 'approved_axiom_types' => {} } }
     report = {
       "schema" => 3, "run_id" => "scratch-run", "target" => ["ProofClosure.case"],
       "status" => "SMT_VALID", "complete" => false, "independent_checker" => false,
-      "replay_result" => "not_applicable", "input_manifest" => [], "expected_keys" => [], "checked_keys" => [],
-      "goal_digest" => "a" * 64, "checker_digest" => "b" * 64, "environment_digest" => "c" * 64,
-      "proof_ref" => [], "tcb" => ["Lean"], "obligations" => []
+      "replay_result" => "not_applicable",
+      "input_manifest" => [{ 'path' => source, 'digest' => source_digest }],
+      "expected_keys" => [obligation_id], "checked_keys" => [obligation_id],
+      "goal_digest" => RubyVow::DependencyClosure.goal_digest([obligation]),
+      "policy_digest" => "a" * 64, "checker_digest" => "b" * 64, "environment_digest" => "c" * 64,
+      "proof_ref" => [{ 'obligation_id' => obligation_id, 'artifact_digest' => 'd' * 64 }],
+      "tcb" => ["Lean"], "obligations" => [obligation]
     }
     manifest = { "schema" => 1, "artifact_kind" => "release_source", "synthetic_fixture" => false,
-      "targets" => ["ProofClosure.case"], "source_manifest" => [], "expected_keys" => [], "allowed_axiom_types" => {} }
+      "targets" => ["ProofClosure.case"], "source_manifest" => [{ 'path' => source, 'digest' => source_digest }],
+      "expected_keys" => [obligation_id], "allowed_axiom_types" => {} }
     candidate = RubyVow::DependencyClosure.check(report: report, manifest: manifest, trusted_checker_digest: nil)
     assert_equal "UNKNOWN", candidate.fetch(:status)
     assert_equal "REPORT_NOT_PROVED", candidate.dig(:errors, 0, :code)
@@ -60,5 +71,13 @@ class NamedProofClosureTest < Minitest::Test
     rejected = RubyVow::DependencyClosure.check(report: fabricated, manifest: manifest, trusted_checker_digest: nil)
     assert_equal "UNKNOWN", rejected.fetch(:status)
     assert_equal "TRUSTED_CHECKER_APPROVAL_MISSING", rejected.dig(:errors, 0, :code)
+    assert_equal false, rejected.fetch(:promotion_eligible)
+
+    malformed = Marshal.load(Marshal.dump(fabricated))
+    malformed.fetch('obligations').first['claim'] = ''
+    malformed_result = RubyVow::DependencyClosure.check(report: malformed, manifest: manifest,
+      trusted_checker_digest: nil)
+    assert_equal 'REJECTED', malformed_result.fetch(:status)
+    assert_equal 'OBLIGATION_FIELDS_INVALID', malformed_result.dig(:errors, 0, :code)
   end
 end

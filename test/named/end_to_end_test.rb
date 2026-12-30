@@ -8,6 +8,7 @@ require "rbconfig"
 require "digest"
 require "fileutils"
 require "securerandom"
+require "stringio"
 require_relative "../support/installed_rubyvow"
 
 class EndToEndInstalledGemTest < Minitest::Test
@@ -16,6 +17,7 @@ class EndToEndInstalledGemTest < Minitest::Test
   def test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims
     with_installed_rubyvow do |invoke, gem_root|
       Dir.mktmpdir("rubyvow-final-e2e") do |root|
+        initial_gem_tree_digest = installed_gem_tree_digest(gem_root)
         # A: the fixture producer's eight-case policy table is fixed, while
         # synthesis only sees a subset and cannot auto-approve its proposal.
         fixture_path = File.expand_path("../fixtures/document_policy_conformance.json", __dir__)
@@ -39,6 +41,79 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_includes %w[UNIQUE_CANDIDATE AMBIGUOUS], proposal.fetch("status")
         refute proposal.fetch("approved")
 
+        # Repair a deliberately wrong permission expression from the complete
+        # eight-row oracle. The installed gem proposes an in-memory candidate;
+        # an independent Ruby process executes that candidate on every row.
+        old_policy_expression = "admin || (same_tenant && owner)"
+        policy_source = <<~RUBY
+          class DocumentPolicy
+            def self.allowed?(actor, document)
+              same_tenant = actor.tenant_id == document.tenant_id
+              admin = actor.admin
+              owner = actor.id == document.owner_id
+              #{old_policy_expression}
+            end
+          end
+        RUBY
+        original_policy_path = File.join(root, "document_policy.rb")
+        File.write(original_policy_path, policy_source)
+        repair_manifest = write_json(root, "permission-repair.json", {
+          "source" => File.read(original_policy_path), "old_expression" => old_policy_expression,
+          "max_candidates" => 20_000,
+          "examples" => truth_table.map do |row|
+            { "input" => row.slice("same_tenant", "admin", "owner"), "expected" => row.fetch("allowed") }
+          end
+        })
+        repair_output, repair_error, repair_process = invoke.call("repair", repair_manifest, "--format", "json")
+        assert_equal 3, repair_process.exitstatus, repair_error
+        repair = JSON.parse(repair_output)
+        assert_equal "PROPOSED_REPAIR", repair.fetch("status")
+        assert_equal 8, repair.fetch("replayed_rows")
+        assert_equal 8, repair.fetch("domain_size")
+        refute repair.fetch("approved")
+        assert_equal "NOT_PROVED", repair.fetch("proof_status")
+        assert_includes repair.fetch("reason_codes"), "NO_APPROVAL"
+        assert_equal policy_source, File.read(original_policy_path), "repair must not edit the original file"
+        repaired_policy_path = File.join(root, "document_policy_repair_candidate.rb")
+        File.write(repaired_policy_path, repair.fetch("repaired_source"))
+        repair_child = verify_repaired_policy(gem_root, repaired_policy_path, fixture_path,
+          repair.fetch("candidate_expression"))
+        assert_equal "TESTED", repair_child.fetch("status"), repair_child.inspect
+        assert_equal 8, repair_child.fetch("rows")
+        assert_equal 0, repair_child.fetch("mismatches")
+        assert_equal "REFUTED", repair_child.dig("k_comparison", "existing_vs_synthesized", "status")
+        assert_equal "CONDITIONAL", repair_child.dig("k_comparison", "synthesized_correspondence", "status")
+        assert_equal true, repair_child.dig("k_comparison", "synthesized_correspondence", "lean_valid")
+        assert repair_child.dig("k_comparison", "existing_vs_synthesized", "counterexample")
+        assert_includes repair_child.dig("k_comparison", "synthesized_correspondence", "assumptions"),
+          "Prism-to-K and K-to-Lean encoders preserve source semantics"
+        contract_path = File.expand_path("../fixtures/t12_rails_policy/specs/document_policy.rbv", __dir__)
+        contract_output, contract_error, contract_process = invoke.call("check", contract_path, "--format", "json")
+        contract_only = JSON.parse(contract_output)
+        assert_includes [0, 1, 2, 3, 4], contract_process.exitstatus, contract_error
+        assert_equal "check", contract_only.fetch("command")
+        if ENV["RUBYVOW_Z3"] && File.file?(ENV["RUBYVOW_Z3"])
+          assert_equal "SMT_VALID", contract_only.fetch("status"), contract_output
+          assert contract_only.fetch("obligations").all? { |item| item.dig("evidence", "lean_valid") == true }
+        end
+
+        # A fresh process on a force-installed revised gem payload must reject
+        # the real Core.check report from the earlier payload by checker digest.
+        update_invalidation = run_gem_update_invalidation(gem_root, root)
+        assert_equal "INVALIDATED", update_invalidation.fetch("status"), update_invalidation.inspect
+        assert update_invalidation.fetch("gem_manager_update_performed")
+        assert_operator update_invalidation.fetch("prior_loaded_feature_count"), :>, 0
+        assert_operator update_invalidation.fetch("updated_loaded_feature_count"), :>, 0
+        if ENV["RUBYVOW_Z3"] && File.file?(ENV["RUBYVOW_Z3"])
+          assert_equal "SMT_VALID", update_invalidation.dig("prior_report", "status")
+          assert update_invalidation.dig("prior_report", "obligations").all? do |item|
+            item.fetch("status") == "SMT_VALID" && item.dig("evidence", "lean_valid") == true &&
+              item.dig("evidence", "z3").to_s.match?(/unsat/i)
+          end
+        end
+        refute_equal update_invalidation.fetch("prior_checker_digest"), update_invalidation.fetch("updated_checker_digest")
+        assert_includes update_invalidation.fetch("updated_errors"), "CHECKER_DIGEST_MISMATCH"
+
         # B: a finite order-state search records its bound and cannot become a proof.
         order_model = write_json(root, "order-model.json", {
           "property" => "state >= 0", "generators" => { "state" => { "type" => "integer", "min" => 0, "max" => 3 } }
@@ -49,6 +124,12 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal "BOUNDED", bounded.fetch("status")
         assert_equal 4, bounded.fetch("explored")
         refute bounded.fetch("complete")
+        two_order_schedule = run_two_order_schedule(gem_root)
+        assert_equal "TESTED", two_order_schedule.fetch("status"), two_order_schedule.inspect
+        assert_equal 6, two_order_schedule.fetch("legal_schedules")
+        assert_equal 18, two_order_schedule.fetch("pruned_schedules")
+        assert_equal 24, two_order_schedule.fetch("permutations_examined")
+        assert_equal 18, two_order_schedule.fetch("pruning_reasons").values.sum
 
         # C: the executable and library come from the installed gem tree.
         source = File.join(root, "ordinary.rb")
@@ -126,12 +207,19 @@ class EndToEndInstalledGemTest < Minitest::Test
         # Compose the exact Rails/Rack policy, persisted order/Quint, and
         # PostgreSQL concurrency suites only when their locked tools are
         # explicitly supplied. Missing external services remain visible gaps.
-        policy = run_configured_suite("test/conformance/T12_test.rb", %w[RUBYVOW_RUBY RUBYVOW_Z3], gem_root)
+        policy = run_configured_suite("test/conformance/T12_test.rb", %w[RUBYVOW_RUBY RUBYVOW_Z3], gem_root,
+          "RUBYVOW_T40_REPAIRED_POLICY" => repaired_policy_path)
         orders = run_configured_suite("test/integration/rv20_quint_rails_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_QUINT], gem_root)
         concurrency = run_configured_suite("test/integration/rv22_concurrency_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_PG_URL], gem_root)
         write_t40_evidence({ "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence",
           "overall_status" => "INCOMPLETE", "complete" => false,
-          "installed_gem" => { "root" => gem_root, "tree_digest" => installed_gem_tree_digest(gem_root) },
+          "installed_gem" => { "root" => gem_root, "initial_tree_digest" => initial_gem_tree_digest,
+            "tree_digest" => installed_gem_tree_digest(gem_root) },
+          "semantic_repair" => { "proposal" => repair, "child" => repair_child },
+          "contract_only" => { "report" => contract_only, "output" => contract_output,
+            "error" => contract_error, "exit_code" => contract_process.exitstatus },
+          "two_order_schedule" => two_order_schedule,
+          "gem_update_invalidation" => update_invalidation,
           "configured_children" => [policy, orders, concurrency],
           "note" => "pre-assertion snapshot preserves child outputs when a scenario fails" })
         [policy, orders, concurrency].each do |evidence|
@@ -144,6 +232,9 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_includes concurrency.fetch("test"), "rv22_concurrency_integration_test.rb"
         if policy.fetch("executed")
           assert_includes policy.fetch("output"), "RUBYVOW_LOAD_AUDIT=PASS"
+          assert_includes policy.fetch("output"), "T40_REPAIRED_POLICY_LOADED="
+          assert_includes policy.fetch("output"), "T40_REPAIRED_RACK=8:PASS"
+          assert_includes policy.fetch("output"), "T40_PHASE=language BOOL_ROWS=8"
           assert_includes policy.fetch("output"), "BOOL_ROWS=8"
           assert_includes policy.fetch("output"), "MUTANT=204:approved"
           assert_includes policy.fetch("output"), "GEM_REMOVED=403:pending"
@@ -153,23 +244,36 @@ class EndToEndInstalledGemTest < Minitest::Test
           assert_includes orders.fetch("output"), "GRID=12"
         end
         assert_includes concurrency.fetch("output"), "RUBYVOW_LOAD_AUDIT=PASS" if concurrency.fetch("executed")
+        policy_output = policy.fetch("output", "")
 
         t40 = {
           "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence", "overall_status" => "INCOMPLETE",
           "complete" => false, "run_id" => "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}",
           "installed_gem" => { "name" => "rubyvow", "version" => "0", "root" => gem_root,
             "core_source_digest" => Digest::SHA256.file(File.join(gem_root, "lib", "rubyvow", "core.rb")).hexdigest,
+            "initial_tree_digest" => initial_gem_tree_digest,
             "installed_tree_digest" => installed_gem_tree_digest(gem_root) },
           "scenarios" => {
-            "A_permission" => { "status" => "PARTIAL", "truth_table_rows" => truth_table.length,
+            "A_permission" => { "status" => "TESTED", "proof_status" => "NOT_PROVED", "truth_table_rows" => truth_table.length,
               "candidate_status" => proposal.fetch("status"), "approved" => proposal.fetch("approved"),
-              "child" => policy, "gaps" => ["automatic semantic repair and update invalidation are missing"] },
-            "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "UNSUPPORTED"), "quint_rails_child" => orders,
+              "repair" => repair, "repair_child" => repair_child, "repair_output" => repair_output,
+              "repair_error" => repair_error, "repair_exit" => repair_process.exitstatus,
+              "child" => policy, "gaps" => ["repair is finite-table proposal evidence, not formal proof or approval"] },
+            "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
+              "two_order_schedule" => two_order_schedule, "quint_rails_child" => orders,
               "concurrency_child" => concurrency },
-            "C_install_remove" => { "status" => (policy.fetch("status") == "TESTED" ? "TESTED" : "UNSUPPORTED"), "ordinary_ruby_before" => baseline[0],
+            "C_install_remove" => { "status" => (policy.fetch("status") == "TESTED" && update_invalidation.fetch("status") == "INVALIDATED" ? "TESTED" : "UNSUPPORTED"), "ordinary_ruby_before" => baseline[0],
             "ordinary_ruby_with_gem" => installed_probe[0], "ordinary_check" => ordinary_check_output,
-            "ordinary_check_error" => ordinary_check_error, "ordinary_check_exit" => ordinary_check_exit,
-              "child" => policy, "substitution_control" => substitution },
+              "ordinary_check_error" => ordinary_check_error, "ordinary_check_exit" => ordinary_check_exit,
+              "child" => policy, "substitution_control" => substitution,
+              "gem_update_invalidation" => update_invalidation,
+              "phases" => [
+                { "phase" => "contract-only", "evidence" => contract_only },
+                { "phase" => "language", "evidence" => policy_output.lines.find { |line| line.include?("T40_PHASE=language") }.to_s.strip },
+                { "phase" => "gem-only", "evidence" => policy_output.lines.select { |line| line.include?("RUBYVOW_LOAD_AUDIT=PASS") }.map(&:strip) },
+                { "phase" => "generated-ruby+required-runtime-only", "evidence" => repair_child },
+                { "phase" => "removed-gem", "evidence" => policy_output.lines.find { |line| line.include?("GEM_REMOVED=") }.to_s.strip }
+              ] },
             "D_tasks_replay" => task_evidence.merge("build_output" => build_output, "build_error" => build_error,
               "build_exit" => build_exit, "build_status" => JSON.parse(build_output).fetch("status"),
               "approval_rejection" => approval_rejection, "approval_rejection_output" => diff_output,
@@ -177,16 +281,24 @@ class EndToEndInstalledGemTest < Minitest::Test
               "approval_preview_exit" => preview_process.exitstatus,
               "approval_rejection_error" => diff_error, "approval_rejection_exit" => diff_process.exitstatus)
           },
-          "gaps" => ["semantic permission repair and gem-update invalidation are not implemented",
+          "gaps" => ["permission repair is finite-table proposal evidence, not formal proof or approval",
+            "gem manager update/install lifecycle was not performed; invalidation was checked across an isolated installed-payload revision",
             ("RV20 Quint/Rails unavailable: #{orders.fetch('missing').join(', ')}" unless orders.fetch("executed")),
             ("RV22 PostgreSQL concurrency unavailable: #{concurrency.fetch('missing').join(', ')}" unless concurrency.fetch("executed")),
             "protected independent release proof is unavailable"].compact,
           "child_outputs" => [policy, orders, concurrency,
+            { "test" => "installed-gem-contract-only", "output" => contract_output,
+              "error" => contract_error, "exit_code" => contract_process.exitstatus },
+            { "test" => "installed-gem-two-order-schedule", "output" => two_order_schedule.fetch("stdout"), "error" => two_order_schedule.fetch("stderr") },
             { "test" => "installed-gem-task-child", "output" => task_evidence.fetch("task_stdout"), "error" => task_evidence.fetch("task_stderr") },
             { "test" => "installed-gem-replay-child", "output" => task_evidence.fetch("replay_stdout"), "error" => task_evidence.fetch("replay_stderr") },
             { "test" => "installed-gem-check", "output" => ordinary_check_output, "error" => ordinary_check_error, "exit_code" => ordinary_check_exit },
             { "test" => "installed-gem-build-verified-rejection", "output" => build_output, "error" => build_error, "exit_code" => build_exit },
-            { "test" => "installed-gem-approval-rejection", "output" => diff_output, "error" => diff_error, "exit_code" => diff_process.exitstatus }]
+            { "test" => "installed-gem-approval-rejection", "output" => diff_output, "error" => diff_error, "exit_code" => diff_process.exitstatus },
+            { "test" => "installed-gem-semantic-repair", "output" => repair_output, "error" => repair_error, "exit_code" => repair_process.exitstatus },
+            { "test" => "repair-policy-independent-child", "output" => repair_child.fetch("stdout"), "error" => repair_child.fetch("stderr") },
+            { "test" => "gem-update-invalidation-before", "output" => update_invalidation.fetch("prior_stdout"), "error" => update_invalidation.fetch("prior_stderr") },
+            { "test" => "gem-update-invalidation-after", "output" => update_invalidation.fetch("updated_stdout"), "error" => update_invalidation.fetch("updated_stderr") }]
         }
         write_t40_evidence(t40)
       end
@@ -214,11 +326,11 @@ class EndToEndInstalledGemTest < Minitest::Test
     path
   end
 
-  def run_configured_suite(relative_test, required_env, gem_root)
+  def run_configured_suite(relative_test, required_env, gem_root, extra_env = {})
     missing = required_env.select { |key| ENV[key].to_s.empty? || (key != "RUBYVOW_PG_URL" && !File.file?(ENV[key])) }
     return { "test" => relative_test, "status" => "UNSUPPORTED", "missing" => missing, "executed" => false } unless missing.empty?
     root = File.expand_path("../..", __dir__)
-    environment = required_env.to_h { |key| [key, ENV.fetch(key)] }
+    environment = required_env.to_h { |key| [key, ENV.fetch(key)] }.merge(extra_env)
     installed_lib = File.realpath(File.join(gem_root, "lib"))
     environment["RUBYVOW_EXPECTED_GEM_ROOT"] = File.realpath(gem_root)
     inherited_rubyopt = ENV["RUBYOPT"].to_s.strip
@@ -284,6 +396,281 @@ class EndToEndInstalledGemTest < Minitest::Test
       digest.update("\0")
     end
     digest.hexdigest
+  end
+
+  def run_two_order_schedule(gem_root)
+    script = <<~'RUBY'
+      require "rubyvow"
+      expected = File.realpath(ARGV.fetch(0))
+      core = File.realpath(RubyVow::Core.method(:check).source_location.fetch(0))
+      abort "schedule child loaded non-installed RubyVow: #{core}" unless core.start_with?(expected + File::SEPARATOR)
+      names = %w[A_reserve A_commit B_reserve B_commit]
+      permutations = names.permutation.to_a
+      legal, reasons = [], Hash.new(0)
+      permutations.each do |sequence|
+        index = sequence.each_with_index.to_h
+        bad_a = index.fetch("A_commit") < index.fetch("A_reserve")
+        bad_b = index.fetch("B_commit") < index.fetch("B_reserve")
+        if bad_a || bad_b
+          reasons[bad_a && bad_b ? "both_commit_before_reserve" : (bad_a ? "A_commit_before_reserve" : "B_commit_before_reserve")] += 1
+        else
+          legal << sequence
+        end
+      end
+      transitions = []
+      legal.each_with_index do |sequence, schedule_index|
+        remaining = names.dup
+        choices = sequence.map do |event_name|
+          choice = remaining.index(event_name)
+          remaining.delete_at(choice)
+          choice
+        end
+        scheduler = RubyVow::Runtime::VirtualScheduler.new(
+          program_digest: Digest::SHA256.file(File.join(expected, "lib/rubyvow/runtime/tasks.rb")).hexdigest,
+          seed: 40 + schedule_index, max_events: names.length, choices: choices
+        )
+        names.each { |name| scheduler.schedule(time: 1, kind: name, payload: { "order" => name[0] }) }
+        result = scheduler.run
+        trace = result.fetch("trace").map { |event| event.fetch("kind") }
+        states = { "A" => "pending", "B" => "pending" }
+        valid = result.fetch("status") == "TESTED" && trace == sequence
+        trace.each do |event|
+          order, action = event.split("_", 2)
+          if action == "reserve" && states.fetch(order) == "pending"
+            states[order] = "reserved"
+          elsif action == "commit" && states.fetch(order) == "reserved"
+            states[order] = "paid"
+          else
+            valid = false
+          end
+        end
+        valid &&= states.values.all? { |state| state == "paid" }
+        transitions << { "events" => sequence, "scheduler_status" => result.fetch("status"),
+          "final_states" => states, "valid" => valid }
+      end
+      puts JSON.generate({ "status" => transitions.all? { |item| item.fetch("valid") } ? "TESTED" : "REFUTED",
+        "permutations_examined" => permutations.length, "legal_schedules" => legal.length,
+        "pruned_schedules" => permutations.length - legal.length, "pruning_reasons" => reasons,
+        "schedule_results" => transitions, "gem_core" => core })
+    RUBY
+    stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e", script, gem_root)
+    result = JSON.parse(stdout)
+    result.merge("stdout" => stdout, "stderr" => stderr, "exit_code" => process.exitstatus,
+      "status" => process.success? ? result.fetch("status") : "REFUTED")
+  rescue JSON::ParserError => error
+    { "status" => "REFUTED", "permutations_examined" => 0, "legal_schedules" => 0,
+      "pruned_schedules" => 0, "pruning_reasons" => {}, "stdout" => stdout.to_s,
+      "stderr" => [stderr, error.message].join("\n"), "exit_code" => process&.exitstatus }
+  end
+
+  def verify_repaired_policy(gem_root, source_path, fixture_path, candidate_expression)
+    policy_script = <<~'RUBY'
+      require "json"
+      abort "generated Ruby child received an unexpected RubyVow load path" unless
+        $LOADED_FEATURES.none? { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }
+      load ARGV.fetch(0)
+      rows = JSON.parse(File.read(ARGV.fetch(1))).fetch("truth_table")
+      Actor = Struct.new(:tenant_id, :admin, :id)
+      Document = Struct.new(:tenant_id, :owner_id)
+      mismatches = rows.reject do |row|
+        actor = Actor.new(row.fetch("same_tenant") ? 10 : 20, row.fetch("admin"), 7)
+        document = Document.new(10, row.fetch("owner") ? actor.id : actor.id + 10_000)
+        DocumentPolicy.allowed?(actor, document) == row.fetch("allowed")
+      end
+      puts JSON.generate({ "status" => mismatches.empty? ? "TESTED" : "REFUTED", "rows" => rows.length,
+        "mismatches" => mismatches.length, "runtime" => "CRuby standard library only", "rubyvow_features" => 0 })
+    RUBY
+    policy_stdout, policy_stderr, policy_process = Open3.capture3(RbConfig.ruby, "-e", policy_script,
+      source_path, fixture_path)
+    policy_result = JSON.parse(policy_stdout)
+
+    k_script = <<~'RUBY'
+      require "rubyvow"
+      expected = File.realpath(ARGV.fetch(0))
+      core = File.realpath(RubyVow::Core.method(:check).source_location.fetch(0))
+      abort "K child loaded non-installed RubyVow: #{core}" unless core.start_with?(expected + File::SEPARATOR)
+      features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+      abort "K child feature escaped installed gem: #{features.inspect}" if
+        features.empty? || features.any? { |path| !path.start_with?(expected + File::SEPARATOR) }
+      candidate_expression = ARGV.fetch(1)
+      parameter_types = { "same_tenant" => "Bool", "admin" => "Bool", "owner" => "Bool" }
+      existing = <<~RULE_SOURCE
+        class Rule
+          def self.allow(same_tenant, admin, owner)
+            admin || (same_tenant && owner)
+          end
+        end
+      RULE_SOURCE
+      synthesized = <<~RULE_SOURCE
+        class Rule
+          def self.allow(same_tenant, admin, owner)
+            #{candidate_expression}
+          end
+        end
+      RULE_SOURCE
+      correspondence = RubyVow::Verification::KCorrespondence.new
+      existing_comparison = correspondence.check(existing, target: "Rule.allow", parameter_types: parameter_types,
+        ir_override: candidate_expression)
+      synthesized_comparison = correspondence.check(synthesized, target: "Rule.allow", parameter_types: parameter_types)
+      existing_obligation = Array(existing_comparison[:obligations]).first || {}
+      synthesized_obligation = Array(synthesized_comparison[:obligations]).first || {}
+      k_comparison = { "existing_vs_synthesized" => {
+          "status" => existing_comparison[:status], "reason_codes" => existing_obligation[:reason_codes],
+          "counterexample" => existing_obligation[:counterexample],
+          "lean_valid" => existing_obligation.dig(:evidence, :lean_valid) },
+        "synthesized_correspondence" => {
+          "status" => synthesized_comparison[:status], "reason_codes" => synthesized_obligation[:reason_codes],
+          "lean_valid" => synthesized_obligation.dig(:evidence, :lean_valid),
+          "assumptions" => synthesized_obligation[:assumptions],
+          "lean_source_digest" => synthesized_obligation.dig(:evidence, :lean_source)&.then { |text| Digest::SHA256.hexdigest(text) } } }
+      puts JSON.generate({ "gem_core" => core, "loaded_feature_count" => features.length, "k_comparison" => k_comparison })
+    RUBY
+    k_stdout, k_stderr, k_process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e",
+      k_script, gem_root, candidate_expression)
+    k_result = JSON.parse(k_stdout)
+    result = policy_result.merge("k_comparison" => k_result.fetch("k_comparison"),
+      "gem_core" => k_result.fetch("gem_core"), "installed_gem_feature_count" => k_result.fetch("loaded_feature_count"),
+      "stdout" => policy_stdout, "stderr" => policy_stderr, "exit_code" => policy_process.exitstatus,
+      "policy_child_runtime" => "CRuby standard library only", "k_child_stdout" => k_stdout,
+      "k_child_stderr" => k_stderr, "k_child_exit_code" => k_process.exitstatus)
+    result["status"] = "REFUTED" unless policy_process.success? && k_process.success?
+    result
+  rescue JSON::ParserError => error
+    { "status" => "REFUTED", "rows" => 0, "mismatches" => 0,
+      "stdout" => policy_stdout.to_s, "stderr" => [policy_stderr, error.message].join("\n"),
+      "exit_code" => policy_process&.exitstatus,
+      "k_child_stdout" => k_stdout.to_s, "k_child_stderr" => k_stderr.to_s,
+      "k_child_exit_code" => k_process&.exitstatus }
+  end
+
+  def run_gem_update_invalidation(gem_root, root)
+    source_path = File.join(root, "stale-evidence.rbv")
+    File.write(source_path, <<~RBV)
+      class Identity
+        verified def self.value(x: Integer) -> Integer
+          pure
+          ensures result == x
+          x
+        end
+      end
+    RBV
+    report_path = File.join(root, "prior-gem-report.json")
+    report_script = <<~'RUBY'
+      require "rubyvow"
+      installed = Gem.loaded_specs.fetch("rubyvow")
+      features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+      abort "prior RubyVow feature escaped installed gem: #{features.inspect}" if
+        features.empty? || features.any? { |path| !path.start_with?(File.realpath(installed.full_gem_path) + File::SEPARATOR) }
+      source_path = File.expand_path(ARGV.fetch(0))
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(source_path)))
+      replay = RubyVow::EvidenceChecker.verify(source_path, report)
+      File.write(ARGV.fetch(1), JSON.pretty_generate(report))
+      puts JSON.generate({ "source" => File.realpath(RubyVow::Core.method(:check).source_location.fetch(0)),
+        "installed_gem_root" => File.realpath(installed.full_gem_path), "installed_gem_version" => installed.version.to_s,
+        "checker_digest" => report.fetch("checker_digest"), "baseline_status" => report.fetch("status"),
+        "baseline_errors" => replay.fetch(:errors),
+        "loaded_feature_count" => features.length })
+    RUBY
+    gem_home = File.dirname(File.dirname(gem_root))
+    base_paths, base_paths_status = Open3.capture2(RbConfig.ruby, "-e", "puts Gem.path.join(File::PATH_SEPARATOR)")
+    raise "could not read RubyGems search paths" unless base_paths_status.success?
+    gem_env = { "GEM_HOME" => gem_home, "GEM_PATH" => [gem_home, base_paths.strip].join(File::PATH_SEPARATOR), "RUBYOPT" => nil }
+    prior_out, prior_err, prior_status = Open3.capture3(gem_env, RbConfig.ruby,
+      "-e", report_script, source_path, report_path)
+    prior = JSON.parse(prior_out)
+    raise "installed gem did not produce clean baseline evidence: #{prior_err} #{prior.inspect}" unless
+      prior_status.success? && prior.fetch("baseline_errors").empty?
+
+    update_package = build_and_install_updated_payload(gem_root, root)
+    updated_root = update_package.fetch("gem_root")
+    updated_script = <<~'RUBY'
+      require "rubyvow"
+      installed = Gem.loaded_specs.fetch("rubyvow")
+      features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+      abort "updated RubyVow feature escaped installed gem: #{features.inspect}" if
+        features.empty? || features.any? { |path| !path.start_with?(File.realpath(installed.full_gem_path) + File::SEPARATOR) }
+      source_path = File.expand_path(ARGV.fetch(0))
+      report = JSON.parse(File.read(ARGV.fetch(1)))
+      replay = RubyVow::EvidenceChecker.verify(source_path, report)
+      puts JSON.generate({ "source" => File.realpath(RubyVow::Core.method(:check).source_location.fetch(0)),
+        "installed_gem_root" => File.realpath(installed.full_gem_path), "installed_gem_version" => installed.version.to_s,
+        "checker_digest" => RubyVow::Core.checker_digest, "errors" => replay.fetch(:errors),
+        "loaded_feature_count" => features.length })
+    RUBY
+    updated_out, updated_err, updated_status = Open3.capture3(gem_env, RbConfig.ruby,
+      "-e", updated_script, source_path, report_path)
+    updated = JSON.parse(updated_out)
+    errors = updated.fetch("errors")
+    valid_paths = prior.fetch("source").start_with?(File.realpath(gem_root) + File::SEPARATOR) &&
+      updated.fetch("source").start_with?(File.realpath(updated_root) + File::SEPARATOR) &&
+      prior.fetch("installed_gem_root") == updated.fetch("installed_gem_root") &&
+      prior.fetch("installed_gem_version") == updated.fetch("installed_gem_version")
+    invalidated = prior_status.success? && updated_status.success? && valid_paths &&
+      prior.fetch("checker_digest") != updated.fetch("checker_digest") && errors.include?("CHECKER_DIGEST_MISMATCH")
+    { "status" => invalidated ? "INVALIDATED" : "REFUTED", "update_kind" => "built and force-installed a revised local gem payload",
+      "gem_manager_update_performed" => true, "second_gem_built" => true,
+      "updated_package_digest" => update_package.fetch("package_digest"),
+      "updated_package_bytes" => update_package.fetch("package_bytes"),
+      "updated_package_version" => update_package.fetch("package_version"),
+      "prior_gem_tree_digest" => update_package.fetch("prior_tree_digest"),
+      "updated_gem_tree_digest" => update_package.fetch("updated_tree_digest"),
+      "install_output" => update_package.fetch("install_output"),
+      "installed_gem_root" => prior.fetch("installed_gem_root"), "installed_gem_version" => prior.fetch("installed_gem_version"),
+      "prior_checker_digest" => prior.fetch("checker_digest"),
+      "updated_checker_digest" => updated.fetch("checker_digest"), "updated_errors" => errors,
+      "prior_report" => JSON.parse(File.read(report_path)),
+      "prior_report_digest" => Digest::SHA256.file(report_path).hexdigest,
+      "prior_loaded_feature_count" => prior.fetch("loaded_feature_count"),
+      "updated_loaded_feature_count" => updated.fetch("loaded_feature_count"),
+      "prior_stdout" => prior_out, "prior_stderr" => prior_err, "updated_stdout" => updated_out,
+      "updated_stderr" => updated_err, "source_before" => prior.fetch("source"),
+      "source_after" => updated.fetch("source") }
+  rescue StandardError => error
+    { "status" => "REFUTED", "error" => "#{error.class}: #{error.message}",
+      "prior_stdout" => prior_out.to_s, "prior_stderr" => prior_err.to_s,
+      "updated_stdout" => updated_out.to_s, "updated_stderr" => updated_err.to_s }
+  end
+
+  def build_and_install_updated_payload(gem_root, root)
+    prior_tree_digest = installed_gem_tree_digest(gem_root)
+    install_root = File.dirname(File.dirname(gem_root))
+    gemspec_path = Dir.glob(File.join(install_root, "specifications", "rubyvow-*.gemspec")).fetch(0)
+    specification = Gem::Specification.load(gemspec_path)
+    raise "installed gemspec could not be loaded" unless specification && specification.name == "rubyvow"
+    stage = File.join(root, "gem-update-stage")
+    FileUtils.mkdir_p(stage)
+    package_files = Dir.glob(File.join(gem_root, "**", "*"), File::FNM_DOTMATCH)
+      .select { |path| File.file?(path) }
+      .map { |path| path.delete_prefix(gem_root + File::SEPARATOR).tr("\\", "/") }.sort
+    raise "installed gem payload is empty" if package_files.empty?
+    specification.files = package_files
+    package_files.each do |relative|
+      source = File.join(gem_root, relative)
+      destination = File.join(stage, relative)
+      FileUtils.mkdir_p(File.dirname(destination))
+      FileUtils.cp(source, destination)
+    end
+    core_path = File.join(stage, "lib", "rubyvow", "core.rb")
+    File.open(core_path, "ab") { |file| file.write("\n# T40 local update revision marker\n") }
+    package_path = File.join(root, "rubyvow-updated.gem")
+    output = StringIO.new
+    prior_stdout = $stdout
+    begin
+      $stdout = output
+      Dir.chdir(stage) { Gem::Package.build(specification, true, false, package_path) }
+    ensure
+      $stdout = prior_stdout
+    end
+    package_digest = Digest::SHA256.file(package_path).hexdigest
+    installer = Gem::Installer.at(package_path,
+      install_dir: install_root, ignore_dependencies: true, force: true, wrappers: false, env_shebang: true)
+    installer.install
+    actual_root = File.realpath(installer.gem_dir)
+    raise "updated gem installed to unexpected tree: #{actual_root}" unless actual_root == File.realpath(gem_root)
+    { "gem_root" => actual_root, "package_digest" => package_digest,
+      "package_bytes" => File.size(package_path), "package_version" => specification.version.to_s,
+      "prior_tree_digest" => prior_tree_digest, "updated_tree_digest" => installed_gem_tree_digest(actual_root),
+      "install_output" => output.string }
   end
 
   def run_task_replay_evidence(gem_root)

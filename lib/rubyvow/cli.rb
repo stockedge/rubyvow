@@ -16,7 +16,7 @@ require_relative "analysis/offline_synthesis"
 module RubyVow
   module CLI
     EXIT = Consumers::EXIT_CODES
-    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report lsp specs pbt model-check counterexample synthesize].freeze
+    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report lsp specs pbt model-check counterexample synthesize repair].freeze
 
     def self.run(argv)
       args = argv.dup
@@ -72,7 +72,7 @@ module RubyVow
           return emit({ schema: 3, status: "ERROR", errors: [{ code: "EQUIVALENCE_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
         end
       end
-      if %w[pbt model-check counterexample synthesize].include?(command)
+      if %w[pbt model-check counterexample synthesize repair].include?(command)
         manifest_path = args.shift
         unless manifest_path && File.file?(manifest_path)
           return emit({ schema: 1, status: "ERROR", errors: [{ code: "INPUT_MISSING", message: "#{command} requires an existing JSON manifest or report" }] }, 2, opts[:format])
@@ -98,12 +98,24 @@ module RubyVow
                        end,
                        max_candidates: input.fetch("max_candidates", 10_000)
                      ).transform_keys(&:to_s)
+                   when "repair"
+                     examples = input.fetch("examples")
+                     raise ArgumentError, "repair examples must be an array" unless examples.is_a?(Array)
+                     normalized = examples.map do |example|
+                       raise ArgumentError, "each repair example needs input and expected" unless
+                         example.is_a?(Hash) && example["input"].is_a?(Hash) && example.key?("expected")
+                       { input: example.fetch("input"), expected: example.fetch("expected") }
+                     end
+                     RubyVow::Analysis::OfflineSynthesis.new.propose_boolean_repair(
+                       source: input.fetch("source"), old_expression: input.fetch("old_expression"),
+                       examples: normalized, max_candidates: input.fetch("max_candidates", 20_000)
+                     ).transform_keys(&:to_s)
                    end
           result = stringify_keys(result)
           code = case result["status"]
                  when "REFUTED" then 1
                  when "TESTED", "UNIQUE_CANDIDATE" then 0
-                 when "BOUNDED", "AMBIGUOUS", "NO_CANDIDATE", "SEARCH_LIMIT", "UNKNOWN" then 3
+                 when "BOUNDED", "AMBIGUOUS", "NO_CANDIDATE", "SEARCH_LIMIT", "UNKNOWN", "PROPOSED_REPAIR" then 3
                  else 4
                  end
           return emit(result, code, opts[:format])

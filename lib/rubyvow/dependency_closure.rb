@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'json'
+require 'base64'
+require 'openssl'
 require_relative 'verification/lean'
 
 module RubyVow
@@ -13,7 +16,11 @@ module RubyVow
     module_function
 
     def check(report:, manifest:, repository_root: File.expand_path('../..', __dir__),
-              trusted_checker_digest: ENV['RUBYVOW_TRUSTED_CHECKER_DIGEST'])
+              trusted_checker_digest: ENV['RUBYVOW_TRUSTED_CHECKER_DIGEST'],
+              trusted_checker_approval_file: ENV['RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE'],
+              trusted_checker_approval_sha256: ENV['RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256'],
+              trusted_checker_approval_public_key_file: ENV['RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE'],
+              trusted_checker_approval_public_key_sha256: ENV['RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256'])
       doc = stringify(report)
       lock = stringify(manifest)
       return rejected('DEPENDENCY_INPUT_INVALID', 'report and manifest must be objects') unless doc.is_a?(Hash) && lock.is_a?(Hash)
@@ -24,13 +31,23 @@ module RubyVow
       return report_state if report_state
       return unknown('TRUSTED_CHECKER_APPROVAL_MISSING', 'verified build requires a checker digest supplied by protected build configuration') unless trusted_checker_digest.to_s.match?(DIGEST)
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'report checker digest differs from protected build approval') unless doc['checker_digest'] == trusted_checker_digest
+
+      approval = external_checker_approval(report: doc, repository_root: repository_root,
+        checker_digest: trusted_checker_digest, approval_file: trusted_checker_approval_file,
+        approval_sha256: trusted_checker_approval_sha256,
+        public_key_file: trusted_checker_approval_public_key_file,
+        public_key_sha256: trusted_checker_approval_public_key_sha256)
+      return approval if approval.is_a?(Hash) && approval[:status] != 'VALID'
+
       manifest_error = validate_manifest(doc, lock, repository_root)
       return manifest_error if manifest_error
-      source_paths = normalize_sources(lock['source_manifest'], File.realpath(repository_root))
-      return unknown('INDEPENDENT_REPLAY_SCOPE_UNSUPPORTED', 'positive release replay currently requires one source file per report') unless source_paths.length == 1
-      require_relative 'evidence_checker'
-      source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
-      return unknown('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
+      candidate = replay_candidate(report: doc, manifest: lock, repository_root: repository_root)
+      unless candidate[:status] == 'CANDIDATE_REPLAYED' && candidate[:valid] == true
+        failure = unknown('INDEPENDENT_REPLAY_FAILED', Array(candidate[:errors]).map { |item| item[:message] || item['message'] }.join(', '))
+        failure[:candidate_replay] = candidate
+        failure[:promotion_eligible] = false
+        return failure
+      end
 
       obligations = doc['obligations']
       ids = obligations.map { |item| item['id'] }
@@ -51,17 +68,64 @@ module RubyVow
       return graph if graph[:status] == 'REJECTED'
       axiom_error = validate_axiom_policy(obligations, lock)
       return axiom_error if axiom_error
-      evidence_error = replay_evidence(obligations, lock)
-      return evidence_error if evidence_error
-
       { status: 'VALID', valid: true, dependency_closure: graph[:closure],
-        errors: [], digest: Digest::SHA256.hexdigest(JSON.generate({
+        errors: [], promotion_eligible: true,
+        checker_approval: approval.fetch(:approval),
+        independent_replay: candidate.fetch(:replay_digest),
+        digest: Digest::SHA256.hexdigest(JSON.generate({
           run_id: doc['run_id'], target: doc['target'], goals: ids.sort,
           checker_digest: doc['checker_digest'], environment_digest: doc['environment_digest'],
-          source_manifest: doc['input_manifest'], closure: graph[:closure]
+          source_manifest: doc['input_manifest'], closure: graph[:closure],
+          checker_approval_digest: approval.dig(:approval, :approval_file_sha256),
+          checker_manifest_digest: approval.dig(:approval, :checker_manifest_digest)
         })) }
     rescue StandardError => error
       rejected('DEPENDENCY_CHECKER_INTERNAL', "#{error.class}: #{error.message}")
+    end
+
+    # Candidate replay proves only that the supplied source and proof artifacts
+    # agree under the local replay checker. It never grants release authority.
+    def replay_candidate(report:, manifest:, repository_root: File.expand_path('../..', __dir__))
+      doc = stringify(report)
+      lock = stringify(manifest)
+      return rejected('DEPENDENCY_INPUT_INVALID', 'report and manifest must be objects') unless doc.is_a?(Hash) && lock.is_a?(Hash)
+      return rejected('BUILD_MANIFEST_SCHEMA', 'build manifest schema must be 1') unless lock['schema'] == 1
+      return rejected('SYNTHETIC_INPUT_FORBIDDEN', 'synthetic or fixture input cannot authorize a release build') if lock['artifact_kind'] != 'release_source' || lock['synthetic_fixture'] == true
+      shape_error = candidate_report_shape(doc)
+      return shape_error if shape_error
+      manifest_error = validate_manifest(doc, lock, repository_root)
+      return manifest_error if manifest_error
+      root = File.realpath(repository_root)
+      source_paths = normalize_sources(lock['source_manifest'], root)
+      return unknown('INDEPENDENT_REPLAY_SCOPE_UNSUPPORTED', 'candidate source replay currently requires one source file per report') unless source_paths.length == 1
+
+      require_relative 'evidence_checker'
+      source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
+      return candidate_rejected('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
+
+      graph = dependency_graph(doc.fetch('obligations'))
+      return graph if graph[:status] == 'REJECTED'
+      axiom_error = validate_candidate_axiom_audit(doc.fetch('obligations'), lock)
+      return axiom_error if axiom_error
+      evidence_error = replay_evidence(doc.fetch('obligations'), lock)
+      return evidence_error if evidence_error
+      source_paths.each do |entry|
+        return candidate_rejected('SOURCE_CHANGED_DURING_REPLAY', "source changed during replay: #{entry.fetch('path')}") unless Digest::SHA256.file(entry.fetch('path')).hexdigest == entry.fetch('digest')
+      end
+      replay_material = {
+        'checker' => source_replay[:checker_digest],
+        'source_manifest' => source_paths,
+        'proof_artifacts' => doc.fetch('obligations').map { |item| [item.fetch('id'), item.fetch('artifact_digest')] }.sort,
+        'dependency_closure' => graph.fetch(:closure)
+      }
+      { status: 'CANDIDATE_REPLAYED', valid: true, candidate_only: true,
+        promotion_eligible: false, dependency_closure: graph.fetch(:closure),
+        replay_digest: Digest::SHA256.hexdigest(JSON.generate(replay_material)),
+        source_replay: { valid: true, checker_digest: source_replay[:checker_digest] }, errors: [] }
+    rescue Errno::ENOENT, ArgumentError => error
+      candidate_rejected('SOURCE_MANIFEST_INVALID', error.message)
+    rescue StandardError => error
+      candidate_rejected('INDEPENDENT_REPLAY_INTERNAL', "#{error.class}: #{error.message}")
     end
 
     def dependency_graph(obligations)
@@ -100,19 +164,19 @@ module RubyVow
       return unknown('REPORT_INCOMPLETE', 'checker report is not complete') unless doc['complete'] == true
       return unknown('CHECKER_NOT_INDEPENDENT', 'checker report lacks independent checker provenance') unless doc['independent_checker'] == true
       return unknown('REPORT_REPLAY_MISSING', 'checker report lacks PROVED replay result') unless doc['replay_result'] == 'PROVED'
-      required = %w[run_id target input_manifest expected_keys checked_keys goal_digest checker_digest environment_digest proof_ref tcb obligations]
-      missing = required.reject { |key| doc.key?(key) }
-      return rejected('REPORT_FIELDS_MISSING', "checker report fields missing: #{missing.join(', ')}") unless missing.empty?
-      return rejected('REPORT_DIGEST_INVALID', 'checker or environment digest is malformed') unless [doc['checker_digest'], doc['environment_digest'], doc['goal_digest']].all? { |digest| digest.to_s.match?(DIGEST) }
-      nil
+      candidate_report_shape(doc)
     end
 
     def validate_manifest(doc, manifest, repository_root)
       required = %w[targets source_manifest expected_keys allowed_axiom_types]
       missing = required.reject { |key| manifest.key?(key) }
       return rejected('BUILD_MANIFEST_FIELDS', "manifest fields missing: #{missing.join(', ')}") unless missing.empty?
-      return rejected('BUILD_TARGET_MISMATCH', 'manifest targets must exactly match the checker target set') unless manifest['targets'].is_a?(Array) && manifest['targets'].sort == Array(doc['target']).sort
-      return rejected('BUILD_MANIFEST_FIELDS', 'manifest expected_keys must be an array') unless manifest['expected_keys'].is_a?(Array)
+      return rejected('BUILD_MANIFEST_FIELDS', 'manifest targets must be a nonempty array of unique strings') unless string_set?(manifest['targets']) && !manifest['targets'].empty?
+      return rejected('BUILD_TARGET_MISMATCH', 'manifest targets must exactly match the checker target set') unless manifest['targets'].sort == Array(doc['target']).sort
+      return rejected('BUILD_MANIFEST_FIELDS', 'manifest expected_keys must be a unique array of strings') unless string_set?(manifest['expected_keys'])
+      return rejected('MANIFEST_GOAL_MISMATCH', 'build manifest expected keys differ from checker goals') unless manifest['expected_keys'].sort == Array(doc['expected_keys']).sort
+      allowed = manifest['allowed_axiom_types']
+      return rejected('AXIOM_POLICY_INVALID', 'allowed_axiom_types must map string names to string types') unless allowed.is_a?(Hash) && allowed.all? { |name, type| name.is_a?(String) && type.is_a?(String) && !type.empty? }
       root = File.realpath(repository_root)
       manifest_sources = normalize_sources(manifest['source_manifest'], root)
       report_sources = normalize_sources(doc['input_manifest'], root)
@@ -120,6 +184,154 @@ module RubyVow
       nil
     rescue Errno::ENOENT, ArgumentError => error
       rejected('SOURCE_MANIFEST_INVALID', error.message)
+    end
+
+    def candidate_report_shape(doc)
+      required = %w[run_id target policy_digest input_manifest expected_keys checked_keys goal_digest checker_digest environment_digest proof_ref tcb obligations]
+      missing = required.reject { |key| doc.key?(key) }
+      return rejected('REPORT_FIELDS_MISSING', "checker report fields missing: #{missing.join(', ')}") unless missing.empty?
+      return rejected('REPORT_FIELDS_INVALID', 'run_id must be a nonempty string') unless doc['run_id'].is_a?(String) && !doc['run_id'].empty?
+      return rejected('REPORT_FIELDS_INVALID', 'target must be a nonempty array of unique strings') unless string_set?(doc['target']) && !doc['target'].empty?
+      return rejected('REPORT_FIELDS_INVALID', 'input_manifest must be a nonempty array') unless manifest_records?(doc['input_manifest']) && !doc['input_manifest'].empty?
+      return rejected('REPORT_FIELDS_INVALID', 'expected_keys and checked_keys must be unique arrays of strings') unless string_set?(doc['expected_keys']) && string_set?(doc['checked_keys'])
+      return rejected('REPORT_FIELDS_INVALID', 'tcb must be a nonempty array of strings') unless string_set?(doc['tcb']) && !doc['tcb'].empty?
+      return rejected('REPORT_FIELDS_INVALID', 'obligations must be a nonempty array of objects') unless doc['obligations'].is_a?(Array) && !doc['obligations'].empty? && doc['obligations'].all? { |item| item.is_a?(Hash) }
+      return rejected('REPORT_DIGEST_INVALID', 'policy, checker, environment, or goal digest is malformed') unless %w[policy_digest checker_digest environment_digest goal_digest].all? { |key| doc[key].is_a?(String) && doc[key].match?(DIGEST) }
+
+      obligations = doc['obligations']
+      ids = obligations.map { |item| item['id'] }
+      return rejected('OBLIGATION_ID_INVALID', 'every obligation id must be a nonempty string and unique') unless string_set?(ids) && !ids.empty?
+      return rejected('OBLIGATION_COVERAGE_MISMATCH', 'expected_keys must exactly cover the obligation ids') unless doc['expected_keys'].sort == ids.sort
+      return rejected('OBLIGATION_COVERAGE_MISMATCH', 'checked_keys must exactly cover the obligation ids') unless doc['checked_keys'].sort == ids.sort
+      obligations.each do |item|
+        return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} claim must be a nonempty string") unless item['claim'].is_a?(String) && !item['claim'].empty?
+        return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} dependencies and assumptions must be string arrays") unless string_set?(item['dependency_ids']) && string_set?(item['assumptions'])
+        return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} evidence must be an object") unless item['evidence'].is_a?(Hash)
+        return rejected('PROOF_ARTIFACT_MISSING', "#{item['id']} has no valid proof artifact digest") unless item['artifact_digest'].is_a?(String) && item['artifact_digest'].match?(DIGEST)
+      end
+      refs = doc['proof_ref']
+      expected_refs = obligations.map { |item| { 'obligation_id' => item['id'], 'artifact_digest' => item['artifact_digest'] } }.sort_by { |item| item['obligation_id'] }
+      normalized_refs = refs.is_a?(Array) ? refs.map do |item|
+        item.is_a?(Hash) ? { 'obligation_id' => item['obligation_id'], 'artifact_digest' => item['artifact_digest'] } : item
+      end.sort_by { |item| item.is_a?(Hash) ? item['obligation_id'].to_s : '' } : nil
+      return rejected('PROOF_REFERENCE_INVALID', 'proof_ref must cover every obligation and artifact exactly once') unless normalized_refs == expected_refs
+      nil
+    end
+
+    def external_checker_approval(report:, repository_root:, checker_digest:, approval_file:, approval_sha256:, public_key_file:, public_key_sha256:)
+      return unknown('TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', 'protected approval file, file digest, signing key, and key digest are required') unless
+        approval_file.is_a?(String) && !approval_file.empty? && approval_sha256.to_s.match?(DIGEST) &&
+        public_key_file.is_a?(String) && !public_key_file.empty? && public_key_sha256.to_s.match?(DIGEST)
+      root = File.realpath(repository_root)
+      real_file = File.realpath(approval_file)
+      return rejected('TRUSTED_CHECKER_APPROVAL_NOT_EXTERNAL', 'checker approval must be stored outside the source checkout') if real_file == root || real_file.start_with?(root + File::SEPARATOR)
+      real_key_file = File.realpath(public_key_file)
+      return rejected('TRUSTED_CHECKER_KEY_NOT_EXTERNAL', 'checker approval key must be stored outside the source checkout') if real_key_file == root || real_key_file.start_with?(root + File::SEPARATOR)
+      actual_file_digest = Digest::SHA256.file(real_file).hexdigest
+      return rejected('TRUSTED_CHECKER_APPROVAL_DIGEST_MISMATCH', 'approval file differs from the protected approval-file digest') unless actual_file_digest == approval_sha256
+      actual_key_digest = Digest::SHA256.file(real_key_file).hexdigest
+      return rejected('TRUSTED_CHECKER_KEY_DIGEST_MISMATCH', 'approval signing key differs from its protected digest') unless actual_key_digest == public_key_sha256
+
+      approval = JSON.parse(File.read(real_file), allow_duplicate_key: false)
+      return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval document must be an object') unless approval.is_a?(Hash)
+      approval = stringify(approval)
+      required = %w[schema status approval_id issuer issued_at scope checker_digest checker_manifest_digest targets policy_digest goal_digest expected_keys source_manifest signature]
+      missing = required.reject { |key| approval.key?(key) }
+      return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', "approval fields missing: #{missing.join(', ')}") unless missing.empty?
+      return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval schema, status, and scope must authorize release_source') unless approval['schema'] == 1 && approval['status'] == 'APPROVED' && approval['scope'] == 'release_source'
+      return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval id, issuer, and issuance time are required') unless %w[approval_id issuer issued_at].all? { |key| approval[key].is_a?(String) && !approval[key].empty? }
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval checker digest differs from protected checker digest') unless approval['checker_digest'] == checker_digest
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval checker digest differs from the report') unless approval['checker_digest'] == report['checker_digest']
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval source, target, or contract policy differs from the report') unless
+        approval['targets'].is_a?(Array) && approval['targets'].sort == report['target'].sort &&
+        approval['policy_digest'] == report['policy_digest'] && approval['goal_digest'] == report['goal_digest'] &&
+        string_set?(approval['expected_keys']) && approval['expected_keys'].sort == report['expected_keys'].sort
+
+      checker_manifest_digest = checker_manifest_digest_for(root)
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval does not bind the current checker manifest') unless approval['checker_manifest_digest'] == checker_manifest_digest
+      approved_sources = normalize_sources(approval['source_manifest'], root)
+      report_sources = normalize_sources(report['input_manifest'], root)
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval source digests differ from the report') unless approved_sources == report_sources
+      signature = Base64.strict_decode64(approval.fetch('signature'))
+      signed_payload = approval.reject { |key, _value| key == 'signature' }
+      public_key = OpenSSL::PKey.read(File.read(real_key_file))
+      return rejected('TRUSTED_CHECKER_APPROVAL_SIGNATURE_INVALID', 'approval signature must be Ed25519') unless public_key.oid == 'ED25519'
+      signed_bytes = canonical_json(signed_payload)
+      return rejected('TRUSTED_CHECKER_APPROVAL_SIGNATURE_INVALID', 'approval signature verification failed') unless public_key.verify(nil, signature, signed_bytes)
+      return rejected('TRUSTED_CHECKER_APPROVAL_CHANGED', 'approval file changed while it was being read') unless Digest::SHA256.file(real_file).hexdigest == actual_file_digest
+      return rejected('TRUSTED_CHECKER_KEY_CHANGED', 'approval signing key changed while it was being read') unless Digest::SHA256.file(real_key_file).hexdigest == actual_key_digest
+
+      { status: 'VALID', approval: {
+        approval_id: approval['approval_id'], issuer: approval['issuer'], issued_at: approval['issued_at'],
+        scope: approval['scope'], checker_digest: checker_digest,
+        checker_manifest_digest: checker_manifest_digest, approval_file_sha256: actual_file_digest,
+        approval_key_sha256: actual_key_digest
+      } }
+    rescue Errno::ENOENT, JSON::ParserError, ArgumentError, OpenSSL::PKey::PKeyError => error
+      rejected('TRUSTED_CHECKER_APPROVAL_INVALID', error.message)
+    end
+
+    def checker_manifest_digest_for(repository_root)
+      require_relative 'core' unless defined?(RubyVow::Core::CHECKER_FILES)
+      files = RubyVow::Core::CHECKER_FILES
+      raise ArgumentError, 'checker manifest file list is unavailable' unless files.is_a?(Array) && !files.empty?
+      records = files.uniq.sort.map do |relative|
+        path = File.expand_path(relative, repository_root)
+        raise ArgumentError, "checker manifest file missing: #{relative}" unless File.file?(path)
+        { 'path' => relative, 'digest' => Digest::SHA256.file(path).hexdigest }
+      end
+      Digest::SHA256.hexdigest(JSON.generate(records))
+    end
+
+    def validate_candidate_axiom_audit(obligations, manifest)
+      allowed = manifest['allowed_axiom_types']
+      return rejected('AXIOM_POLICY_INVALID', 'allowed_axiom_types must be an object') unless allowed.is_a?(Hash)
+      obligations.each do |item|
+        return rejected('EXTERNAL_ASSUMPTIONS_PRESENT', "#{item['id']} has nonempty assumptions") unless item['assumptions'] == []
+        used = item.dig('evidence', 'used_axioms')
+        types = item.dig('evidence', 'approved_axiom_types')
+        return rejected('AXIOM_AUDIT_MISSING', "#{item['id']} has no complete axiom audit") unless used.is_a?(Array) && types.is_a?(Hash)
+        return rejected('AXIOM_AUDIT_INVALID', "#{item['id']} axiom names and types are malformed") unless string_set?(used) && types.all? { |name, type| name.is_a?(String) && type.is_a?(String) }
+        used.each do |name|
+          return rejected('AXIOM_UNAPPROVED', "unapproved axiom #{name} in #{item['id']}") unless allowed[name] && types[name] == allowed[name]
+        end
+        return rejected('AXIOM_TYPE_MISMATCH', "axiom types differ for #{item['id']}") unless used.all? { |name| types[name] == allowed[name] }
+      end
+      nil
+    end
+
+    def string_set?(value)
+      value.is_a?(Array) && value.all? { |item| item.is_a?(String) && !item.empty? } && value.uniq.length == value.length
+    end
+
+    def manifest_records?(value)
+      value.is_a?(Array) && value.all? do |entry|
+        entry.is_a?(Hash) && entry['path'].is_a?(String) && !entry['path'].empty? &&
+          entry['digest'].is_a?(String) && entry['digest'].match?(DIGEST)
+      end
+    end
+
+    def canonical_json(value)
+      normalized = case value
+                   when Hash then value.keys.sort.to_h { |key| [key, canonical_value(value.fetch(key))] }
+                   when Array then value.map { |item| canonical_value(item) }
+                   else value
+                   end
+      JSON.generate(normalized)
+    end
+
+    def canonical_value(value)
+      case value
+      when Hash then value.keys.sort.to_h { |key| [key, canonical_value(value.fetch(key))] }
+      when Array then value.map { |item| canonical_value(item) }
+      else value
+      end
+    end
+
+    def candidate_rejected(code, message)
+      { status: 'CANDIDATE_REJECTED', valid: false, candidate_only: true,
+        promotion_eligible: false, dependency_closure: [],
+        errors: [{ code: code, message: message }] }
     end
 
     def normalize_sources(sources, root)
@@ -186,11 +398,13 @@ module RubyVow
     end
 
     def rejected(code, message)
-      { status: 'REJECTED', valid: false, dependency_closure: [], errors: [{ code: code, message: message }] }
+      { status: 'REJECTED', valid: false, promotion_eligible: false,
+        dependency_closure: [], errors: [{ code: code, message: message }] }
     end
 
     def unknown(code, message)
-      { status: 'UNKNOWN', valid: false, dependency_closure: [], errors: [{ code: code, message: message }] }
+      { status: 'UNKNOWN', valid: false, promotion_eligible: false,
+        dependency_closure: [], errors: [{ code: code, message: message }] }
     end
   end
 end

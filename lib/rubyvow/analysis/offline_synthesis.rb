@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "json"
+require "digest"
+require_relative "../ir/expression"
 
 module RubyVow
   module Analysis
@@ -55,6 +57,73 @@ module RubyVow
           spec_change_proposals: proposals }
       end
 
+      # Produce a deterministic, in-memory Boolean repair proposal from a
+      # complete finite truth table. It validates the proposed expression by
+      # replaying every row. This is bounded example evidence, never a proof
+      # or an approval, and it never writes the source file.
+      def propose_boolean_repair(source:, old_expression:, examples:, max_candidates: 20_000)
+        return repair_error("REPAIR_INPUT_INVALID", "source, old_expression, and examples are required") unless
+          source.is_a?(String) && old_expression.is_a?(String) && !old_expression.empty? && examples.is_a?(Array)
+        return repair_error("REPAIR_INPUT_INVALID", "max_candidates must be a positive Integer") unless
+          max_candidates.is_a?(Integer) && max_candidates.positive?
+        return repair_error("REPAIR_SITE_NOT_UNIQUE", "old expression must occur exactly once") unless
+          source.scan(Regexp.new(Regexp.escape(old_expression))).length == 1
+        return repair_error("REPAIR_EXAMPLES_INVALID", "examples must be nonempty hashes with Boolean inputs and outputs") if
+          examples.empty? || examples.any? do |example|
+            !example.is_a?(Hash) || !example[:input].is_a?(Hash) || ![true, false].include?(example[:expected]) ||
+              example[:input].values.any? { |value| ![true, false].include?(value) }
+          end
+
+        names = examples.first.fetch(:input).keys.map(&:to_s).sort
+        return repair_error("REPAIR_INPUT_NAMES", "all examples must have the same Boolean input names") unless
+          names.length.between?(1, 8) && examples.all? { |example| example.fetch(:input).keys.map(&:to_s).sort == names }
+        domain_size = 2**names.length
+        rows_by_input = examples.to_h do |example|
+          input = example.fetch(:input).transform_keys(&:to_s).sort.to_h
+          [JSON.generate(input), example.fetch(:expected)]
+        end
+        return repair_error("REPAIR_EXAMPLES_CONFLICT", "duplicate input rows have conflicting expected outputs") unless
+          rows_by_input.length == examples.length
+        return repair_error("REPAIR_DOMAIN_INCOMPLETE", "semantic repair requires every Boolean input row",
+          domain_size: domain_size, observed_rows: rows_by_input.length) unless rows_by_input.length == domain_size
+        expected_domain = names.map { |name| [name, [false, true]] }.to_h
+        complete_keys = expected_domain.values.first.product(*expected_domain.values.drop(1)).map do |values|
+          JSON.generate(names.zip(values).to_h)
+        end
+        return repair_error("REPAIR_DOMAIN_INCOMPLETE", "examples do not cover the complete Boolean domain",
+          domain_size: domain_size, observed_rows: rows_by_input.length) unless (complete_keys - rows_by_input.keys).empty?
+
+        candidates = boolean_repair_grammar(names)
+        return repair_error("REPAIR_SEARCH_LIMIT", "bounded grammar has #{candidates.length} candidates; limit is #{max_candidates}",
+          searched: max_candidates) if candidates.length > max_candidates
+        matching = candidates.select do |candidate|
+          evaluator = IR::Expression.new(candidate)
+          examples.all? { |example| evaluator.evaluate(example.fetch(:input).transform_keys(&:to_s)) == example.fetch(:expected) }
+        rescue IR::ParseError, KeyError, TypeError, NoMethodError
+          false
+        end
+        return repair_error("REPAIR_NO_CANDIDATE", "no candidate in the bounded Boolean grammar matches the complete table",
+          searched: candidates.length, domain_size: domain_size) if matching.empty?
+
+        selected = matching.min_by { |candidate| [boolean_operator_count(candidate), candidate.length, candidate] }
+        repaired_source = source.sub(old_expression, selected)
+        # Replay the candidate against the full independent row set after the
+        # source substitution. Keep this separate from grammar enumeration.
+        raise "REPAIR_REPLAY_FAILED" unless examples.all? do |example|
+          IR::Expression.new(selected).evaluate(example.fetch(:input).transform_keys(&:to_s)) == example.fetch(:expected)
+        end
+        { status: "PROPOSED_REPAIR", approved: false, proof_status: "NOT_PROVED",
+          reason_codes: %w[PROPOSAL_ONLY NO_APPROVAL NO_FORMAL_PROOF],
+          candidate_expression: selected, repaired_source: repaired_source,
+          source_digest: Digest::SHA256.hexdigest(source), repaired_digest: Digest::SHA256.hexdigest(repaired_source),
+          domain_size: domain_size, replayed_rows: examples.length, searched: candidates.length,
+          matching_candidates: matching.length,
+          selection_rule: "minimum operator count, then length, then lexical order",
+          scope: "complete finite Boolean truth table and bounded expression grammar" }
+      rescue IR::ParseError, KeyError, ArgumentError => error
+        repair_error("REPAIR_ANALYSIS_ERROR", error.message)
+      end
+
       private
 
       def grammar(names, output)
@@ -85,6 +154,30 @@ module RubyVow
           end
         end
         expressions.uniq.sort
+      end
+
+      def boolean_repair_grammar(names)
+        terms = names + %w[true false]
+        atoms = terms + names.map { |name| "(!#{name})" }
+        simple = terms.product(terms).flat_map do |left, right|
+          next [] if left > right
+          ["(#{left} && #{right})", "(#{left} || #{right})"]
+        end
+        inner = (atoms + simple).uniq
+        nested = atoms.product(simple).flat_map do |atom, expression|
+          ["(#{atom} && #{expression})", "(#{expression} && #{atom})",
+            "(#{atom} || #{expression})", "(#{expression} || #{atom})"]
+        end
+        (atoms + simple + nested).uniq.sort
+      end
+
+      def boolean_operator_count(expression)
+        expression.scan(/&&|\|\||!|==|!=/).length
+      end
+
+      def repair_error(code, message, extra = {})
+        { status: "UNKNOWN", approved: false, proof_status: "NOT_PROVED",
+          reason_codes: [code, "NO_APPROVAL", "NO_FORMAL_PROOF"], errors: [message] }.merge(extra)
       end
 
       def value_kind(value)

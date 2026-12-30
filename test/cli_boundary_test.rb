@@ -42,9 +42,13 @@ class RubyVowCliBoundaryTest < Minitest::Test
   end
 
   def test_refuted_has_exit_one
-    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "observed", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => { "x" => -1 } }
-    code, = with_cli({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
-    assert_equal 1, code
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "independently_replayed_counterexample", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => { "x" => -1 } }
+    assert_equal 1, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
+  end
+
+  def test_malformed_refutation_is_rejected
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "independently_replayed_counterexample", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => "x=-1" }
+    assert_equal 4, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
   end
 
   def test_missing_required_evidence_fields_is_unknown

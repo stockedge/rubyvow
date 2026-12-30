@@ -39,6 +39,28 @@ The seed can be supplied on the command line with `--seed`; `--runs` overrides t
 
 The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CANDIDATE`, `SEARCH_LIMIT`, or `UNKNOWN`. Candidates are proposals only. They are never approved automatically and the source is never edited.
 
+`repair` accepts a source string, one old expression, and a complete Boolean truth table. It searches a bounded grammar, selects a deterministic candidate, substitutes it in memory, and replays every row before returning `PROPOSED_REPAIR`:
+
+```json
+{
+  "source": "class Policy; def self.allowed?(same_tenant:, admin:, owner:); admin || (same_tenant && owner); end; end",
+  "old_expression": "admin || (same_tenant && owner)",
+  "max_candidates": 20000,
+  "examples": [
+    { "input": { "same_tenant": false, "admin": false, "owner": false }, "expected": false },
+    { "input": { "same_tenant": false, "admin": false, "owner": true }, "expected": false },
+    { "input": { "same_tenant": false, "admin": true, "owner": false }, "expected": false },
+    { "input": { "same_tenant": false, "admin": true, "owner": true }, "expected": false },
+    { "input": { "same_tenant": true, "admin": false, "owner": false }, "expected": false },
+    { "input": { "same_tenant": true, "admin": false, "owner": true }, "expected": true },
+    { "input": { "same_tenant": true, "admin": true, "owner": false }, "expected": true },
+    { "input": { "same_tenant": true, "admin": true, "owner": true }, "expected": true }
+  ]
+}
+```
+
+The table must contain every Boolean input combination. The result includes the proposed source, candidate counts, replayed row count, and source digests. It always reports `approved: false` and `proof_status: NOT_PROVED`; the command does not write files or grant approval. Exit code 3 means the result is a proposal requiring review.
+
 ## Equivalence alias
 
 `prove-equivalent LEFT.rb RIGHT.rb` calls the existing source equivalence checker. `--left-target` and `--right-target` identify the methods; both default to `call`. A solver result can be `SMT_VALID`, a concrete mismatch can be `REFUTED`, and unsupported or unavailable evidence remains `UNKNOWN`. `SMT_VALID` is not `PROVED`.
@@ -53,4 +75,4 @@ The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CA
 
 ## Acceptance status
 
-These commands are available through the executable packaged in the gem. Installed-gem tests exercise the command surface across seeded sampling and shrink/replay, finite search, synthesis, equivalence, source-check aliases, effects, spec diff, report, package install/list/audit, LSP, and guarded build. PBT reports include generator/reject counts; the current generators reject no generated values. A changed contract with no trusted approval returns `UNAPPROVED_CHANGE`. The focused T39 suite passes its command and replay criteria. `build --verified` still requires protected release evidence under the separate T48 gate.
+These commands are available through the executable packaged in the gem. Installed-gem tests exercise the command surface across seeded sampling and shrink/replay, finite search, synthesis, complete-table repair proposals, equivalence, source-check aliases, effects, spec diff, report, package install/list/audit, LSP, and guarded build. PBT reports include generator/reject counts; the current generators reject no generated values. A changed contract with no trusted approval returns `UNAPPROVED_CHANGE`. The focused T39 suite covers its command and replay criteria. `build --verified` still requires protected release evidence under the separate T48 gate.

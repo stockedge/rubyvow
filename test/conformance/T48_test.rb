@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/cli'
 
 class T48DependencyClosureTest < Minitest::Test
   def setup
@@ -64,6 +66,15 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status)
     assert_equal true, report.dig(:candidate_replay, :valid)
+    independent = @checker.replay_candidate(report: report, manifest: {
+      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
+      targets: report[:target], source_manifest: report[:input_manifest],
+      expected_keys: report[:expected_keys],
+      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
+    })
+    assert_equal 'CANDIDATE_REPLAYED', independent[:status]
+    assert_equal false, independent[:promotion_eligible]
+    assert independent[:replay_digest].match?(/\A[0-9a-f]{64}\z/)
 
     manifest = {
       schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
@@ -92,6 +103,97 @@ class T48DependencyClosureTest < Minitest::Test
     changed_type[changed_type.keys.first] = 'unapproved changed axiom type'
     type_swap = @checker.check(report: report, manifest: manifest.merge(allowed_axiom_types: changed_type))
     assert_equal 'REPORT_NOT_PROVED', type_swap.dig(:errors, 0, :code)
+  end
+
+  def test_claimed_proof_without_external_signed_checker_approval_cannot_publish
+    source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
+    report = RubyVow::Core.check(source, replay_candidate: true)
+    manifest = {
+      schema: 1, artifact_kind: 'release_source', synthetic_fixture: false,
+      targets: report[:target], source_manifest: report[:input_manifest],
+      expected_keys: report[:expected_keys],
+      allowed_axiom_types: RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES
+    }
+    claimed = Marshal.load(Marshal.dump(report))
+    claimed[:status] = 'PROVED'
+    claimed[:complete] = true
+    claimed[:independent_checker] = true
+    claimed[:replay_result] = 'PROVED'
+
+    gated = @checker.check(report: claimed, manifest: manifest,
+      trusted_checker_digest: claimed[:checker_digest],
+      trusted_checker_approval_file: nil, trusted_checker_approval_sha256: nil,
+      trusted_checker_approval_public_key_file: nil,
+      trusted_checker_approval_public_key_sha256: nil)
+    assert_equal 'UNKNOWN', gated[:status]
+    assert_equal 'TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', gated.dig(:errors, 0, :code)
+    assert_equal false, gated[:promotion_eligible]
+
+    Dir.mktmpdir('rubyvow-t48-build-') do |directory|
+      evidence = File.join(directory, 'claimed-report.json')
+      build_manifest = File.join(directory, 'build-manifest.json')
+      output = File.join(directory, 'published')
+      File.write(evidence, JSON.generate(claimed))
+      File.write(build_manifest, JSON.generate(manifest))
+      code = nil
+      stdout, = capture_io do
+        code = RubyVow::CLI.build_verified({ verified: true, evidence: evidence,
+          manifest: build_manifest, output: output, format: 'json' })
+      end
+      assert_equal 3, code, stdout
+      refute File.exist?(output)
+      assert_empty Dir.glob("#{output}.stage-*")
+    end
+  end
+
+  def test_scoped_approval_signature_is_verified_with_test_only_key
+    source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
+    report = JSON.parse(JSON.generate(RubyVow::Core.check(source, replay_candidate: true)))
+    root = File.expand_path('../..', __dir__)
+    test_key = OpenSSL::PKey.generate_key('ED25519')
+    payload = {
+      'schema' => 1, 'status' => 'APPROVED', 'approval_id' => 'test-only-approval',
+      'issuer' => 'isolated T48 test', 'issued_at' => 'test-only', 'scope' => 'release_source',
+      'checker_digest' => report['checker_digest'],
+      'checker_manifest_digest' => @checker.checker_manifest_digest_for(root),
+      'targets' => report['target'], 'policy_digest' => report['policy_digest'],
+      'goal_digest' => report['goal_digest'], 'expected_keys' => report['expected_keys'],
+      'source_manifest' => report['input_manifest']
+    }
+    signature = Base64.strict_encode64(test_key.sign(nil, @checker.canonical_json(payload)))
+
+    Dir.mktmpdir('rubyvow-t48-test-key-') do |directory|
+      approval_file = File.join(directory, 'approval.json')
+      public_key_file = File.join(directory, 'test-only-public.pem')
+      File.write(public_key_file, test_key.public_to_pem)
+      File.write(approval_file, JSON.generate(payload.merge('signature' => signature)))
+      options = { report: @checker.stringify(report), repository_root: root,
+        checker_digest: report['checker_digest'], approval_file: approval_file,
+        approval_sha256: Digest::SHA256.file(approval_file).hexdigest,
+        public_key_file: public_key_file,
+        public_key_sha256: Digest::SHA256.file(public_key_file).hexdigest }
+      verified = @checker.external_checker_approval(**options)
+      assert_equal 'VALID', verified[:status], verified.inspect
+      assert_equal 'release_source', verified.dig(:approval, :scope)
+      assert_equal payload['checker_manifest_digest'], verified.dig(:approval, :checker_manifest_digest)
+
+      wrong_scope = payload.merge('scope' => 'test_only')
+      File.write(approval_file, JSON.generate(wrong_scope.merge('signature' => signature)))
+      options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      scope_mismatch = @checker.external_checker_approval(**options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_INVALID', scope_mismatch.dig(:errors, 0, :code)
+
+      wrong_policy = payload.merge('policy_digest' => 'f' * 64)
+      File.write(approval_file, JSON.generate(wrong_policy.merge('signature' => signature)))
+      options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      policy_mismatch = @checker.external_checker_approval(**options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_MISMATCH', policy_mismatch.dig(:errors, 0, :code)
+
+      File.write(approval_file, JSON.generate(payload.merge('signature' => Base64.strict_encode64("x" * 64))))
+      options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      tampered = @checker.external_checker_approval(**options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_SIGNATURE_INVALID', tampered.dig(:errors, 0, :code)
+    end
   end
 
   def test_replayed_proof_cannot_be_replaced_with_a_different_claim

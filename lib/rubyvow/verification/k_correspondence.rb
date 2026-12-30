@@ -22,6 +22,11 @@ module RubyVow
 
         ruby = erase_frontend_syntax(source, frontend.methods)
         exceptions = method[:clauses].select { |clause| clause[:kind] == 'fails' }.flat_map { |clause| clause[:text].split(',').map(&:strip) }
+        builtin_exceptions = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        missing_exceptions = exceptions - frontend.exceptions.keys - builtin_exceptions
+        unless missing_exceptions.empty?
+          return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'FRONTEND_UNDECLARED_EXCEPTION', message: "Exception #{missing_exceptions.first} needs a top-level declaration" }], reason_codes: ['K_UNSUPPORTED'] }
+        end
         records = frontend.records.to_h { |name, fields| [name, fields.map { |field| field[:name] }] }
         parameter_types = method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
         result = check(ruby, target: target, parameter_types: parameter_types, ir_override: ir_override,
@@ -74,7 +79,11 @@ module RubyVow
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
                          assumptions: ['Prism-to-K and K-to-Lean encoders preserve source semantics'],
-                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term, emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true, record_declarations: @record_declarations, declared_exceptions: @declared_exceptions },
+                         evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term,
+                                     reparsed_ir_term: emit_ir_ast(reparsed_ir_tree), reparsed_ir_tree: reparsed_ir_tree,
+                                     reparsed_ir_digest: Digest::SHA256.hexdigest(JSON.generate(reparsed_ir_tree)),
+                                     emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true,
+                                     record_declarations: @record_declarations, declared_exceptions: @declared_exceptions },
                          counterexample: nil, reason_codes: ['K_TRANSLATION_TCB'] }
           return { status: 'CONDITIONAL', obligations: [obligation], errors: [] }
         end

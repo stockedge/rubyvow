@@ -224,7 +224,7 @@ class T35KCorrespondenceTest < Minitest::Test
   def test_frontend_bound_record_and_exception_declarations_drive_k_lowering
     source = <<~RBV
       record Point(left: Integer, middle: Integer, right: Integer)
-      exception TypeError
+      exception RejectionError
       class Rule
         verified def self.bump(value: Integer) -> Integer
           ensures result == value + 1
@@ -235,9 +235,9 @@ class T35KCorrespondenceTest < Minitest::Test
           Point.new(x, x + 1, bump(x) + 1).right
         end
         verified def self.fail_now(x: Integer) -> Integer
-          fails TypeError
-          ensures_on TypeError, true
-          raise TypeError
+          fails RejectionError
+          ensures_on RejectionError, true
+          raise RejectionError
         end
       end
     RBV
@@ -245,23 +245,32 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_empty parsed.errors
     assert_equal %w[left middle right], parsed.records.fetch('Point').map { |field| field.fetch(:name) }
     assert_equal %w[Integer Integer Integer], parsed.records.fetch('Point').map { |field| field.fetch(:type) }
-    assert_equal ['TypeError'], parsed.exceptions.keys
+    assert_equal ['RejectionError'], parsed.exceptions.keys
 
     projected = K.new.check_frontend(source, target: 'Rule.project')
     assert_equal 'CONDITIONAL', projected[:status], projected.inspect
     assert_equal %w[left middle right], projected.dig(:frontend_declarations, :records, 'Point').map { |field| field.fetch(:name) }
     assert projected.dig(:obligations, 0, :evidence, :emitted_ruby_reparsed)
+    assert_equal projected.dig(:obligations, 0, :evidence, :ir_term),
+                 projected.dig(:obligations, 0, :evidence, :reparsed_ir_term)
     assert_equal Digest::SHA256.hexdigest(projected.dig(:obligations, 0, :evidence, :emitted_ruby)),
                  projected.dig(:obligations, 0, :evidence, :emitted_ruby_digest)
+    assert_equal Digest::SHA256.hexdigest(JSON.generate(projected.dig(:obligations, 0, :evidence, :reparsed_ir_tree))),
+                 projected.dig(:obligations, 0, :evidence, :reparsed_ir_digest)
 
     raised = K.new.check_frontend(source, target: 'Rule.fail_now')
     assert_equal 'CONDITIONAL', raised[:status], raised.inspect
-    assert_equal ['TypeError'], raised.dig(:frontend_declarations, :exceptions)
+    assert_equal ['RejectionError'], raised.dig(:frontend_declarations, :exceptions)
 
-    undeclared = source.sub('raise TypeError', 'raise ArgumentError')
+    undeclared = source.sub(/^exception RejectionError\n/, '')
     rejected = K.new.check_frontend(undeclared, target: 'Rule.fail_now')
     assert_equal 'UNKNOWN', rejected[:status]
-    assert_includes rejected[:reason_codes], 'K_UNSUPPORTED'
+    assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'FRONTEND_UNDECLARED_EXCEPTION'
+
+    raise_mismatch = source.sub('raise RejectionError', 'raise ArgumentError')
+    rejected_raise = K.new.check_frontend(raise_mismatch, target: 'Rule.fail_now')
+    assert_equal 'UNKNOWN', rejected_raise[:status]
+    assert_includes rejected_raise[:reason_codes], 'K_UNSUPPORTED'
 
     unknown_field = source.sub('.right', '.depth')
     rejected_field = K.new.check_frontend(unknown_field, target: 'Rule.project')

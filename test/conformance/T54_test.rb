@@ -62,6 +62,10 @@ class T54FaultControlsTest < Minitest::Test
     checked = RubyVow::Verification::Lean.new.check(source, timeout_seconds: 180)
     assert checked[:valid], checked[:output]
     assert_includes checked[:output], "'accepted_post_soundness' depends on axioms:"
+    assert_includes checked[:output], "'RubyVow.Soundness.accept_sound' depends on axioms:"
+    assert_includes checked[:output], "'RubyVow.Soundness.fullK_accept_sound' depends on axioms:"
+    assert_includes checked[:output], "'RubyVow.Soundness.withdraw_positive_accepted' does not depend on any axioms"
+    assert_includes checked[:output], "'RubyVow.Soundness.withdraw_positive_is_sound' depends on axioms:"
     assert_equal [], checked[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
 
     mutant = source.sub("  unfold accepts at haccepted\n  rw [eval_preserved, erased_preserved]\n  exact haccepted",
@@ -69,6 +73,20 @@ class T54FaultControlsTest < Minitest::Test
     refute_equal source, mutant
     rejected = RubyVow::Verification::Lean.new.check(mutant, timeout_seconds: 180)
     refute rejected[:valid], "K acceptance soundness theorem mutation unexpectedly compiled"
+
+    contract_mutant = source.sub(
+      "source = withdrawSource ∧\n    contract = .withdraw ∧",
+      "source = withdrawSource ∨\n    contract = .withdraw ∧")
+    refute_equal source, contract_mutant, "accept contract decision mutation did not reach its target"
+    rejected_contract = RubyVow::Verification::Lean.new.check(contract_mutant, timeout_seconds: 180)
+    refute rejected_contract[:valid], "accept_sound accepted an unchecked contract branch"
+
+    translation_mutant = source.sub(
+      "policy.requiredTargets ≠ [] ∧ body = lower source",
+      "policy.requiredTargets ≠ [] ∨ body = lower source")
+    refute_equal source, translation_mutant, "full-K translation guard mutation did not reach its target"
+    rejected_translation = RubyVow::Verification::Lean.new.check(translation_mutant, timeout_seconds: 180)
+    refute rejected_translation[:valid], "full-K accept dropped exact source/output binding"
   end
 
   private

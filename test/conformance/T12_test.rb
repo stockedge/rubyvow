@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "open3"
 require "json"
+require "digest"
 require "pathname"
 require "tmpdir"
 require "fileutils"
@@ -16,6 +17,13 @@ class T12Test < Minitest::Test
     app_root, gem_home, contract_path, spec_path, truth_table_path, base_gem_path = ARGV
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
+    repaired_policy_path = ENV["RUBYVOW_T40_REPAIRED_POLICY"]
+    if repaired_policy_path && !repaired_policy_path.empty?
+      require "digest"
+      repaired_policy_path = File.realpath(repaired_policy_path)
+      File.binwrite(File.join(app_root, "app/policies/document_policy.rb"), File.binread(repaired_policy_path))
+      puts "T40_REPAIRED_POLICY_LOADED=#{Digest::SHA256.file(repaired_policy_path).hexdigest}"
+    end
     require "fileutils"
     require "open3"
     require File.join(app_root, "config/environment")
@@ -68,6 +76,25 @@ class T12Test < Minitest::Test
       env = row.slice("same_tenant", "admin", "owner")
       actual = expression.evaluate(env)
       abort "Bool truth table mismatch for #{env.inspect}: #{actual.inspect}" unless actual == row.fetch("allowed")
+    end
+    puts "T40_PHASE=language BOOL_ROWS=#{oracle.length}"
+    if repaired_policy_path && !repaired_policy_path.empty?
+      saved_actor = actor
+      saved_document = document
+      oracle.each do |row|
+        actor = User.create!(tenant_id: row.fetch("same_tenant") ? 10 : 20, admin: row.fetch("admin"))
+        document = Document.create!(tenant_id: 10,
+          owner_id: row.fetch("owner") ? actor.id : actor.id + 10_000, status: "pending")
+        response = request.call
+        actual = response.status == 204
+        state = Document.find(document.id).status
+        expected = row.fetch("allowed")
+        abort "T40 repaired Rack policy mismatch for #{row.inspect}: #{response.status}/#{state}" unless
+          actual == expected && state == (expected ? "approved" : "pending")
+      end
+      actor = saved_actor
+      document = saved_document
+      puts "T40_REPAIRED_RACK=#{oracle.length}:PASS"
     end
     mutant_source = File.read(contract_path).sub(
       "    same_tenant && (admin || owner)\n",
@@ -180,6 +207,8 @@ class T12Test < Minitest::Test
       assert path_status.success?
       env = { "RAILS_ENV" => "test", "RUBYVOW_Z3" => z3, "RUBYOPT" => nil, "GEM_HOME" => gem_home,
               "GEM_PATH" => [gem_home, base_gem_path.strip].join(File::PATH_SEPARATOR) }
+      repaired_policy = ENV["RUBYVOW_T40_REPAIRED_POLICY"]
+      env["RUBYVOW_T40_REPAIRED_POLICY"] = repaired_policy if repaired_policy && !repaired_policy.empty?
       stdout, stderr, status = Open3.capture3(env, ruby, "-e", RAILS_HARNESS,
                                               app_root, gem_home,
                                               File.join(app_root, "specs/document_policy.rbv"),
@@ -190,9 +219,29 @@ class T12Test < Minitest::Test
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
       assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
       assert_includes stdout, "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
-      evidence_line = stdout.lines.find { |line| line.include?("BOOL_ROWS=8") }
-      refute_nil evidence_line, "T12 omitted its compact scenario evidence line"
-      puts "E2E_CHILD=T12 #{evidence_line.strip}"
+      if repaired_policy && !repaired_policy.empty?
+        assert_includes stdout, "T40_REPAIRED_POLICY_LOADED=#{Digest::SHA256.file(repaired_policy).hexdigest}"
+        assert_includes stdout, "T40_REPAIRED_RACK=8:PASS"
+        assert_includes stdout, "T40_PHASE=language BOOL_ROWS=8"
+      end
+      required_markers = [
+        "RUBYVOW_LOAD_AUDIT=PASS",
+        "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403",
+        "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS",
+        "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
+      ]
+      required_markers.each do |marker|
+        evidence_line = stdout.lines.find { |line| line.include?(marker) }
+        refute_nil evidence_line, "T12 omitted nested scenario evidence: #{marker}"
+        puts "E2E_CHILD=T12 #{evidence_line.strip}"
+      end
+      if repaired_policy && !repaired_policy.empty?
+        ["T40_REPAIRED_POLICY_LOADED=", "T40_REPAIRED_RACK=8:PASS", "T40_PHASE=language BOOL_ROWS=8"].each do |marker|
+          evidence_line = stdout.lines.find { |line| line.include?(marker) }
+          refute_nil evidence_line, "T12 omitted repaired-policy evidence: #{marker}"
+          puts "E2E_CHILD=T12 #{evidence_line.strip}"
+        end
+      end
     end
   end
 end
