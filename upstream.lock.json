@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "dependencies": {
+    "rubylemma": {
+      "repository": "https://github.com/stockedge/rubylemma.git",
+      "revision": "415f583d81b16fcb8185e1ba1e2969c956b95342",
+      "checkout_mode": "shallow-read-only",
+      "license": "MIT",
+      "observed_at": "2026-12-30"
+    }
+  },
+  "runtime_probe": {
+    "ruby": "4.0.10",
+    "engine": "ruby",
+    "platform": "x64-mingw-ucrt",
+    "bundle_executable_on_path": false,
+    "bundler_via_ruby_s": "2.4.19",
+    "rails_executable": false,
+    "sqlite3_executable": false,
+    "native_build_make": false,
+    "rails_fixture_lock": {
+      "rails": "8.0.5.2",
+      "sqlite3": "2.6.0",
+      "rspec-rails": "8.0.5"
+    },
+    "isolated_bundle_install": "blocked: make unavailable for bigdecimal/sqlite3 native extensions"
+  },
+  "rails_compatibility": "not measured; fixture dependencies unavailable on probe host",
+  "solver_probe": {
+    "z3_executable": "work/z3_solver/z3_solver-5.3.3.0.data/data/bin/z3.exe",
+    "version": "5.3.3.0",
+    "source": "z3-solver wheel, extracted into isolated work/"
+  }
+}

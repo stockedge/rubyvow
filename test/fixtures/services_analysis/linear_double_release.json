@@ -1,0 +1,13 @@
+{
+  "resource_paths": [
+    {
+      "outcome": "normal",
+      "events": [
+        { "op": "acquire", "name": "handle" },
+        { "op": "release", "name": "handle" },
+        { "op": "release", "name": "handle" },
+        { "op": "scope_exit" }
+      ]
+    }
+  ]
+}

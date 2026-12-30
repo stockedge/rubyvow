@@ -1,0 +1,10 @@
+# rubyvow: 1
+class AccountMath
+  verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
+    pure
+    requires balance >= 0 && amount > 0 && amount <= balance
+    ensures result == balance - amount
+    ensures result >= 0
+    balance - amount
+  end
+end

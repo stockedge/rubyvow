@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "cases": [
+    { "sql": "SELECT id FROM users WHERE id = ?", "expected": "read" },
+    { "sql": "-- query\nSELECT count(*) FROM documents", "expected": "read" },
+    { "sql": "INSERT INTO audit_events (event) VALUES (?)", "expected": "write" },
+    { "sql": "UPDATE users SET active = 0 WHERE id = ?", "expected": "write" },
+    { "sql": "DELETE FROM sessions WHERE expires_at < ?", "expected": "write" },
+    { "sql": "CREATE TABLE records (id INTEGER PRIMARY KEY)", "expected": "write" },
+    { "sql": "BEGIN IMMEDIATE TRANSACTION", "expected": "transaction" },
+    { "sql": "ROLLBACK TO SAVEPOINT nested", "expected": "transaction" },
+    { "sql": "WITH selected AS (SELECT 1) SELECT * FROM selected", "expected": "unknown" },
+    { "sql": "PRAGMA journal_mode = WAL", "expected": "unknown" },
+    { "sql": "VACUUM", "expected": "unknown" },
+    { "sql": "CALL vendor_operation()", "expected": "unknown" }
+  ]
+}

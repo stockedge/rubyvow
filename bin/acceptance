@@ -1,0 +1,5 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "../lib/rubyvow/acceptance"
+exit RubyVow::Acceptance.run(ARGV)

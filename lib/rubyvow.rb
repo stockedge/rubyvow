@@ -1,0 +1,15 @@
+# frozen_string_literal: true
+
+require_relative "rubyvow/version"
+require_relative "rubyvow/core"
+require_relative "rubyvow/evidence_checker"
+require_relative "rubyvow/runtime/services"
+require_relative "rubyvow/runtime/resources"
+require_relative "rubyvow/runtime/result"
+require_relative "rubyvow/runtime/tasks"
+require_relative "rubyvow/rails/snapshot"
+require_relative "rubyvow/rails/active_record"
+require_relative "rubyvow/adapters/rubylemma"
+require_relative "rubyvow/analysis/services"
+require_relative "rubyvow/analysis/source_effects"
+require_relative "rubyvow/cli"

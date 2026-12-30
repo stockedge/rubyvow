@@ -1,0 +1,11 @@
+{
+  "task_scopes": [
+    {
+      "limit": 1,
+      "events": [
+        { "op": "fork", "task": "child", "escapes": true },
+        { "op": "scope_exit" }
+      ]
+    }
+  ]
+}

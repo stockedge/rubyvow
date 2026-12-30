@@ -1,0 +1,165 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+module RubyVow
+  module Core
+    def self.check(_path) = {}
+  end
+end
+require_relative "../lib/rubyvow/cli"
+require "json"
+require "stringio"
+
+class RubyVowCliBoundaryTest < Minitest::Test
+  class << RubyVow::Core
+    alias_method :real_check_for_test, :check if method_defined?(:check)
+    attr_accessor :test_result
+    def check(_path) = test_result
+  end
+
+  def with_cli(result)
+    RubyVow::Core.test_result = result
+    RubyVow::Core.define_singleton_method(:check) { |_path| test_result }
+    out = StringIO.new
+    old = $stdout
+    $stdout = out
+    code = RubyVow::CLI.run(["check", __FILE__, "--format", "json"])
+    [code, JSON.parse(out.string)]
+  ensure
+    $stdout = old
+  end
+
+  def test_empty_obligation_set_is_unknown
+    code, json = with_cli({ "schema" => 3, "status" => "PROVED", "obligations" => [] })
+    assert_equal 3, code
+    assert_equal [], json["obligations"]
+  end
+
+  def test_solver_success_without_kernel_evidence_is_not_proved
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "PROVED", "scope" => "ir", "backend" => "smt", "assurance" => "solver_valid", "basis" => "producer", "source_digest" => "abc", "spec_digest" => "def", "assumptions" => [] }
+    code, = with_cli({ "schema" => 3, "status" => "PROVED", "obligations" => [obligation] })
+    assert_equal 3, code
+  end
+
+  def test_refuted_has_exit_one
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "observed", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => { "x" => -1 } }
+    code, = with_cli({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
+    assert_equal 1, code
+  end
+
+  def test_missing_required_evidence_fields_is_unknown
+    code, = with_cli({ "schema" => 3, "status" => "PROVED", "obligations" => [{ "id" => "o1", "status" => "PROVED" }] })
+    assert_equal 3, code
+  end
+
+  def test_unknown_status_cannot_replay_as_final_evidence
+    require_relative "../lib/rubyvow/evidence"
+    require "tempfile"
+    doc = { schema: 3, run_id: "test-run", target: "2.0", status: "UNKNOWN", complete: false, suites: [], source_digest: "x", plan_digest: "y" }
+    Tempfile.create(["rubyvow", ".json"]) do |f|
+      f.write(JSON.generate(doc)); f.flush
+      oldout = $stdout; sink = StringIO.new; $stdout = sink
+      code = RubyVow::Evidence.replay(["--input", f.path, "--clean"])
+      assert_equal 3, code
+      assert_equal "REJECTED", JSON.parse(sink.string)["status"]
+    ensure
+      $stdout = oldout
+    end
+  end
+
+  def test_producer_cannot_promote_tested_suite_to_final_proof
+    require_relative "../lib/rubyvow/evidence"
+    require "tempfile"
+    sha = "a" * 64
+    doc = { schema: 3, run_id: "test-run", target: "2.0", status: "PROVED", complete: true,
+      independent_checker: true, source_digest: sha, plan_digest: sha,
+      suites: [{ status: "TESTED", independent_checker: false, exit_code: 0, expected: 1, executed: 1, evidence_digest: sha, command: "test" }] }
+    Tempfile.create(["rubyvow", ".json"]) do |f|
+      f.write(JSON.generate(doc)); f.flush
+      oldout = $stdout; sink = StringIO.new; $stdout = sink
+      code = RubyVow::Evidence.replay(["--input", f.path, "--clean"])
+      assert_equal 3, code
+      assert_equal "REJECTED", JSON.parse(sink.string)["status"]
+    ensure
+      $stdout = oldout
+    end
+  end
+
+  def test_ledger_rejects_done_without_machine_checked_evidence
+    require_relative "../lib/rubyvow/ledger"
+    items = plan_items
+    items.first["state"] = "DONE"
+    error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items) }
+    assert_match(/without evidence/, error.message)
+  end
+
+  def test_ledger_rejects_duplicate_ids
+    require_relative "../lib/rubyvow/ledger"
+    items = plan_items
+    items[1]["id"] = "V00"
+    error = assert_raises(RuntimeError) { RubyVow::Ledger.validate!(items) }
+    assert_match(/duplicate/, error.message)
+  end
+
+  def test_independent_checker_matches_source_targets_and_claims
+    require_relative "../lib/rubyvow/evidence_checker"
+    path = File.expand_path("withdraw.rbv", __dir__)
+    expected = RubyVow::EvidenceChecker.expected_from_source(path)
+    obligations = expected[:obligations].map do |o|
+      { "id" => o["id"], "claim" => "requires -> #{o['claim']}", "status" => "UNKNOWN", "source_digest" => expected[:digest] }
+    end
+    report = { "target" => expected[:obligations].map { |o| o["target"] }.uniq, "policy_digest" => expected[:digest],
+      "expected_keys" => obligations.map { |o| o["id"] }, "checked_keys" => [], "obligations" => obligations }
+    assert RubyVow::EvidenceChecker.verify(path, report)[:valid]
+  end
+
+  def test_independent_checker_rejects_omitted_duplicate_and_altered_claim
+    require_relative "../lib/rubyvow/evidence_checker"
+    path = File.expand_path("withdraw.rbv", __dir__)
+    expected = RubyVow::EvidenceChecker.expected_from_source(path)
+    obligations = expected[:obligations].map do |o|
+      { "id" => o["id"], "claim" => "requires -> #{o['claim']}", "status" => "UNKNOWN", "source_digest" => expected[:digest] }
+    end
+    obligations[0]["claim"] = "requires -> result == 0"
+    obligations[1]["id"] = obligations[0]["id"]
+    report = { "target" => ["AccountMath.other"], "policy_digest" => expected[:digest],
+      "expected_keys" => expected[:obligations].map { |o| o["id"] }, "checked_keys" => [], "obligations" => obligations }
+    result = RubyVow::EvidenceChecker.verify(path, report)
+    refute result[:valid]
+    assert_includes result[:errors], "TARGET_SET_MISMATCH"
+    assert_includes result[:errors], "OBLIGATION_DUPLICATE"
+    assert result[:errors].any? { |e| e.start_with?("CLAIM_MISMATCH:") }
+    assert_includes result[:errors], "OBLIGATION_COVERAGE_MISMATCH"
+  end
+
+  def test_evidence_replay_rejects_source_digest_tampering
+    require_relative "../lib/rubyvow/evidence"
+    require "tmpdir"
+    Dir.mktmpdir("rubyvow-replay") do |dir|
+      source = File.join(dir, "source.rbv")
+      report_path = File.join(dir, "report.json")
+      input = File.join(dir, "final.json")
+      File.write(source, "# rubyvow: 1\n")
+      File.write(report_path, "{}\n")
+      report_digest = Digest::SHA256.file(report_path).hexdigest
+      fake_suites = RubyVow::Acceptance::SUITES.map do |name|
+        { name: name, status: "PROVED", independent_checker: true, exit_code: 0, expected: 1, executed: 1, evidence_digest: "a" * 64, command: "test" }
+      end
+      doc = { schema: 3, run_id: "tamper", target: "2.0", status: "PROVED", complete: true,
+        independent_checker: true, source_digest: "x", plan_digest: "y", suites: fake_suites,
+        sources: [{ source_path: "source.rbv", report_path: "report.json", source_digest: "0" * 64, report_digest: report_digest }] }
+      File.write(input, JSON.generate(doc))
+      oldout = $stdout; sink = StringIO.new; $stdout = sink
+      code = RubyVow::Evidence.replay(["--input", input])
+      assert_equal 3, code
+      assert_match(/source digest mismatch/, JSON.parse(sink.string).dig("errors", 0, "message"))
+    ensure
+      $stdout = oldout
+    end
+  end
+
+  def plan_items
+    (0..42).map { |n| { "id" => format("V%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } } +
+      (1..54).map { |n| { "id" => format("T%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } }
+  end
+end

@@ -1,0 +1,248 @@
+# frozen_string_literal: true
+
+module RubyVow
+  module Frontend
+    class Source
+      attr_reader :path, :source
+
+      def initialize(path, source, source_path: nil)
+        @path = path
+        @source = source.dup.force_encoding(Encoding::UTF_8)
+        @source_path = source_path
+      end
+
+      def parse
+        errors = []
+        unless source.valid_encoding?
+          return Result.new([], [{ code: 'INVALID_UTF8', message: 'RubyVow source must be UTF-8', line: 1, column: 0 }])
+        end
+        return parse_comment_contracts(errors) if File.extname(path) == '.rb'
+        return parse_sidecar_contracts(errors) if File.extname(path) == '.rbvs'
+        methods = []
+        lines = source.lines
+        i = 0
+        klass = nil
+        while i < lines.length
+          line = lines[i]
+          if (m = line.match(/^\s*class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*(?:#.*)?$/))
+            klass = m[1]
+          elsif line.match?(/^\s*end\s*(?:#.*)?$/)
+            klass = nil if klass
+          end
+          if (m = line.match(/^\s*(verified|total)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/))
+            method, next_i, err = read_method(lines, i, m, klass)
+            methods << method if method
+            errors << err if err
+            i = next_i
+          end
+          i += 1
+        end
+        duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
+        duplicates.each { |target| errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: nil, column: nil } }
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+      end
+
+      private
+
+      def parse_sidecar_contracts(errors)
+        implementation_path = @source_path || path.sub(/\.rbvs\z/, '.rb')
+        unless File.file?(implementation_path)
+          return Result.new([], [{ code: 'SOURCE_NOT_FOUND', message: "No implementation Ruby source found at #{implementation_path}", line: 1, column: 0 }])
+        end
+        impl = File.read(implementation_path, encoding: 'UTF-8')
+        parsed = Prism.parse(impl)
+        unless parsed.success?
+          return Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message, line: e.location.start_line, column: e.location.start_column } })
+        end
+        defs = []
+        walk_defs(parsed.value, nil, defs)
+        methods = []
+        lines = source.lines
+        lines.each_with_index do |line, ix|
+          spec = line.match(/^\s*spec\s+([A-Z]\w*(?:::[A-Z]\w*)*[.#][a-zA-Z_]\w*[!?=]?)\s*$/)
+          next unless spec
+          target = spec[1]
+          j = ix + 1
+          while j < lines.length && lines[j].strip.empty?; j += 1; end
+          sig = lines[j]&.match(/^\s*(verified|total)\s+\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/)
+          unless sig
+            errors << { code: 'INVALID_SIDECAR', message: 'Expected a verified typed signature after spec target', line: j + 1, column: 0 }
+            next
+          end
+          mode, params_text, return_type = sig.captures
+          clauses = []
+          j += 1
+          while j < lines.length && lines[j].strip != 'end'
+            text = lines[j].strip
+            if (c = text.match(/\A(requires|ensures)\s+(.+)\z/))
+              clauses << { kind: c[1], text: c[2], line: j + 1 }
+            elsif text == 'pure'
+              clauses << { kind: 'pure', text: '', line: j + 1 }
+            elsif !text.empty? && !text.start_with?('#')
+              errors << { code: 'UNSUPPORTED_CLAUSE', message: "Unsupported sidecar clause: #{text}", line: j + 1, column: 0 }
+            end
+            j += 1
+          end
+          params = params_text.split(',').map do |item|
+            m = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
+            m && { name: m[1], type: m[2] }
+          end
+          definition = defs.find { |d| d[:target] == target }
+          unless definition
+            errors << { code: 'TARGET_NOT_FOUND', message: "No implementation for #{target}", line: ix + 1, column: 0 }
+            next
+          end
+          unless params.all? && params.all? { |p| p[:type] == 'Integer' } && return_type.strip == 'Integer'
+            errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: j + 1, column: 0 }
+            next
+          end
+          body = definition[:body]
+          unless body && Prism.parse(body).success? && Prism.parse(body).value.statements.body.length == 1
+            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in implementation body', line: definition[:line], column: 0 }
+            next
+          end
+          methods << { mode: mode, target: target, name: definition[:name], class_name: definition[:class_name], singleton: definition[:singleton],
+                       params: params, return_type: return_type.strip, clauses: clauses, body: body.strip,
+                       body_line: definition[:line] + 1, header_line: j + 1 }
+        end
+        Result.new(methods, errors)
+      end
+
+      def parse_comment_contracts(errors)
+        parsed = Prism.parse(source)
+        unless parsed.success?
+          return Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message, line: e.location.start_line, column: e.location.start_column } })
+        end
+        comments = parsed.comments.to_h { |c| [c.location.start_line, c.slice] }
+        contracts = []
+        comments.keys.sort.each do |line_no|
+          first = comments[line_no].match(/^\s*#\s*@vow\s+(verified|total)\s+\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/)
+          next unless first
+          clauses = []
+          cursor = line_no + 1
+          while comments[cursor]&.match(/^\s*#\s*@/)
+            content = comments[cursor].sub(/^\s*#\s*@/, '').strip
+            if content == 'pure'
+              clauses << { kind: 'pure', text: '', line: cursor }
+            elsif (c = content.match(/\A(requires|ensures)\s+(.+)\z/))
+              clauses << { kind: c[1], text: c[2], line: cursor }
+            else
+              errors << { code: 'UNKNOWN_CLAUSE', message: "Unrecognized comment contract clause #{content.split.first}", line: cursor, column: 0 }
+            end
+            cursor += 1
+          end
+          contracts << { line: line_no, mode: first[1], params: first[2], return_type: first[3].strip, clauses: clauses }
+        end
+        defs = []
+        walk_defs(parsed.value, nil, defs)
+        methods = contracts.filter_map do |contract|
+          def_line = (contract[:line] + 1..source.lines.length).find do |ln|
+            source.lines[ln - 1]&.match?(/^\s*def\s/)
+          end
+          definition = defs.find { |d| d[:line] == def_line }
+          unless definition
+            errors << { code: 'ORPHAN_ANNOTATION', message: 'Comment contract is not attached to a method definition', line: contract[:line], column: 0 }
+            next
+          end
+          params = contract[:params].split(',').map do |item|
+            p = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
+            p && { name: p[1], type: p[2] }
+          end
+          unless params.all? && params.all? { |p| p[:type] == 'Integer' } && contract[:return_type] == 'Integer'
+            errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: contract[:line], column: 0 }
+            next
+          end
+          body = definition[:body]
+          unless body
+            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected a nonempty method body', line: def_line, column: 0 }
+            next
+          end
+          body_parse = Prism.parse(body)
+          unless body_parse.success? && body_parse.value.statements.body.length == 1
+            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in method body', line: def_line, column: 0 }
+            next
+          end
+          {
+            mode: contract[:mode], target: definition[:target], name: definition[:name], class_name: definition[:class_name],
+            singleton: definition[:singleton], params: params, return_type: contract[:return_type], clauses: contract[:clauses],
+            body: body.strip, body_line: def_line + 1, header_line: contract[:line]
+          }
+        end
+        duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
+        duplicates.each { |target| errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: nil, column: nil } }
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+      end
+
+      def walk_defs(node, klass, out)
+        return unless node.respond_to?(:child_nodes)
+        current = klass
+        if node.is_a?(Prism::ClassNode)
+          current = node.constant_path&.location&.slice
+        end
+        if node.is_a?(Prism::DefNode)
+          body = node.body
+          body_text = body&.location&.slice
+          singleton = node.receiver.is_a?(Prism::SelfNode)
+          out << { name: node.name.to_s, class_name: current, singleton: singleton,
+                   target: [current, singleton ? '.' : '#', node.name].compact.join,
+                   line: node.location.start_line, body: body_text }
+        end
+        node.child_nodes.compact.each { |child| walk_defs(child, current, out) }
+      end
+
+      def read_method(lines, start, header, klass)
+        mode, singleton, name, params_text, return_type = header.captures
+        params = params_text.split(',').map do |item|
+          m = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
+          return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
+          { name: m[1], type: m[2] }
+        end
+        if params.any? { |p| p[:type] != 'Integer' } || return_type.strip != 'Integer'
+          return [nil, start, err('UNSUPPORTED_TYPES', 'The initial verification kernel supports Integer parameters and results', start, 0)]
+        end
+        clauses = []
+        body = []
+        i = start + 1
+        while i < lines.length
+          text = lines[i].strip
+          if text == 'end'
+            break
+          elsif (c = text.match(/\A(requires|ensures|decreases)\s+(.+)\z/))
+            clauses << { kind: c[1], text: c[2], line: i + 1 }
+          elsif text.match?(/\Aensu\w*\b/)
+            return [nil, i, err('UNKNOWN_CLAUSE', "Unrecognized contract clause #{text.split.first}", i, 0)]
+          elsif text == 'pure'
+            clauses << { kind: 'pure', text: '', line: i + 1 }
+          elsif text.empty? || text.start_with?('#')
+            # Ignore blank and comment lines in the method body.
+          else
+            body << { text: lines[i].strip, line: i + 1 }
+          end
+          i += 1
+        end
+        return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
+        allowed = %w[requires ensures decreases]
+        bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
+        return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
+        return [nil, i, err('MISSING_ENSURES', 'A verified method needs at least one ensures clause', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' }
+        return [nil, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)] unless body.length == 1
+        # Prism parses the Ruby body independently. Contract expressions are parsed by
+        # the restricted RubyVow expression parser, never evaluated as Ruby.
+        parsed = Prism.parse(body.first[:text])
+        return [nil, i, err('RUBY_SYNTAX', parsed.errors.first.message, body.first[:line] - 1, 0)] unless parsed.success?
+        target = [klass, singleton ? '.' : '#', name].compact.join
+        [
+          { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
+            params: params, return_type: return_type.strip, clauses: clauses, body: body.first[:text],
+            body_line: body.first[:line], header_line: start + 1 }, i, nil
+        ]
+      end
+
+      def err(code, message, line_index, column)
+        { code: code, message: message, line: line_index + 1, column: column }
+      end
+    end
+
+    Result = Struct.new(:methods, :errors)
+  end
+end

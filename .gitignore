@@ -1,0 +1,4 @@
+/artifacts/
+/*.gem
+/work/gem-home*/
+*.tmp

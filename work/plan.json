@@ -1,0 +1,1289 @@
+{
+  "schema": 1,
+  "target": "2.0",
+  "language_spec": "2.0 revision 3",
+  "items": [
+    {
+      "id": "V00",
+      "title": "Verification milestone V00",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 0,
+      "depends_on": [],
+      "command": "bin/acceptance --suite v00 --target 2.0",
+      "independent_check": "Independent review of V00 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V01",
+      "title": "Verification milestone V01",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 1,
+      "depends_on": [
+        "V00"
+      ],
+      "command": "bin/acceptance --suite v01 --target 2.0",
+      "independent_check": "Independent review of V01 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V02",
+      "title": "Verification milestone V02",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 2,
+      "depends_on": [
+        "V01"
+      ],
+      "command": "bin/acceptance --suite v02 --target 2.0",
+      "independent_check": "Independent review of V02 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V03",
+      "title": "Verification milestone V03",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 3,
+      "depends_on": [
+        "V02"
+      ],
+      "command": "bin/acceptance --suite v03 --target 2.0",
+      "independent_check": "Independent review of V03 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V04",
+      "title": "Verification milestone V04",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 4,
+      "depends_on": [
+        "V03",
+        "V37"
+      ],
+      "command": "bin/acceptance --suite v04 --target 2.0",
+      "independent_check": "Independent review of V04 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V05",
+      "title": "Verification milestone V05",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 5,
+      "depends_on": [
+        "V04"
+      ],
+      "command": "bin/acceptance --suite v05 --target 2.0",
+      "independent_check": "Independent review of V05 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V06",
+      "title": "Verification milestone V06",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 6,
+      "depends_on": [
+        "V05"
+      ],
+      "command": "bin/acceptance --suite v06 --target 2.0",
+      "independent_check": "Independent review of V06 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V07",
+      "title": "Verification milestone V07",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 7,
+      "depends_on": [
+        "V06"
+      ],
+      "command": "bin/acceptance --suite v07 --target 2.0",
+      "independent_check": "Independent review of V07 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V08",
+      "title": "Verification milestone V08",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 8,
+      "depends_on": [
+        "V07",
+        "V38"
+      ],
+      "command": "bin/acceptance --suite v08 --target 2.0",
+      "independent_check": "Independent review of V08 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V09",
+      "title": "Verification milestone V09",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 9,
+      "depends_on": [
+        "V08"
+      ],
+      "command": "bin/acceptance --suite v09 --target 2.0",
+      "independent_check": "Independent review of V09 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V10",
+      "title": "Verification milestone V10",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 10,
+      "depends_on": [
+        "V09"
+      ],
+      "command": "bin/acceptance --suite v10 --target 2.0",
+      "independent_check": "Independent review of V10 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V11",
+      "title": "Verification milestone V11",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 11,
+      "depends_on": [
+        "V10",
+        "V39",
+        "V40"
+      ],
+      "command": "bin/acceptance --suite v11 --target 2.0",
+      "independent_check": "Independent review of V11 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V12",
+      "title": "Verification milestone V12",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 12,
+      "depends_on": [
+        "V11",
+        "V41"
+      ],
+      "command": "bin/acceptance --suite v12 --target 2.0",
+      "independent_check": "Independent review of V12 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V13",
+      "title": "Verification milestone V13",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 13,
+      "depends_on": [
+        "V03"
+      ],
+      "command": "bin/acceptance --suite v13 --target 2.0",
+      "independent_check": "Independent review of V13 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V14",
+      "title": "Verification milestone V14",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 14,
+      "depends_on": [
+        "V13"
+      ],
+      "command": "bin/acceptance --suite v14 --target 2.0",
+      "independent_check": "Independent review of V14 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V15",
+      "title": "Verification milestone V15",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 15,
+      "depends_on": [
+        "V14"
+      ],
+      "command": "bin/acceptance --suite v15 --target 2.0",
+      "independent_check": "Independent review of V15 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V16",
+      "title": "Verification milestone V16",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 16,
+      "depends_on": [
+        "V15"
+      ],
+      "command": "bin/acceptance --suite v16 --target 2.0",
+      "independent_check": "Independent review of V16 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V17",
+      "title": "Verification milestone V17",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 17,
+      "depends_on": [
+        "V16"
+      ],
+      "command": "bin/acceptance --suite v17 --target 2.0",
+      "independent_check": "Independent review of V17 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V18",
+      "title": "Verification milestone V18",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 18,
+      "depends_on": [
+        "V17"
+      ],
+      "command": "bin/acceptance --suite v18 --target 2.0",
+      "independent_check": "Independent review of V18 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V19",
+      "title": "Verification milestone V19",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 19,
+      "depends_on": [
+        "V18"
+      ],
+      "command": "bin/acceptance --suite v19 --target 2.0",
+      "independent_check": "Independent review of V19 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V20",
+      "title": "Verification milestone V20",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 20,
+      "depends_on": [
+        "V19"
+      ],
+      "command": "bin/acceptance --suite v20 --target 2.0",
+      "independent_check": "Independent review of V20 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V21",
+      "title": "Verification milestone V21",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 21,
+      "depends_on": [
+        "V20"
+      ],
+      "command": "bin/acceptance --suite v21 --target 2.0",
+      "independent_check": "Independent review of V21 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V22",
+      "title": "Verification milestone V22",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 22,
+      "depends_on": [
+        "V21"
+      ],
+      "command": "bin/acceptance --suite v22 --target 2.0",
+      "independent_check": "Independent review of V22 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V23",
+      "title": "Verification milestone V23",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 23,
+      "depends_on": [
+        "V22"
+      ],
+      "command": "bin/acceptance --suite v23 --target 2.0",
+      "independent_check": "Independent review of V23 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V24",
+      "title": "Verification milestone V24",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 24,
+      "depends_on": [
+        "V23"
+      ],
+      "command": "bin/acceptance --suite v24 --target 2.0",
+      "independent_check": "Independent review of V24 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V25",
+      "title": "Verification milestone V25",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 25,
+      "depends_on": [
+        "V24"
+      ],
+      "command": "bin/acceptance --suite v25 --target 2.0",
+      "independent_check": "Independent review of V25 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V26",
+      "title": "Verification milestone V26",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 26,
+      "depends_on": [
+        "V25"
+      ],
+      "command": "bin/acceptance --suite v26 --target 2.0",
+      "independent_check": "Independent review of V26 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V27",
+      "title": "Verification milestone V27",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 27,
+      "depends_on": [
+        "V26"
+      ],
+      "command": "bin/acceptance --suite v27 --target 2.0",
+      "independent_check": "Independent review of V27 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V28",
+      "title": "Verification milestone V28",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 28,
+      "depends_on": [
+        "V27",
+        "V42"
+      ],
+      "command": "bin/acceptance --suite v28 --target 2.0",
+      "independent_check": "Independent review of V28 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V29",
+      "title": "Verification milestone V29",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 29,
+      "depends_on": [
+        "V27"
+      ],
+      "command": "bin/acceptance --suite v29 --target 2.0",
+      "independent_check": "Independent review of V29 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V30",
+      "title": "Verification milestone V30",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 30,
+      "depends_on": [
+        "V29"
+      ],
+      "command": "bin/acceptance --suite v30 --target 2.0",
+      "independent_check": "Independent review of V30 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V31",
+      "title": "Verification milestone V31",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 31,
+      "depends_on": [
+        "V30"
+      ],
+      "command": "bin/acceptance --suite v31 --target 2.0",
+      "independent_check": "Independent review of V31 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V32",
+      "title": "Verification milestone V32",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 32,
+      "depends_on": [
+        "V31"
+      ],
+      "command": "bin/acceptance --suite v32 --target 2.0",
+      "independent_check": "Independent review of V32 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V33",
+      "title": "Verification milestone V33",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 33,
+      "depends_on": [
+        "V32"
+      ],
+      "command": "bin/acceptance --suite v33 --target 2.0",
+      "independent_check": "Independent review of V33 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V34",
+      "title": "Verification milestone V34",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 34,
+      "depends_on": [
+        "V33"
+      ],
+      "command": "bin/acceptance --suite v34 --target 2.0",
+      "independent_check": "Independent review of V34 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V35",
+      "title": "Verification milestone V35",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 35,
+      "depends_on": [
+        "V34"
+      ],
+      "command": "bin/acceptance --suite v35 --target 2.0",
+      "independent_check": "Independent review of V35 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V36",
+      "title": "Verification milestone V36",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 36,
+      "depends_on": [
+        "V35"
+      ],
+      "command": "bin/acceptance --suite v36 --target 2.0",
+      "independent_check": "Independent review of V36 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V37",
+      "title": "Verification milestone V37",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 37,
+      "depends_on": [
+        "V03"
+      ],
+      "command": "bin/acceptance --suite v37 --target 2.0",
+      "independent_check": "Independent review of V37 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V38",
+      "title": "Verification milestone V38",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 38,
+      "depends_on": [
+        "V02",
+        "V37"
+      ],
+      "command": "bin/acceptance --suite v38 --target 2.0",
+      "independent_check": "Independent review of V38 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V39",
+      "title": "Verification milestone V39",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 39,
+      "depends_on": [
+        "V04"
+      ],
+      "command": "bin/acceptance --suite v39 --target 2.0",
+      "independent_check": "Independent review of V39 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V40",
+      "title": "Verification milestone V40",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 40,
+      "depends_on": [
+        "V08",
+        "V38"
+      ],
+      "command": "bin/acceptance --suite v40 --target 2.0",
+      "independent_check": "Independent review of V40 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V41",
+      "title": "Verification milestone V41",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 41,
+      "depends_on": [
+        "V11",
+        "V39",
+        "V40"
+      ],
+      "command": "bin/acceptance --suite v41 --target 2.0",
+      "independent_check": "Independent review of V41 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "V42",
+      "title": "Verification milestone V42",
+      "kind": "milestone",
+      "state": "TODO",
+      "priority": 42,
+      "depends_on": [
+        "V23",
+        "V36",
+        "V37",
+        "V38",
+        "V39",
+        "V40",
+        "V41"
+      ],
+      "command": "bin/acceptance --suite v42 --target 2.0",
+      "independent_check": "Independent review of V42 artifacts and obligations",
+      "evidence": null
+    },
+    {
+      "id": "T01",
+      "title": "Conformance test T01",
+      "kind": "test",
+      "state": "REVIEW",
+      "priority": 101,
+      "depends_on": [
+        "V01"
+      ],
+      "command": "bin/acceptance --suite t01 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T01",
+      "evidence": {
+        "path": "artifacts/T01.json",
+        "sha256": "a2bb80191a43be38b782090cf206418cabb75113d3937419fcb03a23cf3d94a2",
+        "command": "bin/acceptance --suite t01 --target 2.0 --output artifacts/T01.json",
+        "exit_code": 0,
+        "expected_obligations": 1,
+        "observed_obligations": 1
+      }
+    },
+    {
+      "id": "T02",
+      "title": "Conformance test T02",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 102,
+      "depends_on": [
+        "V01"
+      ],
+      "command": "bin/acceptance --suite t02 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T02",
+      "evidence": null
+    },
+    {
+      "id": "T03",
+      "title": "Conformance test T03",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 103,
+      "depends_on": [
+        "V01"
+      ],
+      "command": "bin/acceptance --suite t03 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T03",
+      "evidence": null
+    },
+    {
+      "id": "T04",
+      "title": "Conformance test T04",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 104,
+      "depends_on": [
+        "V02"
+      ],
+      "command": "bin/acceptance --suite t04 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T04",
+      "evidence": null
+    },
+    {
+      "id": "T05",
+      "title": "Conformance test T05",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 105,
+      "depends_on": [
+        "V02"
+      ],
+      "command": "bin/acceptance --suite t05 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T05",
+      "evidence": null
+    },
+    {
+      "id": "T06",
+      "title": "Conformance test T06",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 106,
+      "depends_on": [
+        "V03"
+      ],
+      "command": "bin/acceptance --suite t06 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T06",
+      "evidence": null
+    },
+    {
+      "id": "T07",
+      "title": "Conformance test T07",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 107,
+      "depends_on": [
+        "V03"
+      ],
+      "command": "bin/acceptance --suite t07 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T07",
+      "evidence": null
+    },
+    {
+      "id": "T08",
+      "title": "Conformance test T08",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 108,
+      "depends_on": [
+        "V04"
+      ],
+      "command": "bin/acceptance --suite t08 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T08",
+      "evidence": null
+    },
+    {
+      "id": "T09",
+      "title": "Conformance test T09",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 109,
+      "depends_on": [
+        "V04"
+      ],
+      "command": "bin/acceptance --suite t09 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T09",
+      "evidence": null
+    },
+    {
+      "id": "T10",
+      "title": "Conformance test T10",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 110,
+      "depends_on": [
+        "V05"
+      ],
+      "command": "bin/acceptance --suite t10 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T10",
+      "evidence": null
+    },
+    {
+      "id": "T11",
+      "title": "Conformance test T11",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 111,
+      "depends_on": [
+        "V05"
+      ],
+      "command": "bin/acceptance --suite t11 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T11",
+      "evidence": null
+    },
+    {
+      "id": "T12",
+      "title": "Conformance test T12",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 112,
+      "depends_on": [
+        "V06"
+      ],
+      "command": "bin/acceptance --suite t12 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T12",
+      "evidence": null
+    },
+    {
+      "id": "T13",
+      "title": "Conformance test T13",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 113,
+      "depends_on": [
+        "V06"
+      ],
+      "command": "bin/acceptance --suite t13 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T13",
+      "evidence": null
+    },
+    {
+      "id": "T14",
+      "title": "Conformance test T14",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 114,
+      "depends_on": [
+        "V07"
+      ],
+      "command": "bin/acceptance --suite t14 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T14",
+      "evidence": null
+    },
+    {
+      "id": "T15",
+      "title": "Conformance test T15",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 115,
+      "depends_on": [
+        "V07"
+      ],
+      "command": "bin/acceptance --suite t15 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T15",
+      "evidence": null
+    },
+    {
+      "id": "T16",
+      "title": "Conformance test T16",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 116,
+      "depends_on": [
+        "V08"
+      ],
+      "command": "bin/acceptance --suite t16 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T16",
+      "evidence": null
+    },
+    {
+      "id": "T17",
+      "title": "Conformance test T17",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 117,
+      "depends_on": [
+        "V08"
+      ],
+      "command": "bin/acceptance --suite t17 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T17",
+      "evidence": null
+    },
+    {
+      "id": "T18",
+      "title": "Conformance test T18",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 118,
+      "depends_on": [
+        "V09"
+      ],
+      "command": "bin/acceptance --suite t18 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T18",
+      "evidence": null
+    },
+    {
+      "id": "T19",
+      "title": "Conformance test T19",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 119,
+      "depends_on": [
+        "V09"
+      ],
+      "command": "bin/acceptance --suite t19 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T19",
+      "evidence": null
+    },
+    {
+      "id": "T20",
+      "title": "Conformance test T20",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 120,
+      "depends_on": [
+        "V10"
+      ],
+      "command": "bin/acceptance --suite t20 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T20",
+      "evidence": null
+    },
+    {
+      "id": "T21",
+      "title": "Conformance test T21",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 121,
+      "depends_on": [
+        "V10"
+      ],
+      "command": "bin/acceptance --suite t21 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T21",
+      "evidence": null
+    },
+    {
+      "id": "T22",
+      "title": "Conformance test T22",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 122,
+      "depends_on": [
+        "V11"
+      ],
+      "command": "bin/acceptance --suite t22 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T22",
+      "evidence": null
+    },
+    {
+      "id": "T23",
+      "title": "Conformance test T23",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 123,
+      "depends_on": [
+        "V11"
+      ],
+      "command": "bin/acceptance --suite t23 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T23",
+      "evidence": null
+    },
+    {
+      "id": "T24",
+      "title": "Conformance test T24",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 124,
+      "depends_on": [
+        "V12"
+      ],
+      "command": "bin/acceptance --suite t24 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T24",
+      "evidence": null
+    },
+    {
+      "id": "T25",
+      "title": "Conformance test T25",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 125,
+      "depends_on": [
+        "V13"
+      ],
+      "command": "bin/acceptance --suite t25 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T25",
+      "evidence": null
+    },
+    {
+      "id": "T26",
+      "title": "Conformance test T26",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 126,
+      "depends_on": [
+        "V14"
+      ],
+      "command": "bin/acceptance --suite t26 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T26",
+      "evidence": null
+    },
+    {
+      "id": "T27",
+      "title": "Conformance test T27",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 127,
+      "depends_on": [
+        "V15"
+      ],
+      "command": "bin/acceptance --suite t27 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T27",
+      "evidence": null
+    },
+    {
+      "id": "T28",
+      "title": "Conformance test T28",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 128,
+      "depends_on": [
+        "V16"
+      ],
+      "command": "bin/acceptance --suite t28 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T28",
+      "evidence": null
+    },
+    {
+      "id": "T29",
+      "title": "Conformance test T29",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 129,
+      "depends_on": [
+        "V17"
+      ],
+      "command": "bin/acceptance --suite t29 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T29",
+      "evidence": null
+    },
+    {
+      "id": "T30",
+      "title": "Conformance test T30",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 130,
+      "depends_on": [
+        "V18"
+      ],
+      "command": "bin/acceptance --suite t30 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T30",
+      "evidence": null
+    },
+    {
+      "id": "T31",
+      "title": "Conformance test T31",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 131,
+      "depends_on": [
+        "V19"
+      ],
+      "command": "bin/acceptance --suite t31 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T31",
+      "evidence": null
+    },
+    {
+      "id": "T32",
+      "title": "Conformance test T32",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 132,
+      "depends_on": [
+        "V20"
+      ],
+      "command": "bin/acceptance --suite t32 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T32",
+      "evidence": null
+    },
+    {
+      "id": "T33",
+      "title": "Conformance test T33",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 133,
+      "depends_on": [
+        "V21"
+      ],
+      "command": "bin/acceptance --suite t33 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T33",
+      "evidence": null
+    },
+    {
+      "id": "T34",
+      "title": "Conformance test T34",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 134,
+      "depends_on": [
+        "V22"
+      ],
+      "command": "bin/acceptance --suite t34 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T34",
+      "evidence": null
+    },
+    {
+      "id": "T35",
+      "title": "Conformance test T35",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 135,
+      "depends_on": [
+        "V23"
+      ],
+      "command": "bin/acceptance --suite t35 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T35",
+      "evidence": null
+    },
+    {
+      "id": "T36",
+      "title": "Conformance test T36",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 136,
+      "depends_on": [
+        "V24"
+      ],
+      "command": "bin/acceptance --suite t36 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T36",
+      "evidence": null
+    },
+    {
+      "id": "T37",
+      "title": "Conformance test T37",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 137,
+      "depends_on": [
+        "V25"
+      ],
+      "command": "bin/acceptance --suite t37 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T37",
+      "evidence": null
+    },
+    {
+      "id": "T38",
+      "title": "Conformance test T38",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 138,
+      "depends_on": [
+        "V26"
+      ],
+      "command": "bin/acceptance --suite t38 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T38",
+      "evidence": null
+    },
+    {
+      "id": "T39",
+      "title": "Conformance test T39",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 139,
+      "depends_on": [
+        "V27"
+      ],
+      "command": "bin/acceptance --suite t39 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T39",
+      "evidence": null
+    },
+    {
+      "id": "T40",
+      "title": "Conformance test T40",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 140,
+      "depends_on": [
+        "V28"
+      ],
+      "command": "bin/acceptance --suite t40 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T40",
+      "evidence": null
+    },
+    {
+      "id": "T41",
+      "title": "Conformance test T41",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 141,
+      "depends_on": [
+        "V29"
+      ],
+      "command": "bin/acceptance --suite t41 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T41",
+      "evidence": null
+    },
+    {
+      "id": "T42",
+      "title": "Conformance test T42",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 142,
+      "depends_on": [
+        "V30"
+      ],
+      "command": "bin/acceptance --suite t42 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T42",
+      "evidence": null
+    },
+    {
+      "id": "T43",
+      "title": "Conformance test T43",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 143,
+      "depends_on": [
+        "V31"
+      ],
+      "command": "bin/acceptance --suite t43 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T43",
+      "evidence": null
+    },
+    {
+      "id": "T44",
+      "title": "Conformance test T44",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 144,
+      "depends_on": [
+        "V32"
+      ],
+      "command": "bin/acceptance --suite t44 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T44",
+      "evidence": null
+    },
+    {
+      "id": "T45",
+      "title": "Conformance test T45",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 145,
+      "depends_on": [
+        "V33"
+      ],
+      "command": "bin/acceptance --suite t45 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T45",
+      "evidence": null
+    },
+    {
+      "id": "T46",
+      "title": "Conformance test T46",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 146,
+      "depends_on": [
+        "V34"
+      ],
+      "command": "bin/acceptance --suite t46 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T46",
+      "evidence": null
+    },
+    {
+      "id": "T47",
+      "title": "Conformance test T47",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 147,
+      "depends_on": [
+        "V35"
+      ],
+      "command": "bin/acceptance --suite t47 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T47",
+      "evidence": null
+    },
+    {
+      "id": "T48",
+      "title": "Conformance test T48",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 148,
+      "depends_on": [
+        "V36"
+      ],
+      "command": "bin/acceptance --suite t48 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T48",
+      "evidence": null
+    },
+    {
+      "id": "T49",
+      "title": "Conformance test T49",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 149,
+      "depends_on": [
+        "V37"
+      ],
+      "command": "bin/acceptance --suite t49 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T49",
+      "evidence": null
+    },
+    {
+      "id": "T50",
+      "title": "Conformance test T50",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 150,
+      "depends_on": [
+        "V38"
+      ],
+      "command": "bin/acceptance --suite t50 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T50",
+      "evidence": null
+    },
+    {
+      "id": "T51",
+      "title": "Conformance test T51",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 151,
+      "depends_on": [
+        "V39"
+      ],
+      "command": "bin/acceptance --suite t51 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T51",
+      "evidence": null
+    },
+    {
+      "id": "T52",
+      "title": "Conformance test T52",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 152,
+      "depends_on": [
+        "V40"
+      ],
+      "command": "bin/acceptance --suite t52 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T52",
+      "evidence": null
+    },
+    {
+      "id": "T53",
+      "title": "Conformance test T53",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 153,
+      "depends_on": [
+        "V41"
+      ],
+      "command": "bin/acceptance --suite t53 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T53",
+      "evidence": null
+    },
+    {
+      "id": "T54",
+      "title": "Conformance test T54",
+      "kind": "test",
+      "state": "TODO",
+      "priority": 154,
+      "depends_on": [
+        "V42"
+      ],
+      "command": "bin/acceptance --suite t54 --target 2.0",
+      "independent_check": "Independent oracle and reason-specific negative result for T54",
+      "evidence": null
+    }
+  ]
+}

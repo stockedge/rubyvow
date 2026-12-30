@@ -1,0 +1,43 @@
+{
+  "services": [
+    {
+      "name": "App::Store",
+      "operations": {
+        "put": {
+          "requires": "key != nil",
+          "ensures": "result == true",
+          "effects": { "needs": ["App::Database"], "reads": [], "writes": [], "fails": [] }
+        }
+      }
+    }
+  ],
+  "providers": [
+    {
+      "name": "App::Store",
+      "needs": ["App::Database"],
+      "root": "rails_boot",
+      "effects": { "needs": ["App::Database"], "reads": [], "writes": [], "fails": [] },
+      "operations": {
+        "put": {
+          "requires": "key != nil",
+          "ensures": "result == true",
+          "effects": { "needs": ["App::Database"], "reads": [], "writes": [], "fails": [] }
+        }
+      }
+    },
+    {
+      "name": "App::Database",
+      "needs": [],
+      "root": "rails_boot",
+      "effects": { "needs": [], "reads": [], "writes": ["records", "audit"], "fails": [] },
+      "operations": {}
+    }
+  ],
+  "scopes": [
+    {
+      "bindings": [{ "service": "App::Store" }],
+      "allowed_roots": ["rails_boot"],
+      "declared_effects": { "needs": ["App::Database"], "reads": [], "writes": ["records"], "fails": [] }
+    }
+  ]
+}
