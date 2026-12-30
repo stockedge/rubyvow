@@ -151,6 +151,9 @@ class T12Test < Minitest::Test
       assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
       assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
+      evidence_line = stdout.lines.find { |line| line.include?("BOOL_ROWS=8") }
+      refute_nil evidence_line, "T12 omitted its compact scenario evidence line"
+      puts "E2E_CHILD=T12 #{evidence_line.strip}"
     end
   end
 end

@@ -4,7 +4,7 @@
   "families": [
     {
       "family": "active_record",
-      "contract_target": "ActiveRecord::Base#new_record?",
+      "contract_target": "ActiveRecord::Type::Text#type",
       "name": "activerecord",
       "version": "8.0.5.2",
       "platform": "ruby",
@@ -30,7 +30,7 @@
     },
     {
       "family": "job",
-      "contract_target": "Sidekiq::Queue#size",
+      "contract_target": "Sidekiq::Config#concurrency",
       "name": "sidekiq",
       "version": "8.1.8",
       "platform": "ruby",
@@ -46,7 +46,7 @@
     },
     {
       "family": "native_extension",
-      "contract_target": "PG::Connection#finished?",
+      "contract_target": "PG.library_version",
       "name": "pg",
       "version": "1.6.2",
       "platform": "x64-mingw-ucrt",

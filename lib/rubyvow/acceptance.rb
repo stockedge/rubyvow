@@ -148,8 +148,11 @@ module RubyVow
       statuses = outputs.map { |output| output[2] }
       process_ok = outputs.length == tests.length && !statuses.empty? && statuses.all? { |s| s && s.success? }
       code = process_ok ? 0 : 1
-      count_pattern = /([0-9]+) runs?, ([0-9]+) assertions?, ([0-9]+) failures?, ([0-9]+) errors?, ([0-9]+) skips?/
-      counts_by_process = outputs.map { |output| output[0].to_s.scan(count_pattern) }
+      count_pattern = /^\s*([0-9]+) runs?, ([0-9]+) assertions?, ([0-9]+) failures?, ([0-9]+) errors?, ([0-9]+) skips?\s*$/
+      counts_by_process = outputs.map do |output|
+        summaries = output[0].to_s.scan(count_pattern)
+        name == "end-to-end" ? summaries.last(1) : summaries
+      end
       run_counts = counts_by_process.flatten(1)
       runs = run_counts.sum { |row| row[0].to_i }
       assertions = run_counts.sum { |row| row[1].to_i }
@@ -194,6 +197,15 @@ module RubyVow
     def self.supported_suite?(name)
       return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
       return true if %w[cli core integration].include?(name)
+      if name == "end-to-end"
+        required = %w[RUBYVOW_RUBY RUBYVOW_Z3 RUBYVOW_QUINT RUBYVOW_PG_URL]
+        missing = required.any? do |key|
+          value = ENV[key].to_s
+          value.empty? || (key != "RUBYVOW_PG_URL" && !File.file?(value))
+        end
+        return false if missing
+      end
+      return t37_artifacts_available? if name == "t37"
       return File.file?(File.expand_path("../../test/named/#{name.tr('-', '_')}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
       # Candidate end-to-end scenarios remain separate from the protected
       # release proof required to complete T40.
@@ -202,9 +214,6 @@ module RubyVow
       # satisfy it; keep the suite visibly unsupported until every mutation
       # and protected replay requirement is present.
       return false if name == "t54"
-      # Installed-gem command families are covered; protected positive-evidence
-      # publication and final replay remain incomplete.
-      return false if name == "t39"
       # T48 replays candidate artifacts but release acceptance requires an
       # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
       return false if name == "t48"
@@ -228,6 +237,22 @@ module RubyVow
       when "package" then ["test/base_suites/package_test.rb"]
       else []
       end
+    end
+
+    def self.t37_artifacts_available?
+      root = File.expand_path("../..", __dir__)
+      fixture = JSON.parse(File.read(File.join(root, "test/fixtures/spec_packages/real_families.json")))
+      pins = fixture.fetch("families").map { |item| [item.fetch("artifact"), item.fetch("sha256")] }
+      pins << ["redis-client-0.29.0.gem", "0c65bf1f8f6dca22063ddb085c0bb2054feef6f03a84869f4161b18a9a15bea3"]
+      configured = ENV["RUBYVOW_T37_ARTIFACT_DIR"].to_s
+      directory = configured.empty? ? File.join(root, "work/rubyvow-t37-artifacts") : configured
+      return false unless File.directory?(directory)
+      pins.all? do |filename, expected|
+        path = File.join(directory, filename)
+        File.file?(path) && Digest::SHA256.file(path).hexdigest == expected
+      end
+    rescue StandardError
+      false
     end
   end
 end

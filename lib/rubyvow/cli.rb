@@ -257,11 +257,14 @@ module RubyVow
           "assumptions" => Array(item["assumptions"]) }
       end
       raw_dependencies = Array(report["dependencies"] || report["dependency_closure"] || report["assumption_closure"])
+      declared_dependency_count = raw_dependencies.length
       obligations.each do |obligation|
         item = stringify_keys(obligation)
         raw_dependencies.concat(Array(item["dependency_ids"]))
         raw_dependencies.concat(Array(item["assumptions"]))
       end
+      declared_dependency_count = raw_dependencies.length if declared_dependency_count.zero? && !raw_dependencies.empty?
+      raw_dependencies.concat(Array(report["tcb"]).map { |component| { "id" => component.to_s, "kind" => "tcb" } })
       dependencies = raw_dependencies.map do |dependency|
         entry = dependency.is_a?(Hash) ? stringify_keys(dependency) : { "id" => dependency.to_s }
         independently_proved = entry["status"] == "PROVED" && entry["independently_verified"] == true && entry["trusted"] == true
@@ -274,7 +277,7 @@ module RubyVow
       { "contracts" => contracts,
         "unproved_contracts" => contracts.reject { |item| item["status"] == "PROVED" },
         "dependencies" => dependencies,
-        "dependency_status" => (dependencies.empty? ? "NOT_REPORTED" : (dependencies.all? { |item| item["trusted"] } ? "TRUSTED" : "UNVERIFIED")),
+        "dependency_status" => (declared_dependency_count.zero? ? "NOT_REPORTED" : (dependencies.all? { |item| item["trusted"] } ? "TRUSTED" : "UNVERIFIED")),
         "trusted_dependencies" => dependencies.select { |item| item["trusted"] },
         "unproved_dependencies" => dependencies.reject { |item| item["trusted"] },
         "proof_references" => Array(report["proof_ref"]),

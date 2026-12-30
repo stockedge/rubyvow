@@ -168,7 +168,7 @@ class T39InstalledCLITest < Minitest::Test
         refute_empty view.fetch("unproved_contracts")
         assert_equal "NOT_REPORTED", view.fetch("dependency_status")
         assert_empty view.fetch("trusted_dependencies")
-        assert_empty view.fetch("unproved_dependencies")
+        assert_includes view.fetch("unproved_dependencies").map { |dependency| dependency.fetch("kind") }, "tcb"
         assert_equal "UNAPPROVED_CHANGE", view.dig("before_after", "status")
         assert_equal 1, view.dig("before_after", "changes").length
         assert_includes view.fetch("scope"), "no release trust"
@@ -186,6 +186,34 @@ class T39InstalledCLITest < Minitest::Test
         refute_nil mutant_contract.fetch("counterexample")
         assert_equal mutant_contract.dig("counterexample", "balance") + mutant_contract.dig("counterexample", "amount"),
           mutant_contract.dig("counterexample", "result")
+      end
+    end
+  end
+
+  def test_specs_and_lsp_subcommands_are_in_installed_gem_command_matrix
+    with_installed_rubyvow do |invoke, _gem_root|
+      Dir.mktmpdir("rubyvow-t39-final-commands") do |root|
+        store = File.join(root, "store")
+        %w[list audit].each do |action|
+          output, error, process = invoke.call("specs", action, "--store", store, "--format", "json")
+          assert_equal 0, process.exitstatus, "specs #{action}: #{error}"
+          assert_equal "TESTED", JSON.parse(output).fetch("status")
+        end
+
+        messages = [
+          { "jsonrpc" => "2.0", "id" => 1, "method" => "initialize", "params" => {} },
+          { "jsonrpc" => "2.0", "id" => 2, "method" => "shutdown", "params" => {} },
+          { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+        ]
+        stdin = messages.map do |message|
+          body = JSON.generate(message)
+          "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+        end.join
+        output, error, process = invoke.call("lsp", stdin: stdin)
+        assert process.success?, error
+        assert_includes output, '"id":1'
+        assert_includes output, '"id":2'
+        assert_includes output, '"serverInfo"'
       end
     end
   end

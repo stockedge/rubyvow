@@ -45,7 +45,7 @@ The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CA
 
 ## Contract report
 
-`report SOURCE` adds one row per parsed contract obligation with its guarantee, status, proof scope, counterexample slot, assumptions, and dependency IDs. It lists only dependencies whose report carries independent proof and explicit trust as trusted; missing dependency metadata is reported as `NOT_REPORTED`. `report AFTER --before BEFORE` also includes the `spec-diff` result with old/new claims and approval status. This view does not upgrade proof statuses or grant dependency trust.
+`report SOURCE` adds one row per parsed contract obligation with its guarantee, status, proof scope, counterexample, assumptions, and dependency IDs. The checker TCB is listed as unproved dependencies; declared contract dependencies are trusted only when the report includes independent proof and explicit trust. Missing external dependency metadata is reported as `NOT_REPORTED`. `report AFTER --before BEFORE` also includes the `spec-diff` result with old/new claims and approval status. This view does not upgrade proof statuses or grant dependency trust.
 
 ## Guarded staging
 
@@ -53,4 +53,4 @@ The finite expression grammar can return `UNIQUE_CANDIDATE`, `AMBIGUOUS`, `NO_CA
 
 ## Acceptance status
 
-These commands are available through the executable packaged in the gem. Installed-gem tests now exercise the command surface across seeded sampling and shrink/replay, finite search, synthesis, equivalence, source-check aliases, effects, spec diff, package install/list/audit, LSP, and guarded build. PBT reports include generator/reject counts; the current generators reject no generated values. A changed contract with no trusted approval returns `UNAPPROVED_CHANGE`. This command coverage still does not satisfy the full RV27/T39 gate: positive protected-evidence publication and complete final replay criteria remain unavailable.
+These commands are available through the executable packaged in the gem. Installed-gem tests exercise the command surface across seeded sampling and shrink/replay, finite search, synthesis, equivalence, source-check aliases, effects, spec diff, report, package install/list/audit, LSP, and guarded build. PBT reports include generator/reject counts; the current generators reject no generated values. A changed contract with no trusted approval returns `UNAPPROVED_CHANGE`. The focused T39 suite passes its command and replay criteria. `build --verified` still requires protected release evidence under the separate T48 gate.

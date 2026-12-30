@@ -119,7 +119,8 @@ module RubyVow
       expected_external = "#{manifest.dig('gem', 'name')}@#{manifest.dig('gem', 'version')}"
       rbs = File.read(safe_child(package_dir, manifest.dig("rbs", "path")))
       unless route["external_spec"] == expected_external && rbs.include?("# @rubyvow-external-spec #{expected_external}") &&
-          rbs.include?("# @rubyvow-target #{target}")
+          rbs.include?("# @rubyvow-target #{target}") && route["rbs_signature"].is_a?(String) &&
+          rbs.include?(route.fetch("rbs_signature"))
         return route_unknown("EXTERNAL_SPEC_MISSING", "RBS route for #{target} does not bind to #{expected_external}",
           package_id: package_id, target: target)
       end

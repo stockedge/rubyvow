@@ -157,6 +157,18 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       assert_equal "EXTERNAL_SPEC_MISSING", route.dig("reason_codes", 0)
       refute route.dig("trusted_contract", "trusted")
       refute route.dig("individual_proof", "verified")
+
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      manifest = JSON.parse(File.read(source))
+      rbs_path = File.join(root, manifest.dig("rbs", "path"))
+      File.write(rbs_path, File.read(rbs_path).sub("def pundit_user:", "def missing_method:"))
+      manifest.dig("rbs")["sha256"] = Digest::SHA256.file(rbs_path).hexdigest
+      File.write(source, JSON.pretty_generate(manifest))
+      second_store = File.join(root, "missing-rbs-store")
+      installed = RubyVow::SpecPackages.install(source, store: second_store)
+      assert_equal "TESTED", installed.fetch("status")
+      missing_rbs = RubyVow::SpecPackages.contract_route(store: second_store, package_id: "pundit-2.5.2", target: family.fetch("contract_target"))
+      assert_equal "EXTERNAL_SPEC_MISSING", missing_rbs.dig("reason_codes", 0)
     end
   end
 
@@ -207,6 +219,7 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     artifact_dir = t37_artifact_dir
     with_installed_rubyvow do |_invoke, gem_root|
       Dir.mktmpdir("rubyvow-t37-installed-real") do |root|
+        runtime_libs = t37_runtime_libs(artifact_dir)
         store = File.join(root, "store")
         package_inputs = fixture.fetch("families").map do |family|
           { "family" => family.fetch("family"), "manifest" => real_family_manifest(artifact_dir, family, root),
@@ -218,8 +231,9 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
           require "rubyvow"
           require "rubyvow/spec_packages"
           require "rubyvow/runtime/boundary"
-          store, raw_inputs = ARGV
+          store, raw_inputs, raw_runtime_libs = ARGV
           inputs = JSON.parse(raw_inputs)
+          runtime_libs = JSON.parse(raw_runtime_libs)
           command_results = inputs.map do |item|
             captured = StringIO.new
             previous = $stdout
@@ -249,24 +263,71 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
             monitor_data = route.fetch("dynamic_monitoring")
             monitor = RubyVow::Runtime::BoundaryMonitor.new(name: item.fetch("target"),
               parameters: monitor_data.fetch("parameters"), requires: monitor_data.fetch("requires"), ensures: monitor_data.fetch("ensures"))
-            accepted = !monitor.call({}) { false }.nil?
+            if item.fetch("family") == "active_record"
+              require "active_model"
+              require "active_record/version"
+              require "active_record/type/text"
+            end
+            require "pundit" if item.fetch("family") == "authorization"
+            if item.fetch("family") == "job"
+              require "sidekiq"
+              require "sidekiq/capsule"
+            end
+            require "pg" if item.fetch("family") == "native_extension"
+            actual = case item.fetch("family")
+                     when "active_record"
+                       ActiveRecord::Type::Text.new.type
+                     when "authorization"
+                       controller = Class.new do
+                         include Pundit::Authorization
+                         def current_user = (@current_user ||= Object.new)
+                       end
+                       controller.new.send(:pundit_user)
+                     when "job"
+                       Sidekiq::Config.new.concurrency
+                     when "native_extension"
+                       PG.library_version
+                     end
+            accepted = monitor.call({}) { actual }
             rejected = begin
-              monitor.call({}) { nil }
+              invalid = item.fetch("family") == "authorization" ? nil :
+                (item.fetch("family") == "active_record" ? nil : -1)
+              monitor.call({}) { invalid }
               false
             rescue RubyVow::Runtime::PostconditionViolation
               true
             end
             missing = RubyVow::SpecPackages.contract_route(store: store, package_id: item.fetch("package_id"), target: "missing.external.Target#call")
             { "family" => item.fetch("family"), "route" => route, "monitor_accepted" => accepted,
+              "actual_result" => (actual == true || actual == false || actual.is_a?(Numeric) ? actual : (actual.is_a?(Symbol) ? "symbol" : "object")),
               "monitor_rejected_bad_result" => rejected, "missing" => missing }
           end
+          versions = { "active_record" => ActiveRecord::VERSION::STRING, "pundit" => Pundit::VERSION.to_s,
+            "sidekiq" => Sidekiq::VERSION, "pg" => PG::VERSION }
+          sources = {
+            "active_record" => $LOADED_FEATURES.find { |feature| feature.end_with?("active_record/type/text.rb") },
+            "pundit" => Pundit::Authorization.instance_method(:pundit_user).source_location.first,
+            "sidekiq" => Sidekiq::Config.instance_method(:concurrency).source_location.first,
+            "pg" => $LOADED_FEATURES.find { |feature| feature.match?(/pg_ext\.(?:so|dll|bundle)\z/) }
+          }
           puts JSON.generate("commands" => command_results, "list_exit_code" => list_code, "list" => list,
+            "loaded_versions" => versions,
+            "loaded_sources" => sources, "runtime_libs" => runtime_libs,
             "audit_exit_code" => audit_code, "audit" => audit, "routes" => routes)
         RUBY
-        output, error, process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e", script,
-          store, JSON.generate(package_inputs))
+        command = [RbConfig.ruby, *runtime_libs.flat_map { |path| ["-I", path] }, "-I", File.join(gem_root, "lib"), "-e", script,
+          store, JSON.generate(package_inputs), JSON.generate(runtime_libs)]
+        output, error, process = Open3.capture3({ "GEM_HOME" => nil, "GEM_PATH" => nil }, *command)
         assert process.success?, "installed package CLI failed: #{error} #{output}"
         evidence = JSON.parse(output)
+        assert_equal({ "active_record" => "8.0.5.2", "pundit" => "2.5.2", "sidekiq" => "8.1.8", "pg" => "1.6.2" }, evidence.fetch("loaded_versions"))
+        sources = evidence.fetch("loaded_sources")
+        %w[active_record pundit sidekiq pg].each do |family|
+          assert sources.fetch(family), "#{family} source path was not loaded"
+          artifact_hint = { "active_record" => "activerecord", "pundit" => "pundit", "sidekiq" => "sidekiq", "pg" => "pg-" }.fetch(family)
+          runtime_lib = evidence.fetch("runtime_libs").find { |path| path.include?(artifact_hint) }
+          assert sources.fetch(family).start_with?(File.dirname(runtime_lib)), family
+        end
         assert evidence.fetch("commands").all? { |item| item.fetch("exit_code").zero? && item.dig("result", "status") == "TESTED" }
         assert_equal 0, evidence.fetch("list_exit_code")
         assert_equal 4, evidence.dig("list", "packages").length
@@ -289,6 +350,11 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
           assert_equal "UNKNOWN", route.dig("individual_proof", "status")
           assert item.fetch("monitor_accepted")
           assert item.fetch("monitor_rejected_bad_result")
+          case item.fetch("family")
+          when "active_record" then assert_equal "symbol", item.fetch("actual_result")
+          when "authorization" then assert_equal "object", item.fetch("actual_result")
+          when "job", "native_extension" then assert_operator item.fetch("actual_result"), :>=, 1
+          end
           assert_equal "EXTERNAL_SPEC_MISSING", item.dig("missing", "reason_codes", 0)
         end
       end
@@ -346,10 +412,10 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     target = family.fetch("contract_target")
     external_spec = "#{family.fetch('name')}@#{family.fetch('version')}"
     rbs_class, method, return_type, kind = case family.fetch("family")
-                                    when "active_record" then ["ActiveRecord::Base", "new_record?", "bool", "class"]
+                                    when "active_record" then ["ActiveRecord::Type::Text", "type", "untyped", "class"]
                                     when "authorization" then ["Pundit::Authorization", "pundit_user", "untyped", "module"]
-                                    when "job" then ["Sidekiq::Queue", "size", "Integer", "class"]
-                                    when "native_extension" then ["PG::Connection", "finished?", "bool", "class"]
+                                    when "job" then ["Sidekiq::Config", "concurrency", "Integer", "class"]
+                                    when "native_extension" then ["PG", "library_version", "Integer", "module"]
                                     else raise "unknown real dependency family #{family.fetch('family')}"
                                     end
     rbs_namespace = rbs_class.split("::")
@@ -361,7 +427,11 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       "rbs" => ["#{family.fetch('name')}.rbs", rbs_text],
       "contracts" => ["contracts.json", JSON.generate({ "schema" => 1, "routes" => [{
         "id" => "#{family.fetch('family')}.contract.v1", "target" => target, "external_spec" => external_spec,
-        "dynamic_monitor" => { "parameters" => {}, "requires" => ["true"], "ensures" => ["result != nil"] },
+        "rbs_signature" => "def #{method}:",
+        "dynamic_monitor" => { "parameters" => {}, "requires" => ["true"], "ensures" => [
+          family.fetch("family") == "authorization" ? "result != nil" :
+            (family.fetch("family") == "active_record" ? "result != nil" : "result >= 1")
+        ] },
         "trusted_contract" => false, "individual_proof" => { "status" => "UNVERIFIED" }
       }] })],
       "effects" => ["effects.json", JSON.generate({ target => { "reads" => [], "writes" => [], "fails" => [] } })]
@@ -376,7 +446,9 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       "artifact" => records.fetch("artifact"), "rbs" => records.fetch("rbs"),
       "contracts" => records.fetch("contracts"), "effects" => records.fetch("effects"),
       "dependencies" => family.fetch("dependencies"),
-      "provenance" => { "source" => "pinned real gem artifact", "declared_by" => "T37 fixture lock" },
+      "provenance" => { "artifact_source" => "https://rubygems.org/downloads/#{family.fetch('artifact')}",
+        "rbs_contract_source" => "T37-authored route fixture for #{target}",
+        "declared_by" => "T37 fixture lock" },
       "verification_scope" => ["artifact hash and gem metadata", "direct runtime dependency declarations", "RBS-backed dynamic monitor route", "contract/effect sidecar integrity"]
     }
     path = File.join(output_root, "#{family.fetch('family')}.json")
@@ -389,5 +461,25 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     path = configured && !configured.empty? ? configured : File.expand_path("../../work/rubyvow-t37-artifacts", __dir__)
     raise "T37 artifacts unavailable; run tools/bootstrap_t37_gems.ps1 or set RUBYVOW_T37_ARTIFACT_DIR" unless File.directory?(path)
     path
+  end
+
+  def t37_runtime_libs(artifact_dir)
+    pinned = %w[activerecord-8.0.5.2.gem pundit-2.5.2.gem sidekiq-8.1.8.gem pg-1.6.2-x64-mingw-ucrt.gem redis-client-0.29.0.gem]
+    runtime_hashes = { "redis-client-0.29.0.gem" => "0c65bf1f8f6dca22063ddb085c0bb2054feef6f03a84869f4161b18a9a15bea3" }
+    pinned.map do |artifact|
+      source = File.join(artifact_dir, artifact)
+      raise "T37 runtime artifact unavailable: #{artifact}; run tools/bootstrap_t37_gems.ps1" unless File.file?(source)
+      digest = Digest::SHA256.file(source).hexdigest
+      expected = runtime_hashes[artifact]
+      raise "T37 runtime artifact digest mismatch: #{artifact}" if expected && digest != expected
+      destination = File.expand_path("../../work/rubyvow-t37-runtime-sources/#{File.basename(artifact, '.gem')}-#{digest[0, 12]}", __dir__)
+      marker = File.join(destination, ".artifact-sha256")
+      unless File.file?(marker) && File.read(marker).strip == digest
+        FileUtils.mkdir_p(destination)
+        Gem::Package.new(source).extract_files(destination)
+        File.write(marker, digest)
+      end
+      File.join(destination, "lib")
+    end
   end
 end

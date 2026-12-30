@@ -32,7 +32,7 @@ bin/replay-evidence --input artifacts/final.json --clean
 
 `full-spec` selects the internal work plan. Local gem builds are for validation only.
 
-`pbt`, `counterexample`, `model-check`, `synthesize`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis never approves or edits source. The complete RV27/T39 acceptance gate remains unsupported.
+`pbt`, `counterexample`, `model-check`, `synthesize`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis never approves or edits source. Installed-gem T39 tests cover the command and replay criteria; `build --verified` remains a separate protected T48 gate.
 
 `build --verified` validates evidence and a trusted source manifest through the independent dependency-closure checker before staging a source copy. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
 

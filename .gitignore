@@ -3,5 +3,6 @@
 /*.gem
 /work/gem-home*/
 /work/rubyvow-t37-artifacts/
+/work/rubyvow-t37-runtime-sources/
 /test/conformance/*.evidence.json
 *.tmp
