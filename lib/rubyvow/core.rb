@@ -200,7 +200,9 @@ module RubyVow
         independent_checker: false, complete: false,
         reason_codes: (errors.map { |e| e[:code] } + (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : [])).uniq,
         environment_digest: environment_digest,
-        checker_digest: checker_digest, tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'],
+        checker_digest: checker_digest,
+        tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'] +
+          (input.records.nil? || input.records.empty? ? [] : ['CRuby Data.define ordered immutable record semantics']),
         replay_result: 'not_applicable'
       }
       if replay_candidate && File.extname(path) == '.rbv' && !state_result && !loop_result && errors.empty? &&

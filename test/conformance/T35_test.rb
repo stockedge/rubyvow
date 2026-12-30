@@ -134,6 +134,19 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'UNKNOWN', explicit_logical_call[:status]
     assert_includes explicit_logical_call[:reason_codes], 'K_UNSUPPORTED'
 
+    # Runtime snapshots are an external boundary. A method named capture! is
+    # not treated as a pure record constructor or silently erased by K.
+    capture = <<~RUBY
+      class Rule
+        def self.capture(snapshot, record)
+          snapshot.capture!(record)
+        end
+      end
+    RUBY
+    capture_result = K.new.check(capture, target: 'Rule.capture')
+    assert_equal 'UNKNOWN', capture_result[:status], capture_result.inspect
+    assert_includes capture_result[:reason_codes], 'K_UNSUPPORTED'
+
     monkey_patch = <<~RUBY
       class Integer
         def +(other)
@@ -149,6 +162,20 @@ class T35KCorrespondenceTest < Minitest::Test
     rejected_patch = K.new.check(monkey_patch, target: 'Rule.bad')
     assert_equal 'UNKNOWN', rejected_patch[:status]
     assert_includes rejected_patch[:reason_codes], 'K_UNSUPPORTED'
+
+    shadowed_raise = <<~RUBY
+      class Rule
+        def self.raise(error)
+          0
+        end
+        def self.fail_now
+          raise TypeError
+        end
+      end
+    RUBY
+    rejected_shadow = K.new.check(shadowed_raise, target: 'Rule.fail_now', declared_exceptions: ['TypeError'])
+    assert_equal 'UNKNOWN', rejected_shadow[:status]
+    assert_includes rejected_shadow[:reason_codes], 'K_UNSUPPORTED'
   end
 
   def test_return_removal_gets_a_replayed_counterexample_and_exceptions_stay_out_of_scope
@@ -333,6 +360,34 @@ class T35KCorrespondenceTest < Minitest::Test
     record_result = K.new.check(record, target: 'Rule.project', record_declarations: declarations)
     assert_equal 'CONDITIONAL', record_result[:status], record_result.inspect
     assert record_result.dig(:obligations, 0, :evidence, :lean_valid)
+    record_evidence = record_result.dig(:obligations, 0, :evidence)
+    assert_equal 'Point = Data.define(:left, :middle, :right)', record_evidence[:record_runtime]
+    assert_includes record_result.dig(:obligations, 0, :assumptions), 'declared records are generated as ordered immutable CRuby Data.define classes'
+    assert_equal Digest::SHA256.hexdigest(record_evidence[:record_runtime]), record_evidence[:record_runtime_digest]
+    runtime_host = Class.new
+    runtime_host.class_eval(record_evidence.fetch(:emitted_ruby), 'rubyvow-t35-record.rb', 1)
+    assert_equal 7, runtime_host.new.__rubyvow_emitted(5)
+    point = runtime_host.const_get(:Point).new(5, 6, 7)
+    assert_raises(NoMethodError) { point.right = 8 }
+
+    record_parameter_source = <<~RUBY
+      class Rule
+        def self.project_parameter(point)
+          read_right(point)
+        end
+        def self.read_right(value)
+          value.right
+        end
+      end
+    RUBY
+    parameter_result = K.new.check(record_parameter_source, target: 'Rule.project_parameter',
+                                   parameter_types: { 'point' => 'Point' }, record_declarations: declarations)
+    assert_equal 'CONDITIONAL', parameter_result[:status], parameter_result.inspect
+    assert parameter_result.dig(:obligations, 0, :evidence, :lean_valid)
+    parameter_runtime = Class.new
+    parameter_runtime.class_eval(parameter_result.dig(:obligations, 0, :evidence, :emitted_ruby), 'rubyvow-t35-record-parameter.rb', 1)
+    record_value = parameter_runtime.const_get(:Point).new(1, 2, 9)
+    assert_equal 9, parameter_runtime.new.__rubyvow_emitted(record_value)
 
     local_record = <<~RUBY
       class Rule
@@ -370,6 +425,33 @@ class T35KCorrespondenceTest < Minitest::Test
     unknown_field = K.new.check(unknown_field_source, target: 'Rule.project', record_declarations: declarations)
     assert_equal 'UNKNOWN', unknown_field[:status]
     assert_includes unknown_field[:reason_codes], 'K_UNSUPPORTED'
+
+    mutating_record = <<~RUBY
+      class Rule
+        def self.mutate(x)
+          point = Point.new(x, x + 1, x + 2)
+          point.right = 0
+        end
+      end
+    RUBY
+    rejected_mutation = K.new.check(mutating_record, target: 'Rule.mutate', record_declarations: declarations)
+    assert_equal 'UNKNOWN', rejected_mutation[:status]
+    assert_includes rejected_mutation[:reason_codes], 'K_UNSUPPORTED'
+
+    custom_record_runtime = <<~RUBY
+      Point = Struct.new(:left, :middle, :right)
+      class Rule
+        def self.project(x)
+          Point.new(x, x + 1, x + 2).right
+        end
+      end
+    RUBY
+    rejected_custom_runtime = K.new.check(custom_record_runtime, target: 'Rule.project', record_declarations: declarations)
+    assert_equal 'UNKNOWN', rejected_custom_runtime[:status]
+    assert_includes rejected_custom_runtime[:reason_codes], 'K_UNSUPPORTED'
+    collision = K.new.check(record, target: 'Rule.project', record_declarations: { 'String' => %w[left middle right] })
+    assert_equal 'UNKNOWN', collision[:status]
+    assert_includes collision[:reason_codes], 'K_UNSUPPORTED'
 
     exception = <<~RUBY
       class Rule
@@ -493,6 +575,21 @@ class T35KCorrespondenceTest < Minitest::Test
     value_result = K.new.check(value_short_circuit, target: 'Rule.value')
     assert_equal 'CONDITIONAL', value_result[:status], value_result.inspect
     assert value_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    false_branch = <<~RUBY
+      class Rule
+        def self.literal
+          if false
+            raise RejectionError
+          else
+            true
+          end
+        end
+      end
+    RUBY
+    literal_result = K.new.check(false_branch, target: 'Rule.literal', declared_exceptions: ['RejectionError'])
+    assert_equal 'CONDITIONAL', literal_result[:status], literal_result.inspect
+    assert literal_result.dig(:obligations, 0, :evidence, :lean_valid)
   end
 
   def test_core_report_carries_k_correspondence_for_the_verified_target
@@ -514,7 +611,25 @@ class T35KCorrespondenceTest < Minitest::Test
       correspondence = report.dig(:translation_checks, 0, :obligations, 0)
       assert_equal 'CONDITIONAL', correspondence[:status]
       assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
+      assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_body_digest))
+      assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_k_ast_digest))
+      assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :emitted_body_digest))
       assert_equal true, report[:obligations].all? { |item| item[:claim].start_with?('requires ->') }
+
+      record_path = File.join(directory, 'record_policy.rbv')
+      File.write(record_path, <<~RBV)
+        record Point(left: Integer, right: Integer)
+        class Rule
+          verified def self.project(x: Integer) -> Integer
+            ensures result == x + 1
+            Point.new(x, x + 1).right
+          end
+        end
+      RBV
+      record_report = RubyVow::Core.check(record_path)
+      assert_includes record_report[:tcb], 'CRuby Data.define ordered immutable record semantics'
+      assert_equal 'CONDITIONAL', record_report.dig(:translation_checks, 0, :status)
+      assert_equal 'Point = Data.define(:left, :right)', record_report.dig(:translation_checks, 0, :obligations, 0, :evidence, :record_runtime)
     end
   end
 end

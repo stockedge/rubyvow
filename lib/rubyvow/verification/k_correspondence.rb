@@ -46,28 +46,43 @@ module RubyVow
         rescue IR::ParseError
           nil
         end
-        parsed = Prism.parse(source)
-        raise ArgumentError, 'source Ruby does not parse' unless parsed.success?
-        method = find_method(parsed.value, target.to_s.split(/[.#]/).last)
-        @target_name = method.name.to_s
+        original = Prism.parse(source)
+        raise ArgumentError, 'source Ruby does not parse' unless original.success?
+        original_method = find_method(original.value, target.to_s.split(/[.#]/).last)
         @target_class_name = target.to_s.split(/[.#]/).first
-        validate_k_class_structure!(parsed.value, @target_class_name)
-        parameters = method.parameters
-        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
-          raise ArgumentError, 'target method must use required positional parameters only'
-        end
-        @static_methods = collect_static_methods(parsed.value, target.to_s.split(/[.#]/).first)
-        @active_method_name = @target_name
-        @declared_exceptions = Array(declared_exceptions).map(&:to_s)
         @record_declarations = record_declarations.to_h { |name, fields| [name.to_s, Array(fields).map(&:to_s)] }
         @record_declarations.each do |name, fields|
+          raise ArgumentError, "record #{name} is not a simple constant name" unless name.match?(/\A[A-Z]\w*\z/)
+          reserved = %w[BasicObject Class Data Exception FalseClass Float Hash Integer Kernel Module NilClass Object Regexp StandardError String Symbol TrueClass]
+          raise ArgumentError, "record #{name} conflicts with a Ruby core or target constant" if reserved.include?(name) || name == @target_class_name
           raise ArgumentError, "record #{name} has no fields" if fields.empty?
           raise ArgumentError, "record #{name} has duplicate fields" unless fields.uniq.length == fields.length
           raise ArgumentError, "record #{name} has invalid field names" unless fields.all? { |field| field.match?(/\A[a-z_]\w*\z/) }
         end
+        # User supplied Ruby must contain only the selected class and its
+        # static methods. Declared records are compiler-owned and receive one
+        # canonical immutable Data definition; custom record implementations
+        # are outside K and are rejected by the original-source structure check.
+        validate_k_class_structure!(original.value, @target_class_name)
+        @record_runtime_source = emit_record_runtime(@record_declarations)
+        augmented_source = [@record_runtime_source, source].reject(&:empty?).join("\n")
+        parsed = Prism.parse(augmented_source)
+        raise ArgumentError, 'canonical record Ruby does not parse' unless parsed.success?
+        method = find_method(parsed.value, original_method.name.to_s)
+        @target_name = method.name.to_s
+        parameters = method.parameters
+        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
+          raise ArgumentError, 'target method must use required positional parameters only'
+        end
+        @static_methods = collect_static_methods(parsed.value, @target_class_name)
+        @active_method_name = @target_name
+        @declared_exceptions = Array(declared_exceptions).map(&:to_s)
         @record_field_types = record_field_types.to_h do |name, fields|
           [name.to_s, fields.to_h { |field, type| [field.to_s, type] }]
         end
+        @parameter_record_types = parameter_types.to_h do |name, type|
+          [name.to_s, type.to_s]
+        end.select { |_name, type| @record_declarations.key?(type) }
         @record_local_types = collect_record_local_types
         @static_stack = []
         @inline_name_counter = 0
@@ -94,7 +109,8 @@ module RubyVow
         artifact_type = infer_ir_type(target_ir_tree, environment_types)
         raise ArgumentError, 'source and emitted Ruby artifact have incompatible K types' unless compatible_k_types?(source_type, artifact_type)
         target_term = emit_ir_ast(target_ir_tree)
-        emitted_ruby = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(target_ir_tree)}\nend"
+        emitted_method = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(target_ir_tree)}\nend"
+        emitted_ruby = [@record_runtime_source, emitted_method].reject(&:empty?).join("\n")
         reparsed_ruby = Prism.parse(emitted_ruby)
         raise ArgumentError, 'emitted Ruby does not reparse' unless reparsed_ruby.success?
         reparsed_method = find_method(reparsed_ruby.value, '__rubyvow_emitted')
@@ -102,7 +118,6 @@ module RubyVow
         raise ArgumentError, 'reparsed emitted Ruby differs from selected IR artifact' unless reparsed_ir_tree == target_ir_tree
         raise ArgumentError, 'independent IR lowering differs from emitted Ruby artifact' if ir_override.nil? && reparsed_ir_tree != ir_tree
         types = params.to_h { |name| [name, parameter_types.fetch(name, 'Integer')] }
-        vars = params.map { |name| "(#{name} : #{lean_type(types[name])})" }.join(' ')
         # The proof is emitted from the IR recovered from the exact Ruby
         # artifact above, after checking it equals the independently lowered IR.
         # This binds the theorem input to the generated bytes that were parsed.
@@ -117,14 +132,23 @@ module RubyVow
           end
         end
         if lean[:valid]
+          assumptions = ['Prism-to-K and K-to-Lean encoders preserve source semantics', 'method inputs inhabit the declared K types']
+          unless @record_declarations.empty?
+            assumptions << 'declared records are generated as ordered immutable CRuby Data.define classes'
+          end
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
-                         assumptions: ['Prism-to-K and K-to-Lean encoders preserve source semantics', 'method inputs inhabit the declared K types'],
+                         assumptions: assumptions,
                          evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term,
+                                     source_body_digest: digest_prism_body(method.body), source_k_ast_digest: Digest::SHA256.hexdigest(JSON.generate(source_tree)),
                                      reparsed_ir_term: emit_ir_ast(reparsed_ir_tree), reparsed_ir_tree: reparsed_ir_tree,
                                      reparsed_ir_digest: Digest::SHA256.hexdigest(JSON.generate(reparsed_ir_tree)),
+                                     emitted_body_digest: digest_prism_body(reparsed_method.body),
                                      emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true,
                                      record_declarations: @record_declarations, record_field_types: @record_field_types,
+                                     record_runtime: @record_runtime_source,
+                                     record_runtime_digest: Digest::SHA256.hexdigest(@record_runtime_source),
+                                     record_runtime_model: @record_declarations.empty? ? nil : 'CRuby Data.define ordered immutable fields',
                                      environment_types: environment_types.transform_values(&:to_s), source_k_type: source_type.to_s, artifact_k_type: artifact_type.to_s,
                                      declared_exceptions: @declared_exceptions },
                          counterexample: nil, reason_codes: ['K_TRANSLATION_TCB'] }
@@ -142,6 +166,13 @@ module RubyVow
       end
 
       private
+
+      # Bind the certificate to the exact body slices obtained from the
+      # original and reparsed Prism trees. The tree digests separately bind
+      # the normalized source K term and the independently recovered IR term.
+      def digest_prism_body(body)
+        Digest::SHA256.hexdigest(body&.location&.slice.to_s.b)
+      end
 
       def k_type(type)
         name = type.to_s
@@ -349,6 +380,14 @@ module RubyVow
         end
       end
 
+      def emit_record_runtime(records)
+        return '' if records.empty?
+        raise ArgumentError, 'CRuby Data.define is unavailable for immutable K records' unless defined?(Data) && Data.respond_to?(:define)
+        records.sort_by { |name, _fields| name }.map do |name, fields|
+          "#{name} = Data.define(#{fields.map { |field| ":#{field}" }.join(', ')})"
+        end.join("\n")
+      end
+
       def collect_static_methods(root, target_class)
         found = {}
         walk = lambda do |node, current_class|
@@ -451,7 +490,7 @@ module RubyVow
           name = value.receiver.name.to_s
           return name if @record_declarations.key?(name)
         elsif value.is_a?(Prism::LocalVariableReadNode)
-          return @record_local_types[[method_name, value.name.to_s]]
+          return @record_local_types[[method_name, value.name.to_s]] || @parameter_record_types[value.name.to_s]
         elsif value.is_a?(Prism::IfNode)
           yes = value.statements&.body&.last
           following = value.subsequent
@@ -498,6 +537,9 @@ module RubyVow
           # entering the helper. Fresh alpha names prevent a helper formal from
           # capturing a same-named caller variable in a later argument.
           arguments = argument_nodes.map { |argument_node| mode == :source ? source_expr(argument_node, renames) : ir_expr(argument_node, renames) }
+          argument_record_types = requireds.each_with_index.to_h do |parameter, index|
+            [parameter.name.to_s, record_result_type(argument_nodes.fetch(index), previous_scope, [])]
+          end
           helper_locals = []
           collect = lambda do |node|
             if node.is_a?(Prism::LocalVariableReadNode) || node.is_a?(Prism::LocalVariableWriteNode)
@@ -511,6 +553,10 @@ module RubyVow
           alpha.each do |local, renamed|
             record_name = @record_local_types[[name, local]]
             @record_local_types[[@target_name, renamed]] = record_name if record_name
+          end
+          requireds.each do |parameter|
+            record_name = argument_record_types[parameter.name.to_s]
+            @parameter_record_types[alpha.fetch(parameter.name.to_s)] = record_name if record_name
           end
           helper_renames = renames.merge(alpha)
           @active_method_name = name
@@ -614,6 +660,7 @@ module RubyVow
         when Prism::CallNode
           name = node.name.to_s
           if node.receiver.nil? && name == 'raise'
+            raise ArgumentError, 'K raise primitive is shadowed by a target-class method' if @static_methods.key?('raise')
             raise ArgumentError, 'raise requires exactly one declared exception constant' unless node.arguments&.arguments&.length == 1
             exception = node.arguments.arguments.first
             exception_name = exception&.respond_to?(:name) ? exception.name.to_s : exception&.location&.slice
@@ -634,6 +681,10 @@ module RubyVow
             record_value = unwrap_parentheses(node.receiver)
             record_name = record_value.is_a?(Prism::CallNode) && record_value.name == :new ? record_value.receiver&.name&.to_s : nil
             record_name ||= @record_local_types[[@active_method_name, record_value.name.to_s]] if record_value.is_a?(Prism::LocalVariableReadNode)
+            if record_value.is_a?(Prism::LocalVariableReadNode)
+              parameter_name = renames.fetch(record_value.name.to_s, record_value.name.to_s)
+              record_name ||= @parameter_record_types[parameter_name]
+            end
             record_name ||= static_method_return_record(record_value.name.to_s) if record_value.is_a?(Prism::CallNode) && same_class_static_receiver?(record_value.receiver)
             record_name ||= record_result_type(record_value, @active_method_name, []) if record_value.is_a?(Prism::BeginNode)
             fields = @record_declarations[record_name] if record_name
@@ -677,6 +728,7 @@ module RubyVow
         when Prism::CallNode
           name = node.name.to_s
           if node.receiver.nil? && name == 'raise'
+            raise ArgumentError, 'K raise primitive is shadowed by a target-class method' if @static_methods.key?('raise')
             raise ArgumentError, 'raise requires exactly one declared exception constant' unless node.arguments&.arguments&.length == 1
             exception = node.arguments.arguments.first
             exception_name = exception&.respond_to?(:name) ? exception.name.to_s : exception&.location&.slice
@@ -698,7 +750,9 @@ module RubyVow
             index = fields&.index(name)
             index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} is undeclared")
           elsif node.receiver && node.arguments.nil? && !%w[! - -@].include?(name) && unwrap_parentheses(node.receiver).is_a?(Prism::LocalVariableReadNode)
-            record_name = @record_local_types[[@active_method_name, unwrap_parentheses(node.receiver).name.to_s]]
+            local_name = unwrap_parentheses(node.receiver).name.to_s
+            parameter_name = renames.fetch(local_name, local_name)
+            record_name = @record_local_types[[@active_method_name, local_name]] || @parameter_record_types[parameter_name]
             fields = @record_declarations[record_name] if record_name
             index = fields&.index(name)
             index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} has no unambiguous local record declaration")
