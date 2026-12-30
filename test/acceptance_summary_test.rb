@@ -4,6 +4,7 @@ require "minitest/autorun"
 require "base64"
 require "digest"
 require "json"
+require "open3"
 require "openssl"
 require "tmpdir"
 require_relative "../lib/rubyvow/acceptance"
@@ -92,6 +93,15 @@ class AcceptanceSummaryTest < Minitest::Test
       ENV["RUBYVOW_T54_TRUSTED_COMMIT"] = "c" * 40
       refute RubyVow::Acceptance.supported_suite?("t48"), "a different trusted commit must reject"
       configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      ENV["RUBYVOW_T54_CANDIDATE_COMMIT"] = "c" * 40
+      refute RubyVow::Acceptance.supported_suite?("t48"), "candidate commit must match checkout HEAD"
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      wrong_head = Marshal.load(Marshal.dump(payload))
+      wrong_head.dig("binding")["candidate_commit"] = "c" * 40
+      wrong_head.dig("candidate_replay")["candidate_checkout"] = "c" * 40
+      configure_t54_receipt(wrong_head, private_key, public_bytes, receipt_path, key_path)
+      refute RubyVow::Acceptance.supported_suite?("t48"), "a correctly signed receipt for another HEAD must reject"
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
       ENV["RUBYVOW_T54_TOOLCHAIN_SHA256"] = "e" * 64
       refute RubyVow::Acceptance.supported_suite?("t54"), "a different toolchain pin must reject"
       configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
@@ -112,6 +122,115 @@ class AcceptanceSummaryTest < Minitest::Test
     clear_receipt_environment("T54")
   end
 
+  def test_t48_and_t54_verify_and_parse_one_receipt_byte_snapshot
+    with_signed_t54_receipt do |payload, private_key, public_bytes, receipt_path, key_path|
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      verifier = RubyVow::Soundness::ProtectedReceipt
+      original_verify = verifier.method(:verify)
+      verifier.define_singleton_method(:verify) do |**arguments|
+        result = original_verify.call(**arguments)
+        File.binwrite(receipt_path, "tampered after verifier snapshot")
+        result
+      end
+      assert RubyVow::Acceptance.supported_suite?("t48"),
+        "suite selection must parse the same bytes already signature-verified"
+    ensure
+      verifier.define_singleton_method(:verify, original_verify) if verifier && original_verify
+    end
+  ensure
+    clear_receipt_environment("T54")
+  end
+
+  def test_gitless_replay_inventory_is_content_bound_and_rejects_symlinks
+    Dir.mktmpdir("rubyvow-gitless-inventory-") do |root|
+      File.write(File.join(root, "tracked.rb"), "VALUE = 1\n")
+      Dir.mkdir(File.join(root, "nested"))
+      File.write(File.join(root, "nested", "fixture.json"), "{}\n")
+      inventory = RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: "a" * 40)
+      assert_equal %w[nested/fixture.json tracked.rb], inventory.map { |item| item.fetch("path") }
+      assert_equal 2, inventory.length
+      assert_equal Digest::SHA256.file(File.join(root, "tracked.rb")).hexdigest, inventory.last.fetch("sha256")
+      Dir.mkdir(File.join(root, "artifacts"))
+      File.write(File.join(root, "artifacts", "final.json"), "generated report\n")
+      Dir.mkdir(File.join(root, "work"))
+      Dir.mkdir(File.join(root, "work", "rubyvow-t37-gem-home"))
+      File.write(File.join(root, "work", "rubyvow-t37-gem-home", "gem.rb"), "generated install\n")
+      Dir.mkdir(File.join(root, "work", "rubyvow-t54-recovery-test"))
+      File.write(File.join(root, "work", "rubyvow-t54-recovery-test", "capture.json"), "scratch recovery\n")
+      File.write(File.join(root, "ignored.tmp"), "temporary\n")
+      with_artifacts = RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: "a" * 40)
+      assert_equal Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(inventory)),
+        Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(with_artifacts)),
+        "known generated artifacts must not invalidate a clean content replay"
+      File.write(File.join(root, "untracked.txt"), "extra\n")
+      expanded = RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: "a" * 40)
+      refute_equal Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(inventory)),
+        Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(expanded)),
+        "a git-less snapshot still has to match the complete signed file inventory"
+    end
+  end
+
+  def test_gitless_signed_replay_accepts_only_exact_receipt_file_inventory
+    Dir.mktmpdir("rubyvow-gitless-checkout-") do |checkout|
+      FileUtils.mkdir_p(File.join(checkout, "examples"))
+      FileUtils.mkdir_p(File.join(checkout, "test", "conformance"))
+      File.write(File.join(checkout, "examples", "verified_withdraw.rbv"), "verified source fixture\n")
+      File.write(File.join(checkout, "test", "conformance", "T48_test.rb"), "trusted replay suite fixture\n")
+      File.write(File.join(checkout, "test", "conformance", "T54_test.rb"), "trusted soundness suite fixture\n")
+      refute File.exist?(File.join(checkout, ".git"))
+
+      original_root = RubyVow::Acceptance.method(:repository_root)
+      RubyVow::Acceptance.define_singleton_method(:repository_root) { checkout }
+      Dir.mktmpdir("rubyvow-gitless-receipt-") do |receipt_directory|
+        key = OpenSSL::PKey.generate_key("ED25519")
+        public_bytes = key.public_to_pem
+        payload = acceptance_t54_payload(root: checkout, candidate_commit: "b" * 40)
+        receipt_path = File.join(receipt_directory, "receipt.json")
+        key_path = File.join(receipt_directory, "public.pem")
+        write_signed_receipt(payload, key, receipt_path)
+        File.binwrite(key_path, public_bytes)
+        configure_t54_pins(payload, public_bytes, receipt_path, key_path)
+        FileUtils.mkdir_p(File.join(checkout, "artifacts"))
+        File.write(File.join(checkout, "artifacts", "previous-final.json"), "previous test output\n")
+        FileUtils.mkdir_p(File.join(checkout, "work", "rubyvow-t37-gem-home"))
+        File.write(File.join(checkout, "work", "rubyvow-t37-gem-home", "installed.gem"), "ignored test output\n")
+        FileUtils.mkdir_p(File.join(checkout, "work", "rubyvow-t54-recovery-test"))
+        File.write(File.join(checkout, "work", "rubyvow-t54-recovery-test", "capture.json"), "scratch recovery\n")
+        File.write(File.join(checkout, "test", "conformance", "T48.evidence.json"), "generated suite evidence\n")
+        File.write(File.join(checkout, "temporary.tmp"), "ignored temporary\n")
+        assert RubyVow::Acceptance.supported_suite?("t48")
+
+        FileUtils.mkdir_p(File.join(checkout, "lib"))
+        File.write(File.join(checkout, "lib", "injected.rb"), "EXTRA = true\n")
+        refute RubyVow::Acceptance.supported_suite?("t48"),
+          "a Git-less replay must reject a file absent from the signed candidate inventory"
+      end
+    ensure
+      RubyVow::Acceptance.define_singleton_method(:repository_root, original_root) if original_root
+      clear_receipt_environment("T54")
+    end
+  end
+
+  def test_git_checkout_allows_generated_ignored_artifacts_but_rejects_untracked_source
+    Dir.mktmpdir("rubyvow-git-candidate-") do |root|
+      create_candidate_checkout(root)
+      head = acceptance_head(root)
+      baseline = RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: head)
+      FileUtils.mkdir_p(File.join(root, "artifacts"))
+      File.write(File.join(root, "artifacts", "final.json"), "generated report\n")
+      FileUtils.mkdir_p(File.join(root, "work", "rubyvow-t37-gem-home"))
+      File.write(File.join(root, "work", "rubyvow-t37-gem-home", "installed.gem"), "generated package\n")
+      assert_equal baseline, RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: head)
+      File.write(File.join(root, "lib", "injected.rb"), "INJECTED = true\n")
+      assert_raises(ArgumentError) do
+        RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: head)
+      end
+      assert_raises(ArgumentError) do
+        RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: "a" * 40)
+      end
+    end
+  end
+
   def test_t40_acceptance_requires_signed_scenario_coverage_and_all_external_bindings
     with_t40_signed_receipt do |payload, private_key, public_bytes, receipt_path, key_path|
       configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
@@ -124,6 +243,12 @@ class AcceptanceSummaryTest < Minitest::Test
         refute RubyVow::Acceptance.supported_suite?("t40"), "#{name} mismatch must reject"
         configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
       end
+
+      wrong_head = Marshal.load(Marshal.dump(payload))
+      wrong_head["candidate_commit"] = "e" * 40
+      configure_t40_receipt(wrong_head, private_key, public_bytes, receipt_path, key_path)
+      refute RubyVow::Acceptance.supported_suite?("t40"), "a correctly signed receipt for another HEAD must reject"
+      configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
 
       missing_child = Marshal.load(Marshal.dump(payload))
       missing_child.fetch("scenario_receipts").delete("B_concurrency")
@@ -220,16 +345,22 @@ class AcceptanceSummaryTest < Minitest::Test
     Dir.mktmpdir("rubyvow-acceptance-t54-outer-") do |directory|
       key = OpenSSL::PKey.generate_key("ED25519")
       public_bytes = key.public_to_pem
-      payload = acceptance_t54_payload
+      candidate_root = File.join(directory, "checkout")
+      create_candidate_checkout(candidate_root)
+      original_root = RubyVow::Acceptance.method(:repository_root)
+      RubyVow::Acceptance.define_singleton_method(:repository_root) { candidate_root }
+      payload = acceptance_t54_payload(root: candidate_root)
       receipt_path = File.join(directory, "receipt.json")
       key_path = File.join(directory, "public.pem")
       File.binwrite(key_path, public_bytes)
       write_signed_receipt(payload, key, receipt_path)
       yield payload, key, public_bytes, receipt_path, key_path
+    ensure
+      RubyVow::Acceptance.define_singleton_method(:repository_root, original_root) if original_root
     end
   end
 
-  def acceptance_t54_payload
+  def acceptance_t54_payload(root: RubyVow::Acceptance.repository_root, candidate_commit: acceptance_head)
     receipt = RubyVow::Soundness::ProtectedReceipt
     names = {
       "test/conformance/T48_test.rb" => %w[test_candidate_replay test_artifact_binding],
@@ -262,7 +393,7 @@ class AcceptanceSummaryTest < Minitest::Test
       "lean_output" => lean_output, "checker_output_digest" => Digest::SHA256.hexdigest(lean_output)
     }
     source_files = [{ "path" => receipt::SOUNDNESS_SOURCE_PATH, "bytes" => File.size(File.expand_path("../lean/RubyVow/KSemantics.lean", __dir__)), "sha256" => source_digest }]
-    candidate_files = RubyVow::Acceptance.protected_candidate_inventory(RubyVow::Acceptance.repository_root)
+    candidate_files = RubyVow::Acceptance.protected_candidate_inventory(root, expected_commit: candidate_commit)
     candidate_digest = Digest::SHA256.hexdigest(receipt.canonical_json(candidate_files))
     candidate_example = candidate_files.find { |item| item.fetch("path") == "examples/verified_withdraw.rbv" }
     raise "candidate example missing from fixture inventory" unless candidate_example
@@ -277,13 +408,13 @@ class AcceptanceSummaryTest < Minitest::Test
       "schema" => 1, "kind" => receipt::KIND, "status" => "T54_CHECKS_PASSED",
       "binding" => { "trusted_commit" => "a" * 40, "source_inventory_sha256" => Digest::SHA256.hexdigest(receipt.canonical_json(source_files)),
         "source_file_count" => source_files.length, "source_bytes" => source_files.sum { |item| item.fetch("bytes") },
-        "source_files" => source_files, "candidate_commit" => "b" * 40,
+        "source_files" => source_files, "candidate_commit" => candidate_commit,
         "candidate_inventory_sha256" => candidate_digest, "candidate_file_count" => candidate_files.length,
         "candidate_bytes" => candidate_files.sum { |item| item.fetch("bytes") }, "candidate_files" => candidate_files },
       "candidate_replay" => { "status" => "CANDIDATE_REPLAYED", "replay_result" => "CANDIDATE_REPLAYED",
         "translation_replay_status" => "CANDIDATE_REPLAYED", "candidate_proof_replay" => true,
         "complete" => true, "promotion_eligible" => false, "release_promotion" => false,
-        "trusted_checkout" => "a" * 40, "candidate_checkout" => "b" * 40,
+        "trusted_checkout" => "a" * 40, "candidate_checkout" => candidate_commit,
         "candidate_inventory_digest" => candidate_digest, "candidate_replay_digest" => "5" * 64,
         "checker_digest" => "6" * 64, "input_manifest" => input_manifest,
         "source_manifest_digest" => Digest::SHA256.hexdigest(receipt.canonical_json(input_manifest)) },
@@ -300,6 +431,10 @@ class AcceptanceSummaryTest < Minitest::Test
   def configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
     write_signed_receipt(payload, private_key, receipt_path)
     File.binwrite(key_path, public_bytes)
+    configure_t54_pins(payload, public_bytes, receipt_path, key_path)
+  end
+
+  def configure_t54_pins(payload, public_bytes, receipt_path, key_path)
     binding = payload.fetch("binding")
     toolchain_digest = Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(payload.fetch("toolchain")))
     {
@@ -319,11 +454,16 @@ class AcceptanceSummaryTest < Minitest::Test
     Dir.mktmpdir("rubyvow-acceptance-t40-outer-") do |directory|
       key = OpenSSL::PKey.generate_key("ED25519")
       public_bytes = key.public_to_pem
-      files = RubyVow::Acceptance.protected_candidate_inventory(RubyVow::Acceptance.repository_root)
+      candidate_root = File.join(directory, "checkout")
+      create_candidate_checkout(candidate_root)
+      original_root = RubyVow::Acceptance.method(:repository_root)
+      RubyVow::Acceptance.define_singleton_method(:repository_root) { candidate_root }
+      files = RubyVow::Acceptance.protected_candidate_inventory(candidate_root)
       candidate_digest = Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(files))
+      candidate_commit = acceptance_head
       payload = {
         "schema" => 1, "kind" => "rubyvow.t40.protected-installed-gem", "status" => "T40_CHECKS_PASSED",
-        "trusted_commit" => "a" * 40, "candidate_commit" => "b" * 40,
+        "trusted_commit" => "a" * 40, "candidate_commit" => candidate_commit,
         "source_inventory_sha256" => "c" * 64, "candidate_inventory_sha256" => candidate_digest,
         "toolchain_sha256" => "d" * 64,
         "suite_runs" => RubyVow::Acceptance::T40_TEST_NAMES.map do |path, names|
@@ -339,6 +479,8 @@ class AcceptanceSummaryTest < Minitest::Test
       File.binwrite(key_path, public_bytes)
       write_signed_receipt(payload, key, receipt_path)
       yield payload, key, public_bytes, receipt_path, key_path
+    ensure
+      RubyVow::Acceptance.define_singleton_method(:repository_root, original_root) if original_root
     end
   end
 
@@ -361,6 +503,37 @@ class AcceptanceSummaryTest < Minitest::Test
   def write_signed_receipt(payload, private_key, path)
     signature = private_key.sign(nil, RubyVow::Soundness::ProtectedReceipt.canonical_json(payload))
     File.binwrite(path, JSON.generate("schema" => 1, "payload" => payload, "signature" => Base64.strict_encode64(signature)))
+  end
+
+  def acceptance_head(root = RubyVow::Acceptance.repository_root)
+    return "b" * 40 unless File.exist?(File.join(root, ".git"))
+    output, error, status = Open3.capture3("git", "-C", root, "rev-parse", "--verify", "HEAD")
+    raise "could not resolve test checkout HEAD: #{error}" unless status.success?
+    output.strip
+  end
+
+  def create_candidate_checkout(root)
+    FileUtils.mkdir_p(File.join(root, "examples"))
+    FileUtils.mkdir_p(File.join(root, "test", "conformance"))
+    FileUtils.mkdir_p(File.join(root, "test", "soundness"))
+    FileUtils.mkdir_p(File.join(root, "lib"))
+    File.write(File.join(root, "examples", "verified_withdraw.rbv"), "verified source fixture\n")
+    File.write(File.join(root, "test", "conformance", "T48_test.rb"), "trusted replay suite fixture\n")
+    File.write(File.join(root, "test", "conformance", "T54_test.rb"), "trusted soundness suite fixture\n")
+    File.write(File.join(root, "test", "soundness", "mutation_corpus_test.rb"), "trusted corpus fixture\n")
+    File.write(File.join(root, "test", "soundness", "protected_receipt_test.rb"), "trusted receipt fixture\n")
+    File.write(File.join(root, "lib", "fixture.rb"), "VALUE = :candidate\n")
+    run_git(root, "init")
+    run_git(root, "config", "user.name", "Acceptance fixture")
+    run_git(root, "config", "user.email", "fixture@example.invalid")
+    run_git(root, "add", "-A")
+    run_git(root, "commit", "-m", "fixture candidate")
+  end
+
+  def run_git(root, *arguments)
+    output, error, status = Open3.capture3("git", "-C", root, *arguments)
+    raise "git #{arguments.first} failed: #{error}\n#{output}" unless status.success?
+    output
   end
 
   def clear_receipt_environment(prefix)

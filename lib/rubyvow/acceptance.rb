@@ -7,6 +7,7 @@ require "base64"
 require "openssl"
 require "fileutils"
 require "open3"
+require "find"
 require "securerandom"
 require "rubygems/package"
 require_relative "consumers"
@@ -258,8 +259,8 @@ module RubyVow
         raise ArgumentError, "protected evidence must be outside the checkout" if path == root || path.start_with?(root + File::SEPARATOR)
         raise ArgumentError, "protected evidence must be regular files" unless File.file?(path) && !File.symlink?(path)
       end
-      raise ArgumentError, "protected receipt exceeds size limit" if File.size(receipt_real) > 10 * 1024 * 1024
-      raise ArgumentError, "protected public key exceeds size limit" if File.size(key_real) > 64 * 1024
+      receipt_bytes = read_bounded_regular_file(receipt_real, 10 * 1024 * 1024)
+      public_key_bytes = read_bounded_regular_file(key_real, 64 * 1024)
       expected = {
         "receipt_sha256" => ENV.fetch("RUBYVOW_#{prefix}_RECEIPT_SHA256"),
         "public_key_sha256" => ENV.fetch("RUBYVOW_#{prefix}_PUBLIC_KEY_SHA256"),
@@ -269,14 +270,14 @@ module RubyVow
         "candidate_inventory_sha256" => ENV.fetch("RUBYVOW_#{prefix}_CANDIDATE_INVENTORY_SHA256"),
         "toolchain_sha256" => ENV.fetch("RUBYVOW_#{prefix}_TOOLCHAIN_SHA256")
       }
-      current_files = protected_candidate_inventory(root)
+      current_files = protected_candidate_inventory(root, expected_commit: expected.fetch("candidate_commit"))
       current_inventory_digest = Digest::SHA256.hexdigest(Soundness::ProtectedReceipt.canonical_json(current_files))
       return false unless current_inventory_digest == expected.fetch("candidate_inventory_sha256")
-      result = Soundness::ProtectedReceipt.verify(envelope_bytes: File.binread(receipt_real),
-        public_key_bytes: File.binread(key_real), expected: expected)
+      result = Soundness::ProtectedReceipt.verify(envelope_bytes: receipt_bytes,
+        public_key_bytes: public_key_bytes, expected: expected)
       return false unless result["valid"] == true && result["protected_replay_complete"] == true && result["release_promotion"] == false
       return true unless expected_suite
-      envelope = JSON.parse(File.binread(receipt_real), allow_duplicate_key: false)
+      envelope = JSON.parse(receipt_bytes, allow_duplicate_key: false)
       suites = envelope.dig("payload", "suites")
       suites.is_a?(Array) && suites.any? { |suite| suite["suite"] == expected_suite && suite["runs"].positive? && suite["failures"].zero? && suite["errors"].zero? && suite["skips"].zero? }
     rescue StandardError
@@ -295,9 +296,8 @@ module RubyVow
         return false if real == root || real.start_with?(root + File::SEPARATOR)
         return false unless File.file?(real) && !File.symlink?(real)
       end
-      return false if File.size(path) > 10 * 1024 * 1024 || File.size(key) > 64 * 1024
-      bytes = File.binread(path)
-      key_bytes = File.binread(key)
+      bytes = read_bounded_regular_file(File.realpath(path), 10 * 1024 * 1024)
+      key_bytes = read_bounded_regular_file(File.realpath(key), 64 * 1024)
       expected_sha = ENV.fetch("RUBYVOW_T40_RECEIPT_SHA256")
       expected_key_sha = ENV.fetch("RUBYVOW_T40_PUBLIC_KEY_SHA256")
       return false unless Digest::SHA256.hexdigest(bytes) == expected_sha && Digest::SHA256.hexdigest(key_bytes) == expected_key_sha
@@ -325,21 +325,96 @@ module RubyVow
             scenario.fetch("status") == "PASSED" && scenario.fetch("release_promotion") == false &&
             scenario.fetch("evidence_sha256").match?(Soundness::ProtectedReceipt::DIGEST)
         end
-      candidate_digest = protected_candidate_inventory(root)
+      candidate_digest = protected_candidate_inventory(root, expected_commit: payload.fetch("candidate_commit"))
       Digest::SHA256.hexdigest(Soundness::ProtectedReceipt.canonical_json(candidate_digest)) == payload.fetch("candidate_inventory_sha256")
     rescue StandardError
       false
     end
 
-    def self.protected_candidate_inventory(root)
-      output, error, status = Open3.capture3("git", "-C", root, "ls-files", "-z")
-      raise ArgumentError, "cannot enumerate protected candidate inventory: #{error.strip}" unless status.success?
-      output.split("\0").reject(&:empty?).sort.map do |relative|
-        path = File.join(root, relative)
-        stat = File.lstat(path)
-        raise ArgumentError, "candidate inventory contains non-regular path" unless stat.file? && !stat.symlink?
-        { "bytes" => stat.size, "path" => relative.tr("\\", "/"), "sha256" => Digest::SHA256.file(path).hexdigest }
+    def self.protected_candidate_inventory(root, expected_commit: nil)
+      root = File.realpath(root)
+      git_metadata = File.join(root, ".git")
+      if File.exist?(git_metadata)
+        raise ArgumentError, "candidate git metadata cannot be a symlink" if File.symlink?(git_metadata)
+        head, error, status = Open3.capture3("git", "-C", root, "rev-parse", "--verify", "HEAD")
+        raise ArgumentError, "cannot read protected candidate HEAD: #{error.strip}" unless status.success?
+        if expected_commit && head.strip != expected_commit
+          raise ArgumentError, "protected candidate HEAD does not match receipt pin"
+        end
+
+        output, error, status = Open3.capture3("git", "-C", root, "ls-files", "-z")
+        raise ArgumentError, "cannot enumerate tracked protected candidate files: #{error.strip}" unless status.success?
+        tracked_paths = output.split("\0").reject(&:empty?).sort
+        reject_untracked_source_files(root)
+        return tracked_paths.map do |relative|
+          path = File.join(root, relative)
+          stat = File.lstat(path)
+          raise ArgumentError, "candidate inventory contains symlink or non-regular path" unless stat.file? && !stat.symlink?
+          { "bytes" => stat.size, "path" => relative.tr("\\", "/"), "sha256" => Digest::SHA256.file(path).hexdigest }
+        end
       end
+
+      # A clean source archive has no Git object database. In that case the
+      # signed file inventory is the content identity; enumerate every file
+      # and let the external candidate inventory digest reject additions.
+      records = []
+      Find.find(root) do |path|
+        relative = path.delete_prefix(root + File::SEPARATOR).tr("\\", "/")
+        if protected_generated_artifact?(relative)
+          Find.prune if File.directory?(path)
+          next
+        end
+        if relative == ".git" || relative.start_with?(".git/")
+          Find.prune
+          next
+        end
+        next if relative.empty?
+        stat = File.lstat(path)
+        raise ArgumentError, "candidate inventory contains symlink or non-regular path" if stat.symlink?
+        next if stat.directory?
+        raise ArgumentError, "candidate inventory contains non-regular path" unless stat.file?
+        records << { "bytes" => stat.size, "path" => relative, "sha256" => Digest::SHA256.file(path).hexdigest }
+      end
+      records.sort_by { |item| item.fetch("path") }
+    end
+
+    def self.reject_untracked_source_files(root)
+      output, error, status = Open3.capture3("git", "-C", root, "status", "--porcelain", "--ignored",
+        "--untracked-files=all", "-z")
+      raise ArgumentError, "cannot enumerate untracked candidate files: #{error.strip}" unless status.success?
+      output.split("\0").each do |record|
+        next unless record.length >= 4 && %w[?? !!].include?(record[0, 2])
+        relative = record[3..].tr("\\", "/")
+        next unless protected_source_path?(relative) && !protected_generated_artifact?(relative)
+        raise ArgumentError, "candidate contains untracked source file: #{relative}"
+      end
+      true
+    end
+
+    def self.protected_source_path?(relative)
+      path = relative.tr("\\", "/")
+      path.match?(%r{\A(?:bin|exe|lib|tools|checker|lean|examples|schemas|test|\.github)/}) ||
+        path.match?(/\A[^\/]+\.(?:rb|rbv|rbvs|gemspec)\z/) ||
+        %w[Gemfile Gemfile.lock Rakefile upstream.lock.json bootstrap.lock.json].include?(path)
+    end
+
+    def self.protected_generated_artifact?(relative)
+      path = relative.tr("\\", "/")
+      return true if path == "artifacts" || path.start_with?("artifacts/")
+      return true if path == ".rubyvow" || path.start_with?(".rubyvow/")
+      return true if path.match?(%r{\A[^/]+\.gem\z})
+      return true if path.match?(%r{\Awork/(?:gem-home[^/]*|rubyvow-t37-(?:artifacts|runtime-sources|gem-home|install-check)[^/]*|rubyvow-t54-recovery-[^/]*)(?:/|\z)})
+      return true if path.end_with?(".tmp")
+      path.match?(%r{\Atest/conformance/[^/]+\.evidence\.json\z})
+    end
+
+    def self.read_bounded_regular_file(path, byte_limit)
+      stat = File.lstat(path)
+      raise ArgumentError, "protected evidence must be a regular non-symlink file" unless stat.file? && !stat.symlink?
+      raise ArgumentError, "protected evidence exceeds size limit" if stat.size > byte_limit
+      bytes = File.open(path, "rb") { |file| file.read(byte_limit + 1) }
+      raise ArgumentError, "protected evidence exceeds size limit" if bytes.bytesize > byte_limit
+      bytes
     end
 
     def self.valid_t40_suite_runs?(runs)
