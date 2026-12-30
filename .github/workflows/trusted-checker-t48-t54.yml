@@ -56,5 +56,5 @@ jobs:
           ruby --version
           lean --version
           z3 --version
-      - name: Run protected T48, T54, and F01-F12 controls against candidate data
-        run: ruby trusted/tools/trusted_checker_job.rb --candidate-root "$GITHUB_WORKSPACE/candidate" --suite t48,t54,t54-corpus --replay-source examples/verified_withdraw.rbv
+      - name: Run T48, T54, receipt-verifier, and F01-F12 controls against candidate data
+        run: ruby trusted/tools/trusted_checker_job.rb --candidate-root "$GITHUB_WORKSPACE/candidate" --suite t48,t54,t54-corpus,t54-receipt --replay-source examples/verified_withdraw.rbv

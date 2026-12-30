@@ -5,6 +5,7 @@ require "json"
 require "pathname"
 require_relative "../lib/rubyvow/core"
 require_relative "../lib/rubyvow/evidence_checker"
+require_relative "../lib/rubyvow/soundness/protected_receipt"
 
 # Candidate source is parsed as data. Core regenerates proof text in the
 # trusted checkout; the receipt states exactly which replay stages completed.
@@ -105,7 +106,7 @@ module RubyVowTrustedCandidateReplay
           "backend" => item.fetch("backend"), "assurance" => item.fetch("assurance"),
           "artifact_digest" => item.fetch("artifact_digest") }
       },
-      "source_manifest_digest" => Digest::SHA256.hexdigest(JSON.generate(input_manifest)),
+      "source_manifest_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(input_manifest)),
       "trusted_checkout" => trusted_commit, "candidate_checkout" => candidate_commit,
       "candidate_inventory_digest" => inventory_digest, "candidate_replay_digest" => replay_digest,
       "generated_artifacts" => manifest.fetch("generated_artifacts"),

@@ -86,16 +86,24 @@ class TrustedCheckerJobTest < Minitest::Test
       test_dir = File.join(trusted, 'test', 'conformance')
       FileUtils.mkdir_p(test_dir)
       test_path = File.join(test_dir, 'fixture.rb')
-      File.write(test_path, "puts '2 runs, 3 assertions, 0 failures, 0 errors, 0 skips'\n")
+      File.write(test_path, <<~RUBY)
+        require 'minitest/autorun'
+        class TrustedFixtureTest < Minitest::Test
+          def test_first; assert true; end
+          def test_second; assert_equal 2, 1 + 1; end
+        end
+      RUBY
       passed = RubyVowTrustedCheckerJob.run_trusted_test(trusted, 'test/conformance/fixture.rb')
       assert_equal 0, passed.fetch(:exit_code)
       assert_equal 2, passed.fetch(:runs)
-      assert_equal 3, passed.fetch(:assertions)
+      assert_equal 2, passed.fetch(:assertions)
+      assert_equal %w[test_first test_second], passed.fetch(:test_names).sort
 
       File.write(test_path, "puts '2 runs, 3 assertions, 0 failures, 0 errors, 1 skips'\n")
       skipped = RubyVowTrustedCheckerJob.run_trusted_test(trusted, 'test/conformance/fixture.rb')
       refute_equal 0, skipped.fetch(:exit_code)
-      assert_equal 1, skipped.fetch(:skips)
+      assert_equal 2, skipped.fetch(:runs)
+      assert_empty skipped.fetch(:test_names)
 
       File.write(test_path, "puts ENV.fetch('RUBYVOW_RUBY')\n")
       explicit_ruby = RubyVowTrustedCheckerJob.run_trusted_test(trusted, 'test/conformance/fixture.rb',
@@ -159,7 +167,7 @@ class TrustedCheckerJobTest < Minitest::Test
     assert_includes workflow, 'path: candidate'
     assert_includes workflow, 'trusted/tools/trusted_checker_job.rb'
     assert_includes workflow, '--replay-source examples/verified_withdraw.rbv'
-    assert_includes workflow, '--suite t48,t54,t54-corpus'
+    assert_includes workflow, '--suite t48,t54,t54-corpus,t54-receipt'
     assert_includes workflow, 'persist-credentials: false'
     refute_includes workflow, 'pull_request_target'
     refute_includes workflow, 'workflow_dispatch'

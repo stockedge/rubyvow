@@ -10,6 +10,7 @@ require 'optparse'
 require 'tmpdir'
 require 'fileutils'
 require_relative 'trusted_candidate_replay'
+require_relative '../lib/rubyvow/soundness/protected_receipt'
 
 module RubyVowTrustedCheckerJob
   module_function
@@ -20,15 +21,16 @@ module RubyVowTrustedCheckerJob
   SUITES = {
     't48' => 'test/conformance/T48_test.rb',
     't54' => 'test/conformance/T54_test.rb',
-    't54-corpus' => 'test/soundness/mutation_corpus_test.rb'
+    't54-corpus' => 'test/soundness/mutation_corpus_test.rb',
+    't54-receipt' => 'test/soundness/protected_receipt_test.rb'
   }.freeze
 
   def run(argv)
     options = { suites: %w[t48 t54] }
     OptionParser.new do |parser|
-      parser.banner = 'Usage: ruby trusted_checker_job.rb --candidate-root PATH [--suite t48,t54,t54-corpus] [--evidence REL --manifest REL | --replay-source REL]'
+      parser.banner = 'Usage: ruby trusted_checker_job.rb --candidate-root PATH [--suite t48,t54,t54-corpus,t54-receipt] [--evidence REL --manifest REL | --replay-source REL]'
       parser.on('--candidate-root PATH', 'Candidate checkout, opened as data only') { |value| options[:candidate_root] = value }
-      parser.on('--suite LIST', 'Trusted test suites: t48,t54,t54-corpus') { |value| options[:suites] = value.split(',') }
+      parser.on('--suite LIST', 'Trusted test suites: t48,t54,t54-corpus,t54-receipt') { |value| options[:suites] = value.split(',') }
       parser.on('--evidence REL', 'Optional candidate-relative schema-3 report JSON') { |value| options[:evidence] = value }
       parser.on('--manifest REL', 'Optional candidate-relative build manifest JSON') { |value| options[:manifest] = value }
       parser.on('--replay-source REL', 'Regenerate and replay one candidate .rbv source as data only') { |value| options[:replay_source] = value }
@@ -47,6 +49,9 @@ module RubyVowTrustedCheckerJob
     trusted_root = File.realpath(File.expand_path('..', __dir__))
     candidate_root = validate_candidate_root(options[:candidate_root], trusted_root)
     verify_checkout_revisions(trusted_root, candidate_root)
+    ensure_clean_trusted_checkout(trusted_root)
+    trusted_inventory = trusted_source_inventory(trusted_root)
+    toolchain = protected_toolchain_manifest
     inventory = inventory_candidate(candidate_root)
 
     $LOAD_PATH.unshift(File.join(trusted_root, 'lib'))
@@ -55,7 +60,7 @@ module RubyVowTrustedCheckerJob
     candidate_replay = options[:replay_source] && RubyVowTrustedCandidateReplay.replay(
       candidate_root: candidate_root, source_relative_path: options[:replay_source],
       trusted_commit: checkout_revision(trusted_root), candidate_commit: checkout_revision(candidate_root),
-      candidate_inventory_digest: Digest::SHA256.hexdigest(JSON.generate(inventory)),
+      candidate_inventory_digest: canonical_inventory_digest(inventory),
       expected_source_digest: inventory.find { |item| item.fetch('path') == options[:replay_source].tr('\\', '/') }&.fetch('sha256'))
     mutation_summary = nil
     tests = options[:suites].map do |suite|
@@ -76,15 +81,32 @@ module RubyVowTrustedCheckerJob
     end
     status, exit_code = job_outcome(tests: tests, candidate_gate: candidate_gate,
       candidate_replay: candidate_replay, mutation_summary: mutation_summary)
+    if !ensure_clean_trusted_checkout(trusted_root) ||
+        checkout_revision(trusted_root) != ENV.fetch('RUBYVOW_TRUSTED_COMMIT') ||
+        checkout_revision(candidate_root) != ENV.fetch('RUBYVOW_CANDIDATE_COMMIT') ||
+        trusted_source_inventory(trusted_root).fetch('sha256') != trusted_inventory.fetch('sha256') ||
+        canonical_inventory_digest(inventory_candidate(candidate_root)) != canonical_inventory_digest(inventory) ||
+        protected_toolchain_manifest != toolchain
+      status = 'ERROR'
+      exit_code = 1
+    end
+    t54_receipt_payload = if status == 'CANDIDATE_REPLAYED' && candidate_replay &&
+                              tests.map { |item| item[:suite] }.sort == SUITES.values.sort && valid_mutation_summary?(mutation_summary)
+                            protected_receipt_payload(trusted_commit: checkout_revision(trusted_root),
+                              source_inventory: trusted_inventory, candidate_commit: checkout_revision(candidate_root),
+                              candidate_inventory: inventory, candidate_replay: candidate_replay, toolchain: toolchain,
+                              tests: tests, mutation_summary: mutation_summary)
+                          end
     output = {
       schema: 1, status: status,
       checker_checkout: checkout_revision(trusted_root), candidate_checkout: checkout_revision(candidate_root),
       candidate_proof_replay: candidate_replay&.fetch('candidate_proof_replay', false) || false, release_promotion: false,
       candidate_data: { regular_files: inventory.length,
-        bytes: inventory.sum { |item| item.fetch('bytes') }, manifest_sha256: Digest::SHA256.hexdigest(JSON.generate(inventory)) },
+        bytes: inventory.sum { |item| item.fetch('bytes') }, manifest_sha256: canonical_inventory_digest(inventory) },
       candidate_report: candidate_gate, candidate_replay_receipt: candidate_replay, tests: tests
     }
     output[:mutation_corpus] = mutation_summary if mutation_summary
+    output[:t54_protected_receipt_payload] = t54_receipt_payload if t54_receipt_payload
     puts JSON.pretty_generate(output)
     exit_code
   end
@@ -111,6 +133,101 @@ module RubyVowTrustedCheckerJob
     expected_candidate = ENV.fetch('RUBYVOW_CANDIDATE_COMMIT')
     raise ArgumentError, 'trusted checkout does not match protected base commit' unless checkout_revision(trusted_root) == expected_trusted
     raise ArgumentError, 'candidate checkout does not match requested head commit' unless checkout_revision(candidate_root) == expected_candidate
+  end
+
+  def ensure_clean_trusted_checkout(root)
+    out, err, status = Open3.capture3('git', '-C', root, 'status', '--porcelain=v1', '--untracked-files=all')
+    raise ArgumentError, "cannot verify trusted checkout cleanliness: #{err.strip}" unless status.success?
+    raise ArgumentError, 'trusted checker checkout must match its recorded commit exactly' unless out.empty?
+    true
+  end
+
+  def trusted_source_inventory(root)
+    out, err, status = Open3.capture3('git', '-C', root, 'ls-files', '-z')
+    raise ArgumentError, "cannot enumerate trusted checker source: #{err.strip}" unless status.success?
+    files = out.split("\0").reject(&:empty?).sort.map do |relative|
+      path = File.join(root, relative)
+      stat = File.lstat(path)
+      raise ArgumentError, "trusted source is not a regular file: #{relative}" unless stat.file? && !stat.symlink?
+      { 'path' => relative.tr('\\', '/'), 'bytes' => stat.size, 'sha256' => Digest::SHA256.file(path).hexdigest }
+    end
+    { 'files' => files, 'file_count' => files.length, 'bytes' => files.sum { |item| item.fetch('bytes') },
+      'sha256' => canonical_inventory_digest(files) }
+  end
+
+  def canonical_inventory_digest(files)
+    Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(files))
+  end
+
+  def protected_toolchain_manifest
+    ruby_path = File.realpath(RbConfig.ruby)
+    lean_path = resolve_executable(ENV.fetch('RUBYVOW_LEAN', 'lean'))
+    z3_path = resolve_executable(ENV.fetch('RUBYVOW_Z3', 'z3'))
+    require 'rubygems'
+    prism_spec = Gem::Specification.find_by_name('prism')
+    prism_files = []
+    Find.find(prism_spec.full_gem_path) do |path|
+      next if path == prism_spec.full_gem_path
+      stat = File.lstat(path)
+      raise ArgumentError, 'Prism installation contains a symlink' if stat.symlink?
+      next unless stat.file?
+      relative = path.delete_prefix(prism_spec.full_gem_path + File::SEPARATOR).tr('\\', '/')
+      prism_files << { 'path' => relative, 'bytes' => stat.size, 'sha256' => Digest::SHA256.file(path).hexdigest }
+    end
+    prism_files.sort_by! { |item| item.fetch('path') }
+    {
+      'ruby' => { 'version' => RUBY_DESCRIPTION, 'sha256' => Digest::SHA256.file(ruby_path).hexdigest },
+      'lean' => { 'version' => executable_version(lean_path, '--version'), 'sha256' => Digest::SHA256.file(lean_path).hexdigest },
+      'z3' => { 'version' => executable_version(z3_path, '-version'), 'sha256' => Digest::SHA256.file(z3_path).hexdigest },
+      'prism' => { 'version' => prism_spec.version.to_s,
+        'sha256' => canonical_inventory_digest(prism_files) }
+    }
+  end
+
+  def resolve_executable(value)
+    expanded = File.expand_path(value)
+    return File.realpath(expanded) if File.file?(expanded)
+    extensions = Gem.win_platform? ? ENV.fetch('PATHEXT', '.EXE;.BAT;.CMD').split(';') : ['']
+    ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).each do |directory|
+      extensions.each do |extension|
+        candidate = File.join(directory, value + extension)
+        return File.realpath(candidate) if File.file?(candidate)
+      end
+    end
+    raise ArgumentError, "required trusted tool is unavailable: #{value}"
+  end
+
+  def executable_version(path, flag)
+    output, error, status = Open3.capture3(path, flag)
+    raise ArgumentError, "cannot identify trusted tool #{File.basename(path)}: #{error.strip}" unless status.success?
+    line = output.lines.first.to_s.strip
+    raise ArgumentError, "trusted tool returned no version: #{File.basename(path)}" if line.empty?
+    line
+  end
+
+  def protected_receipt_payload(trusted_commit:, source_inventory:, candidate_commit:, candidate_inventory:,
+      candidate_replay:, toolchain:, tests:, mutation_summary:)
+    candidate_inventory_digest = canonical_inventory_digest(candidate_inventory)
+    {
+      'schema' => RubyVow::Soundness::ProtectedReceipt::SCHEMA,
+      'kind' => RubyVow::Soundness::ProtectedReceipt::KIND,
+      'status' => 'T54_CHECKS_PASSED',
+      'binding' => { 'trusted_commit' => trusted_commit,
+        'source_inventory_sha256' => source_inventory.fetch('sha256'),
+        'source_file_count' => source_inventory.fetch('file_count'), 'source_bytes' => source_inventory.fetch('bytes'),
+        'source_files' => source_inventory.fetch('files'), 'candidate_commit' => candidate_commit,
+        'candidate_inventory_sha256' => candidate_inventory_digest, 'candidate_file_count' => candidate_inventory.length,
+        'candidate_bytes' => candidate_inventory.sum { |item| item.fetch('bytes') }, 'candidate_files' => candidate_inventory },
+      'candidate_replay' => candidate_replay,
+      'toolchain' => toolchain,
+      'suites' => tests.map do |test|
+        { 'suite' => test.fetch(:suite), 'exit_code' => test.fetch(:exit_code),
+          'process_exit_code' => test.fetch(:process_exit_code), 'runs' => test.fetch(:runs),
+          'assertions' => test.fetch(:assertions), 'failures' => test.fetch(:failures),
+          'errors' => test.fetch(:errors), 'skips' => test.fetch(:skips), 'test_names' => test.fetch(:test_names) }
+      end,
+      'mutation_summary' => mutation_summary
+    }
   end
 
   def inventory_candidate(root)
@@ -202,17 +319,19 @@ module RubyVowTrustedCheckerJob
       'RUBYVOW_LEAN' => ENV.fetch('RUBYVOW_LEAN', 'lean'),
       'RUBYVOW_Z3' => ENV.fetch('RUBYVOW_Z3', 'z3'), 'RUBYVOW_RUBY' => RbConfig.ruby
     }.merge(extra_env.transform_keys(&:to_s))
-    stdout, stderr, status = Open3.capture3(child_env, RbConfig.ruby, '-Ilib', test_path,
+    stdout, stderr, status = Open3.capture3(child_env, RbConfig.ruby, '-Ilib', test_path, '--verbose',
       chdir: trusted_root, unsetenv_others: true)
     summary = stdout.match(/(\d+) runs, (\d+) assertions, (\d+) failures, (\d+) errors, (\d+) skips/)
     runs = summary && Integer(summary[1])
     failures = summary && Integer(summary[3])
     errors = summary && Integer(summary[4])
     skips = summary && Integer(summary[5])
+    test_names = stdout.lines.filter_map { |line| line[/\b(test_[A-Za-z0-9_]+)\s*=/, 1] }
     valid = status.success? && runs && runs.positive? && failures.zero? && errors.zero? && skips.zero?
+    valid &&= test_names.length == runs && test_names.uniq.length == test_names.length
     { suite: relative, exit_code: valid ? 0 : (status.exitstatus.zero? ? 1 : status.exitstatus),
       process_exit_code: status.exitstatus, runs: runs, assertions: summary && Integer(summary[2]),
-      failures: failures, errors: errors, skips: skips, stdout: stdout, stderr: stderr }
+      failures: failures, errors: errors, skips: skips, test_names: test_names, stdout: stdout, stderr: stderr }
   end
 
   def read_mutation_evidence(path)
