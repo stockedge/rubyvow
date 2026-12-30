@@ -48,6 +48,47 @@ class CheckerDigestTest < Minitest::Test
     FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
+  def test_environment_digest_binds_resolved_lean_and_z3_executable_bytes
+    Dir.mktmpdir('rubyvow-tool-identity-') do |directory|
+      tool = File.join(directory, 'lean-fixture.exe')
+      File.binwrite(tool, 'trusted tool bytes A')
+      prior = ENV['RUBYVOW_LEAN']
+      ENV['RUBYVOW_LEAN'] = tool
+      before = RubyVow::Core.environment_digest
+      identity = RubyVow::Core.executable_identity(tool)
+      assert_equal File.realpath(tool), identity.fetch(:resolved)
+      assert_equal Digest::SHA256.file(tool).hexdigest, identity.fetch(:sha256)
+
+      File.binwrite(tool, 'trusted tool bytes B')
+      refute_equal before, RubyVow::Core.environment_digest
+    ensure
+      prior ? ENV['RUBYVOW_LEAN'] = prior : ENV.delete('RUBYVOW_LEAN')
+    end
+  end
+
+  def test_environment_digest_resolves_bare_tool_names_from_path
+    Dir.mktmpdir('rubyvow-tool-path-') do |directory|
+      tool_name = File::ALT_SEPARATOR ? 'z3-fixture' : 'z3-fixture'
+      extension = File::ALT_SEPARATOR ? '.EXE' : ''
+      tool = File.join(directory, "#{tool_name}#{extension}")
+      File.binwrite(tool, 'z3 fixture bytes')
+      prior_path = ENV['PATH']
+      prior_z3 = ENV['RUBYVOW_Z3']
+      prior_pathext = ENV['PATHEXT']
+      ENV['PATH'] = directory
+      ENV['PATHEXT'] = '.EXE' if File::ALT_SEPARATOR
+      ENV['RUBYVOW_Z3'] = tool_name
+      identity = RubyVow::Core.executable_identity(tool_name)
+      assert_equal File.realpath(tool), identity.fetch(:resolved)
+      assert_equal Digest::SHA256.file(tool).hexdigest, identity.fetch(:sha256)
+      assert_match(/\A[0-9a-f]{64}\z/, RubyVow::Core.environment_digest)
+    ensure
+      prior_path ? ENV['PATH'] = prior_path : ENV.delete('PATH')
+      prior_z3 ? ENV['RUBYVOW_Z3'] = prior_z3 : ENV.delete('RUBYVOW_Z3')
+      prior_pathext ? ENV['PATHEXT'] = prior_pathext : ENV.delete('PATHEXT')
+    end
+  end
+
   def test_prism_bridge_files_are_in_checker_receipts_and_invalidate_old_evidence
     bridge_files = %w[
       lib/rubyvow/verification/prism_bridge.rb
@@ -79,7 +120,9 @@ class CheckerDigestTest < Minitest::Test
         "obligations" => expected[:obligations].map do |item|
           { "id" => item.fetch("id"), "target" => item.fetch("target"),
             "claim" => "requires -> #{item.fetch('claim')}",
-            "source_digest" => expected.fetch(:digest), "status" => "UNKNOWN" }
+            "source_digest" => expected.fetch(:digest), "status" => "UNKNOWN",
+            "scope" => "ir", "requested_scope" => "ir", "basis" => nil,
+            "axioms" => [], "dependency_ids" => [] }
         end
       }
       baseline = verify_in_root(root, policy, receipt)

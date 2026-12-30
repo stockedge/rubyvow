@@ -99,7 +99,7 @@ module RubyVow
             id: "#{@method[:target]}:ensures:#{ix + 1}", claim: "requires -> #{post_claims[ix]}",
             status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : checked[:status] == :unsat ? 'lean' : 'z3',
             assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
-            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
+            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
             artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness },

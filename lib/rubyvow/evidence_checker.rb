@@ -98,7 +98,8 @@ module RubyVow
             end
             walk.call(def_node.body)
             claims.each_with_index do |claim, i|
-              found << { "target" => target, "id" => "#{target}:ensures:#{i + 1}", "claim" => claim }
+              found << { "target" => target, "id" => "#{target}:ensures:#{i + 1}", "claim" => claim,
+                         "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
             end
             preconditions.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "requires", "ordinal" => i + 1, "claim" => claim } }
             claims.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "ensures", "ordinal" => i + 1, "claim" => claim } }
@@ -182,15 +183,27 @@ module RubyVow
       errors << "OBLIGATION_DUPLICATE" unless actual_ids.uniq.length == actual_ids.length
       errors << "OBLIGATION_COVERAGE_MISMATCH" unless actual_ids.sort == expected_ids.sort
       expected_by_id = expected[:obligations].to_h { |o| [o["id"], o] }
+      strict_schema3 = report["schema"] == 3
       obligations.each do |o|
+        required_metadata = %w[scope requested_scope basis axioms dependency_ids]
+        errors << "OBLIGATION_METADATA_MISSING" if strict_schema3 && !required_metadata.all? { |key| o.key?(key) }
+        errors << "OBLIGATION_METADATA_INVALID" if strict_schema3 && !(o["scope"].is_a?(String) && o["requested_scope"].is_a?(String) &&
+          (o["basis"].nil? || o["basis"].is_a?(String)) &&
+          o["axioms"].is_a?(Array) && o["axioms"].all? { |name| name.is_a?(String) && !name.empty? } && o["axioms"].uniq.length == o["axioms"].length &&
+          o["dependency_ids"].is_a?(Array) && o["dependency_ids"].all? { |id| id.is_a?(String) && !id.empty? } && o["dependency_ids"].uniq.length == o["dependency_ids"].length)
         want = expected_by_id[o["id"].to_s]
         errors << "UNEXPECTED_OBLIGATION" unless want
         next unless want
         declared_claim = o["claim"].to_s.split(" -> ", 2).last.to_s
         errors << "CLAIM_MISMATCH:#{want['id']}" unless declared_claim == want["claim"]
         errors << "OBLIGATION_SOURCE_MISMATCH:#{want['id']}" unless o["source_digest"] == expected[:digest]
-        if o["status"] == "PROVED"
-          evidence = o["evidence"]
+        errors << "OBLIGATION_SCOPE_MISMATCH:#{want['id']}" if strict_schema3 && !(o["scope"] == want["scope"] && o["requested_scope"] == want["requested_scope"])
+        errors << "OBLIGATION_DEPENDENCY_MISMATCH:#{want['id']}" if strict_schema3 && o["dependency_ids"] != want["dependency_ids"]
+        expected_basis = %w[PROVED SMT_VALID].include?(o["status"]) ? "relative_to_tcb" : nil
+        errors << "OBLIGATION_BASIS_MISMATCH:#{want['id']}" if strict_schema3 && o["basis"] != expected_basis
+        evidence = o["evidence"]
+        lean_source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
+        if %w[PROVED SMT_VALID].include?(o["status"]) || lean_source
           unless evidence.is_a?(Hash) && evidence["lean_source"].is_a?(String) && o["artifact_digest"] == Digest::SHA256.hexdigest(evidence["lean_source"])
             errors << "PROOF_ARTIFACT_MISSING_OR_TAMPERED:#{want['id']}"
             next
@@ -206,9 +219,12 @@ module RubyVow
             end
             proof_check = Verification::Lean.new.check(evidence["lean_source"])
             errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless proof_check[:valid]
+            errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}" if strict_schema3 && o["axioms"] != proof_check[:used_axioms]
           rescue StandardError
             errors << "PROOF_MODEL_UNSUPPORTED:#{want['id']}"
           end
+        elsif strict_schema3 && o["axioms"] != []
+          errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}"
         end
       end
       expected_keys = report["expected_keys"]

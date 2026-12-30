@@ -105,6 +105,10 @@ class T48DependencyClosureTest < Minitest::Test
     tampered['translation_checks'][0]['obligations'][0]['evidence']['emitted_ruby'] += "# changed\n"
     assert_equal 'TRANSLATION_ARTIFACT_MISSING', @checker.validate_translation(tampered, manifest).dig(:errors, 0, :code)
 
+    unsafe_path = Marshal.load(Marshal.dump(manifest))
+    unsafe_path['generated_artifacts'][0]['path'] = '../outside.rb'
+    assert_equal 'GENERATED_ARTIFACTS_INVALID', @checker.validate_translation(report, unsafe_path).dig(:errors, 0, :code)
+
     wrong_target = Marshal.load(Marshal.dump(report))
     wrong_bytes = "class Counter\n  def self.other(x)\n    x + 1\n  end\nend\n"
     wrong_digest = Digest::SHA256.hexdigest(wrong_bytes)
@@ -201,9 +205,83 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal 'REPORT_SCHEMA_UNSUPPORTED', old_schema.dig(:errors, 0, :code)
   end
 
+  def test_independent_source_replay_binds_scope_axioms_and_dependency_edges
+    Dir.mktmpdir('rubyvow-obligation-metadata-') do |directory|
+      source = File.join(directory, 'policy.rbv')
+      File.write(source, <<~RBV)
+        class Rule
+          verified def self.apply(x: Integer) -> Integer
+            requires x >= 0
+            ensures result == x + 1
+            x + 1
+          end
+        end
+      RBV
+      expected = RubyVow::EvidenceChecker.expected_from_source(source)
+      ids = expected.fetch(:obligations).map { |item| item.fetch('id') }
+      base = {
+        'schema' => 3,
+        'target' => expected.fetch(:obligations).map { |item| item.fetch('target') }.uniq,
+        'policy_digest' => expected.fetch(:digest),
+        'obligations' => expected.fetch(:obligations).map do |item|
+          { 'id' => item.fetch('id'), 'claim' => "requires -> #{item.fetch('claim')}",
+            'status' => 'UNKNOWN', 'source_digest' => expected.fetch(:digest),
+            'scope' => 'ir', 'requested_scope' => 'ir', 'basis' => nil,
+            'axioms' => [], 'dependency_ids' => [], 'evidence' => nil }
+        end,
+        'expected_keys' => ids, 'checked_keys' => []
+      }
+      assert RubyVow::EvidenceChecker.verify(source, base).fetch(:valid)
+
+      changed_dependency = Marshal.load(Marshal.dump(base))
+      changed_dependency['obligations'][0]['dependency_ids'] = ['invented-edge']
+      replay = RubyVow::EvidenceChecker.verify(source, changed_dependency)
+      refute replay.fetch(:valid)
+      assert_includes replay.fetch(:errors), "OBLIGATION_DEPENDENCY_MISMATCH:#{ids.first}"
+
+      changed_scope = Marshal.load(Marshal.dump(base))
+      changed_scope['obligations'][0]['requested_scope'] = 'source'
+      replay = RubyVow::EvidenceChecker.verify(source, changed_scope)
+      refute replay.fetch(:valid)
+      assert_includes replay.fetch(:errors), "OBLIGATION_SCOPE_MISMATCH:#{ids.first}"
+
+      changed_axioms = Marshal.load(Marshal.dump(base))
+      changed_axioms['obligations'][0]['axioms'] = ['unapproved.Axiom']
+      replay = RubyVow::EvidenceChecker.verify(source, changed_axioms)
+      refute replay.fetch(:valid)
+      assert_includes replay.fetch(:errors), "OBLIGATION_AXIOMS_MISMATCH:#{ids.first}"
+
+      missing_metadata = Marshal.load(Marshal.dump(base))
+      missing_metadata['obligations'][0].delete('basis')
+      replay = RubyVow::EvidenceChecker.verify(source, missing_metadata)
+      refute replay.fetch(:valid)
+      assert_includes replay.fetch(:errors), 'OBLIGATION_METADATA_MISSING'
+    end
+  end
+
+  def test_manifest_rejects_generated_artifact_path_collisions_with_sources
+    Dir.mktmpdir('rubyvow-artifact-collision-') do |directory|
+      source = File.join(directory, 'policy.rbv')
+      File.write(source, 'source bytes')
+      digest = Digest::SHA256.file(source).hexdigest
+      report = { 'target' => ['Rule.apply'], 'input_manifest' => [{ 'path' => source, 'digest' => digest }] }
+      manifest = { 'targets' => ['Rule.apply'], 'expected_keys' => [], 'allowed_axiom_types' => {},
+        'source_manifest' => [{ 'path' => 'policy.rbv', 'digest' => digest }],
+        'generated_artifacts' => [{ 'target' => 'Rule.apply', 'path' => 'policy.rbv', 'digest' => 'a' * 64 }] }
+      result = @checker.validate_manifest(report, manifest, directory)
+      assert_equal 'GENERATED_ARTIFACTS_INVALID', result.dig(:errors, 0, :code)
+    end
+  end
+
   def test_real_source_proof_candidate_replays_without_public_promotion
     source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
     report = RubyVow::Core.check(source, replay_candidate: true)
+    complete_shape = @checker.candidate_report_shape(RubyVow::EvidenceChecker.stringify(report))
+    assert_nil complete_shape, complete_shape.inspect
+    missing_metadata = Marshal.load(Marshal.dump(RubyVow::EvidenceChecker.stringify(report)))
+    missing_metadata['obligations'][0].delete('requested_scope')
+    malformed_shape = @checker.candidate_report_shape(missing_metadata)
+    assert_equal 'OBLIGATION_FIELDS_INVALID', malformed_shape.dig(:errors, 0, :code)
     assert_equal 'SMT_VALID', report[:status], report[:errors].inspect
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
@@ -310,6 +388,7 @@ class T48DependencyClosureTest < Minitest::Test
       'issuer' => 'isolated T48 test', 'issued_at' => 'test-only', 'scope' => 'release_source',
       'checker_digest' => report['checker_digest'],
       'checker_manifest_digest' => @checker.checker_manifest_digest_for(root),
+      'environment_digest' => report['environment_digest'],
       'targets' => report['target'], 'policy_digest' => report['policy_digest'],
       'goal_digest' => report['goal_digest'], 'expected_keys' => report['expected_keys'],
       'source_manifest' => report['input_manifest']
@@ -330,6 +409,13 @@ class T48DependencyClosureTest < Minitest::Test
       assert_equal 'VALID', verified[:status], verified.inspect
       assert_equal 'release_source', verified.dig(:approval, :scope)
       assert_equal payload['checker_manifest_digest'], verified.dig(:approval, :checker_manifest_digest)
+      assert_equal payload['environment_digest'], verified.dig(:approval, :environment_digest)
+
+      wrong_environment = payload.merge('environment_digest' => 'f' * 64)
+      File.write(approval_file, JSON.generate(wrong_environment.merge('signature' => signature)))
+      options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      environment_mismatch = @checker.external_checker_approval(**options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_MISMATCH', environment_mismatch.dig(:errors, 0, :code)
 
       wrong_scope = payload.merge('scope' => 'test_only')
       File.write(approval_file, JSON.generate(wrong_scope.merge('signature' => signature)))

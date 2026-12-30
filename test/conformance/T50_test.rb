@@ -32,7 +32,8 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       "expected_keys" => @expected.map { |item| item["id"] }, "checked_keys" => [],
       "obligations" => @expected.map do |item|
         { "id" => item["id"], "claim" => "requires -> #{item['claim']}", "status" => "UNKNOWN",
-          "source_digest" => expected[:digest] }
+          "source_digest" => expected[:digest], "scope" => "ir", "requested_scope" => "ir",
+          "basis" => nil, "axioms" => [], "dependency_ids" => [] }
       end
     }
   end

@@ -3,6 +3,7 @@
 require 'digest'
 require 'json'
 require 'open3'
+require 'rbconfig'
 require 'timeout'
 require 'prism'
 require_relative 'version'
@@ -75,12 +76,44 @@ module RubyVow
       Digest::SHA256.hexdigest(([dispatch] + material).join("\n"))
     end
     def environment_digest
-      settings = %w[RUBYVOW_Z3 RUBYVOW_LEAN RUBYLEMMA_ROOT Z3_BIN].to_h do |key|
-        value = ENV[key]
-        content = value && File.file?(value) ? Digest::SHA256.file(value).hexdigest : nil
-        [key, { value: value, file_digest: content }]
+      lean_command = ENV['RUBYVOW_LEAN'] || File.join(ENV.fetch('USERPROFILE', ''), '.elan', 'toolchains', 'leanprover--lean4---v4.37.1', 'bin', 'lean.exe')
+      lean_command = 'lean' unless File.file?(lean_command)
+      configured = {
+        'RUBYVOW_Z3' => ENV.fetch('RUBYVOW_Z3', 'z3'),
+        'RUBYVOW_LEAN' => lean_command,
+        'RUBYLEMMA_ROOT' => ENV['RUBYLEMMA_ROOT'],
+        'Z3_BIN' => ENV['Z3_BIN']
+      }
+      settings = configured.to_h do |key, value|
+        identity = %w[RUBYVOW_Z3 RUBYVOW_LEAN Z3_BIN].include?(key) ? executable_identity(value) : nil
+        [key, { value: value, executable: identity }]
       end
-      Digest::SHA256.hexdigest(JSON.generate({ ruby: RUBY_VERSION, prism: Prism::VERSION, settings: settings }))
+      Digest::SHA256.hexdigest(JSON.generate({ ruby: { version: RUBY_VERSION, executable: executable_identity(RbConfig.ruby) },
+        prism: Prism::VERSION, settings: settings }))
+    end
+
+    def executable_identity(command)
+      return nil unless command.is_a?(String) && !command.empty?
+      direct = File.file?(command) ? command : nil
+      if direct.nil?
+        extensions = if File::ALT_SEPARATOR && File.extname(command).empty?
+                       ENV.fetch('PATHEXT', '.COM;.EXE;.BAT;.CMD').split(';')
+                     else
+                       ['']
+                     end
+        ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).each do |directory|
+          candidate = extensions.lazy.map { |extension| File.join(directory, "#{command}#{extension}") }.find { |path| File.file?(path) }
+          if candidate
+            direct = candidate
+            break
+          end
+        end
+      end
+      return { resolved: nil, sha256: nil } unless direct
+      real = File.realpath(direct)
+      { resolved: real, sha256: Digest::SHA256.file(real).hexdigest }
+    rescue Errno::ENOENT, ArgumentError
+      { resolved: nil, sha256: nil }
     end
 
     def check(path, source_path: nil, replay_candidate: false, candidate_root: nil)
@@ -395,7 +428,7 @@ module RubyVow
         id: "#{target_a}<=>#{target_b}:equivalence", claim: 'source methods return the same value for every integer input',
         status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
         assurance: status == 'SMT_VALID' ? 'smt_valid' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
-        basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [],
+        basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [],
         trusted_components: ['Prism', 'RubyVow source lowering', 'Z3', 'Lean kernel', 'CRuby'], dependency_ids: [],
         source_digest: digest, spec_digest: Digest::SHA256.hexdigest("#{target_a}\0#{target_b}"),
         artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),

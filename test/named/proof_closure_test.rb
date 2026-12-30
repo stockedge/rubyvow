@@ -47,6 +47,9 @@ class NamedProofClosureTest < Minitest::Test
     obligation_id = 'ProofClosure.case:ensures'
     obligation = { 'id' => obligation_id, 'claim' => 'result = result',
       'dependency_ids' => [], 'assumptions' => [], 'artifact_digest' => 'd' * 64,
+      'scope' => 'ir', 'requested_scope' => 'ir', 'basis' => 'relative_to_tcb',
+      'axioms' => [], 'trusted_components' => ['Lean'], 'backend' => 'lean',
+      'assurance' => 'kernel_checked', 'source_digest' => source_digest, 'spec_digest' => 'e' * 64,
       'evidence' => { 'used_axioms' => [], 'approved_axiom_types' => {} } }
     report = {
       "schema" => 3, "run_id" => "scratch-run", "target" => ["ProofClosure.case"],
