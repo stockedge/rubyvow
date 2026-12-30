@@ -10,6 +10,9 @@ require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/evidence_checker"
 require_relative "../../lib/rubyvow/consumers"
 require_relative "../../lib/rubyvow/soundness/mutation_corpus"
+require_relative "../../lib/rubyvow/lsp"
+require_relative "../../lib/rubyvow/acceptance"
+require_relative "../../lib/rubyvow/ledger"
 
 class MutationCorpusSoundnessTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
@@ -18,6 +21,9 @@ class MutationCorpusSoundnessTest < Minitest::Test
   def setup
     @z3 = ENV["RUBYVOW_Z3"]
     flunk "set RUBYVOW_Z3 to an explicit Z3 executable" unless @z3 && File.file?(@z3)
+    lean_default = File.join(ENV.fetch("USERPROFILE", ""), ".elan", "toolchains", "leanprover--lean4---v4.37.1", "bin", "lean.exe")
+    lean = ENV["RUBYVOW_LEAN"]
+    flunk "set RUBYVOW_LEAN or install the pinned Lean toolchain" unless (lean && File.file?(lean)) || File.file?(lean_default)
   end
 
   def test_f01_withdraw_addition_mutant_fires_and_matches_cruby_witness
@@ -42,8 +48,13 @@ class MutationCorpusSoundnessTest < Minitest::Test
     checked = RubyVow::EvidenceChecker.verify_exit_inventory(baseline, deleted_return)
     refute checked.fetch("valid")
     assert checked.fetch("missing_keys").any? { |key| key.include?(":return@") }
+    deleted_raise = expected.reject { |key| key.include?(":raise@") }
+    raise_checked = RubyVow::EvidenceChecker.verify_exit_inventory(baseline, deleted_raise)
+    refute raise_checked.fetch("valid")
+    assert raise_checked.fetch("missing_keys").any? { |key| key.include?(":raise@") }
     record("F02", observed: checked.fetch("reason_codes"), rejected: checked.fetch("missing_keys"),
-      details: { "baseline_exit_count" => expected.length, "producer_exit_count" => deleted_return.length })
+      details: { "baseline_exit_count" => expected.length, "producer_exit_count" => deleted_return.length,
+        "deleted_raise_key" => raise_checked.fetch("missing_keys").find { |key| key.include?(":raise@") } })
   end
 
   def test_f03_duplicate_missing_and_unregistered_targets_fail_independent_coverage
@@ -63,7 +74,11 @@ class MutationCorpusSoundnessTest < Minitest::Test
     unregistered["target"] << "SoundnessControl.ghost"
     target_result = RubyVow::EvidenceChecker.verify(path, unregistered)
     assert_includes target_result.fetch(:errors), "TARGET_SET_MISMATCH"
-    record("F03", observed: [duplicate_result[:errors], missing_result[:errors], target_result[:errors]],
+    no_targets = Marshal.load(Marshal.dump(base))
+    no_targets["target"] = []
+    no_target_result = RubyVow::EvidenceChecker.verify(path, no_targets)
+    assert_includes no_target_result.fetch(:errors), "TARGET_SET_MISMATCH"
+    record("F03", observed: [duplicate_result[:errors], missing_result[:errors], target_result[:errors], no_target_result[:errors]],
       rejected: %w[OBLIGATION_DUPLICATE OBLIGATION_COVERAGE_MISMATCH TARGET_SET_MISMATCH],
       details: { "baseline_obligations" => base.fetch("obligations").length,
         "duplicate_obligations" => duplicate.fetch("obligations").length, "missing_obligations" => missing.fetch("obligations").length,
@@ -77,6 +92,10 @@ class MutationCorpusSoundnessTest < Minitest::Test
     changed_claim.fetch("obligations").first["claim"] = "result == 0"
     claim_result = RubyVow::EvidenceChecker.verify(path, changed_claim)
     assert claim_result.fetch(:errors).any? { |item| item.start_with?("CLAIM_MISMATCH:") }
+    ignored_result = Marshal.load(Marshal.dump(base))
+    ignored_result.fetch("obligations").first["claim"] = "result == result"
+    ignored_claim_result = RubyVow::EvidenceChecker.verify(path, ignored_result)
+    assert ignored_claim_result.fetch(:errors).any? { |item| item.start_with?("CLAIM_MISMATCH:") }
 
     forged = Marshal.load(Marshal.dump(base))
     obligation = forged.fetch("obligations").first
@@ -84,9 +103,18 @@ class MutationCorpusSoundnessTest < Minitest::Test
     obligation["status"] = "PROVED"
     obligation["evidence"] = { "lean_source" => theorem_source }
     obligation["artifact_digest"] = Digest::SHA256.hexdigest(theorem_source)
-    theorem_result = RubyVow::EvidenceChecker.verify(path, forged)
-    assert theorem_result.fetch(:errors).any? { |item| item.start_with?("PROOF_CLAIM_MISMATCH:") }
-    record("F04", observed: [claim_result.fetch(:errors), theorem_result.fetch(:errors)],
+    theorem_sources = [theorem_source,
+      "import Std\ntheorem rubyvow_post_1 (n : Int) : ∃ k : Int, k = n := ⟨n, rfl⟩\n"]
+    theorem_errors = theorem_sources.map do |source|
+      item_report = Marshal.load(Marshal.dump(forged))
+      item = item_report.fetch("obligations").first
+      item.fetch("evidence")["lean_source"] = source
+      item["artifact_digest"] = Digest::SHA256.hexdigest(source)
+      result = RubyVow::EvidenceChecker.verify(path, item_report)
+      assert result.fetch(:errors).any? { |error| error.start_with?("PROOF_CLAIM_MISMATCH:") }
+      result.fetch(:errors)
+    end
+    record("F04", observed: [claim_result.fetch(:errors), ignored_claim_result.fetch(:errors), theorem_errors],
       rejected: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH],
       details: { "changed_contract_claim" => "result == 0", "replacement_theorem" => "rubyvow_post_1 : True" })
   end
@@ -110,8 +138,12 @@ class MutationCorpusSoundnessTest < Minitest::Test
     truncated_result = (integer + 1) % (2**64)
     refute_equal source_result, truncated_result
     assert_equal (1 << 100) + 1, source_result
+    generated_mutant = "def checked(n); ((n + 1) & ((1 << 64) - 1)); end; puts checked(ARGV.fetch(0).to_i)"
+    stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-e", generated_mutant, integer.to_s)
+    assert process.success?, stderr
+    assert_equal truncated_result.to_s, stdout.strip
     record("F05", observed: [short.dig(:obligations, 0, :reason_codes), nullable.dig(:obligations, 0, :reason_codes),
-      { "integer" => integer.to_s, "source_result" => source_result.to_s, "truncated_result" => truncated_result.to_s }],
+      { "integer" => integer.to_s, "source_result" => source_result.to_s, "truncated_result" => stdout.strip }],
       rejected: "K_CORRESPONDENCE_MISMATCH", details: { "short_circuit_counterexample" => short.dig(:obligations, 0, :counterexample),
         "nil_false_counterexample" => nullable.dig(:obligations, 0, :counterexample), "bigint_bits" => 100 })
   end
@@ -129,9 +161,16 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal "UNKNOWN", policy.fetch(:status)
     assert_equal "EXTERNAL_ASSUMPTIONS_PRESENT", policy.dig(:errors, 0, :code)
     assert_equal 3, RubyVow::CLI.adjudicate("status" => "PROVED", "obligations" => [])
-    record("F06", observed: [cycle.dig(:errors, 0, :code), policy.dig(:errors, 0, :code), "empty obligations exit 3"],
+    divergence = with_source("class DivergingControl\n verified def self.loop(n: Integer) -> Integer\n pure\n ensures result == n\n raise ArgumentError\n end\nend\n") do |path|
+      RubyVow::Core.check(path)
+    end
+    assert_equal "ERROR", divergence[:status]
+    assert_includes divergence.fetch(:reason_codes), "NO_NORMAL_EXIT"
+    record("F06", observed: [cycle.dig(:errors, 0, :code), policy.dig(:errors, 0, :code),
+      divergence.fetch(:reason_codes), "empty obligations exit 3"],
       rejected: %w[DEPENDENCY_CYCLE EXTERNAL_ASSUMPTIONS_PRESENT],
-      details: { "cyclic_ids" => %w[A B], "contradictory_assumptions" => assumption.fetch("assumptions"), "empty_obligations_exit" => 3 })
+      details: { "cyclic_ids" => %w[A B], "contradictory_assumptions" => assumption.fetch("assumptions"),
+        "no_normal_exit" => divergence.fetch(:reason_codes), "empty_obligations_exit" => 3 })
   end
 
   def test_f07_false_unsat_empty_output_and_timeout_never_prove
@@ -220,13 +259,35 @@ class MutationCorpusSoundnessTest < Minitest::Test
           "expected_keys" => [], "allowed_axiom_types" => {} }, root)
       assert_equal "REJECTED", mixed.fetch(:status)
       assert_equal "SOURCE_MANIFEST_MISMATCH", mixed.dig(:errors, 0, :code)
-      record("F10", observed: error.message, rejected: "SOURCE_MANIFEST_DIGEST_MISMATCH",
+      dependency = File.join(root, "dependency.gem")
+      File.binwrite(dependency, "before dependency update")
+      locked_dependency_digest = Digest::SHA256.file(dependency).hexdigest
+      File.binwrite(dependency, "after dependency update")
+      dependency_error = assert_raises(ArgumentError) do
+        RubyVow::DependencyClosure.normalize_sources([{ "path" => dependency, "digest" => locked_dependency_digest }], File.realpath(root))
+      end
+      assert_match(/source digest mismatch/, dependency_error.message)
+      evidence_path = File.join(root, "incomplete-evidence.json")
+      manifest_path = File.join(root, "build-manifest.json")
+      output_path = File.join(root, "staged")
+      File.write(evidence_path, JSON.generate({ "schema" => 3, "status" => "UNKNOWN", "complete" => false, "obligations" => [] }))
+      File.write(manifest_path, JSON.generate({ "schema" => 1, "artifact_kind" => "release_source", "synthetic_fixture" => false }))
+      code = nil
+      capture_io do
+        code = RubyVow::CLI.build_verified({ verified: true, evidence: evidence_path, manifest: manifest_path,
+          output: output_path, format: "json" })
+      end
+      assert_equal 3, code
+      refute File.exist?(output_path)
+      record("F10", observed: [error.message, mixed.dig(:errors, 0, :code), dependency_error.message, "build exit #{code}"],
+        rejected: "SOURCE_MANIFEST_DIGEST_MISMATCH",
         details: { "path" => "input.rb", "digest_before_change" => digest,
-          "digest_after_change" => Digest::SHA256.file(source).hexdigest, "staging_attempted" => false })
+          "digest_after_change" => Digest::SHA256.file(source).hexdigest, "mixed_run_rejected" => mixed.dig(:errors, 0, :code),
+          "dependency_digest_changed" => true, "staging_created" => File.exist?(output_path) })
     end
   end
 
-  def test_f11_cli_and_consumer_views_fail_closed_on_non_proved_states
+  def test_f11_cli_lsp_and_ci_views_fail_closed_on_non_proved_states
     outcomes = %w[CONDITIONAL STALE UNKNOWN SMT_VALID].to_h do |status|
       report = { "status" => status, "obligations" => [{ "id" => "item", "status" => status,
         "scope" => "test", "backend" => "test", "assurance" => "test", "basis" => "test", "source_digest" => "a", "spec_digest" => "b" }],
@@ -238,7 +299,20 @@ class MutationCorpusSoundnessTest < Minitest::Test
       assert_equal "warning", result.dig("consumer", "severity")
       refute_equal 0, result.dig("consumer", "exit_code")
     end
-    record("F11", observed: outcomes, rejected: "CLI adjudication and shared consumer severity/exit controls",
+    lsp = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { { "status" => "STALE", "errors" => [] } })
+    published = lsp.handle("textDocument/didOpen", "textDocument" => { "uri" => "file:///scratch/f11.rbv", "version" => 1,
+      "text" => "class F11; end\n" })
+    stale_diagnostic = published.dig("params", "diagnostics").find { |item| item.fetch("code") == "STALE" }
+    refute_nil stale_diagnostic
+    assert_equal 2, stale_diagnostic.fetch("severity")
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(0)
+    ci = RubyVow::Acceptance.summarize_outputs("skip-control", ["test/soundness/mutation_corpus_test.rb"],
+      [["1 runs, 1 assertions, 0 failures, 0 errors, 1 skips", "", status]])
+    assert_equal "REFUTED", ci.fetch(:status)
+    assert_equal 1, ci.fetch(:skipped)
+    record("F11", observed: { "consumer_states" => outcomes, "lsp_stale" => stale_diagnostic,
+      "ci_skip_status" => ci.fetch(:status), "ci_skips" => ci.fetch(:skipped) },
+      rejected: "CLI, LSP and CI views keep non-PROVED states and skips visible",
       details: { "statuses" => outcomes.keys, "no_success_exit" => true, "no_green_severity" => true })
   end
 
@@ -271,6 +345,33 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal false, summary.fetch("general_soundness_theorem_replayed")
   end
 
+  def test_invalidation_and_recovery_use_isolated_scratch_evidence
+    Dir.mktmpdir("rubyvow-failure-recovery") do |root|
+      upstream_path = File.join(root, "upstream.json")
+      downstream_path = File.join(root, "downstream.json")
+      File.write(upstream_path, "reviewed evidence v1")
+      File.write(downstream_path, "dependent evidence v1")
+      items = [
+        { "id" => "T01", "state" => "DONE", "depends_on" => [],
+          "evidence" => { "path" => "upstream.json", "sha256" => Digest::SHA256.file(upstream_path).hexdigest } },
+        { "id" => "T02", "state" => "DONE", "depends_on" => ["T01"],
+          "evidence" => { "path" => "downstream.json", "sha256" => Digest::SHA256.file(downstream_path).hexdigest } }
+      ]
+      RubyVow::Ledger.refresh_stale!(items, root: root)
+      assert_equal %w[DONE DONE], items.map { |item| item.fetch("state") }
+      File.write(upstream_path, "mutated evidence v2")
+      RubyVow::Ledger.refresh_stale!(items, root: root)
+      assert_equal %w[STALE STALE], items.map { |item| item.fetch("state") }
+      items[0]["state"] = "DONE"
+      items[0].dig("evidence")["sha256"] = Digest::SHA256.file(upstream_path).hexdigest
+      items[1]["state"] = "DONE"
+      File.write(downstream_path, "replayed dependent evidence v2")
+      items[1].dig("evidence")["sha256"] = Digest::SHA256.file(downstream_path).hexdigest
+      RubyVow::Ledger.refresh_stale!(items, root: root)
+      assert_equal %w[DONE DONE], items.map { |item| item.fetch("state") }
+    end
+  end
+
   private
 
   def string_keys(value)
@@ -292,6 +393,14 @@ class MutationCorpusSoundnessTest < Minitest::Test
       singleton.define_method(name, original)
     elsif singleton.instance_methods(false).include?(name.to_sym)
       singleton.remove_method(name)
+    end
+  end
+
+  def with_source(source)
+    Dir.mktmpdir("rubyvow-soundness-source") do |directory|
+      path = File.join(directory, "control.rbv")
+      File.write(path, source)
+      yield path
     end
   end
 

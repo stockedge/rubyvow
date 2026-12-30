@@ -50,6 +50,19 @@ class NamedLanguage11TypeTest < Minitest::Test
     branch_report = check_source(return_branch)
     assert_equal "ERROR", branch_report[:status], branch_report.inspect
     assert_includes branch_report[:reason_codes], "NULLABLE_NOT_NARROWED"
+
+    local_alias = <<~RBV
+      class NamedLanguage11Local
+        verified def self.increment(value: Integer?) -> Integer
+          ensures result >= 0
+          adjusted = value + 1
+          adjusted * 2
+        end
+      end
+    RBV
+    local_report = check_source(local_alias)
+    assert_equal "ERROR", local_report[:status], local_report.inspect
+    assert_includes local_report[:reason_codes], "NULLABLE_NOT_NARROWED"
   end
 
   def test_explicit_non_nil_precondition_narrows_before_nested_arithmetic

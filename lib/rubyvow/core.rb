@@ -33,22 +33,46 @@ module RubyVow
   module Core
     module_function
 
+    CHECKER_FILES = %w[
+      lib/rubyvow/acceptance.rb lib/rubyvow/adapters/rubylemma.rb lib/rubyvow/cli.rb
+      lib/rubyvow/consumers.rb lib/rubyvow/core.rb lib/rubyvow/dependency_closure.rb
+      lib/rubyvow/evidence.rb lib/rubyvow/evidence_checker.rb lib/rubyvow/ledger.rb lib/rubyvow/lsp.rb
+      lib/rubyvow/spec_diff.rb lib/rubyvow/spec_packages.rb lib/rubyvow/version.rb
+      lib/rubyvow/rails/active_record.rb lib/rubyvow/rails/snapshot.rb
+      lib/rubyvow/runtime/boundary.rb lib/rubyvow/runtime/resources.rb lib/rubyvow/runtime/result.rb
+      lib/rubyvow/runtime/services.rb lib/rubyvow/runtime/tasks.rb
+      lib/rubyvow/frontend/source.rb
+      lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb
+      lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
+      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
+      lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
+      lib/rubyvow/verification/checker.rb lib/rubyvow/verification/loop_checker.rb
+      lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
+      lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
+      lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
+      lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb
+      lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/Soundness.lean
+    ].freeze
+
     def self.identity
       Digest::SHA256.file(__FILE__).hexdigest
     end
 
     def checker_digest
-      files = %w[core.rb ../evidence_checker.rb ../evidence.rb ../cli.rb dependency_closure.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb ir/relational.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb analysis/services.rb analysis/source_effects.rb analysis/ownership.rb verification/checker.rb verification/loop_checker.rb verification/state_checker.rb verification/termination.rb verification/guarantees.rb verification/stack_model.rb verification/k_correspondence.rb verification/lean.rb verification/z3.rb verification/quarantine.rb verification/process_runner.rb ../../lean/RubyVow/KSemantics.lean]
-      root = File.expand_path(__dir__)
-      material = files.map do |rel|
-        path = File.join(root, rel)
-        "#{rel}:#{File.file?(path) ? Digest::SHA256.file(path).hexdigest : 'missing'}"
-      end
-      owner = method(:check).owner
-      location = method(:check).source_location
-      Digest::SHA256.hexdigest(([identity, owner.name, location].flatten + material).join("\n"))
+      active = method(:check)
+      source = active.source_location
+      dispatch = [identity, active.owner.name || 'anonymous', File.basename(source[0]), source[1]].join(':')
+      checker_digest_for(root: File.expand_path('../..', __dir__), dispatch: dispatch)
     end
 
+    def checker_digest_for(root:, dispatch: 'RubyVow::Core')
+      missing = CHECKER_FILES.reject { |rel| File.file?(File.join(root, rel)) }
+      raise "CHECKER_INVENTORY_MISSING:#{missing.join(',')}" unless missing.empty?
+      material = CHECKER_FILES.sort.map do |rel|
+        "#{rel}:#{Digest::SHA256.file(File.join(root, rel)).hexdigest}"
+      end
+      Digest::SHA256.hexdigest(([dispatch] + material).join("\n"))
+    end
     def environment_digest
       settings = %w[RUBYVOW_Z3 RUBYVOW_LEAN RUBYLEMMA_ROOT Z3_BIN].to_h do |key|
         value = ENV[key]

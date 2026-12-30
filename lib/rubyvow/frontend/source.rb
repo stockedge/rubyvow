@@ -327,7 +327,14 @@ module RubyVow
           return [nil, i, err('MISSING_EXCEPTION_POST', "Missing ensures_on for #{missing.join(', ')}", start, 0)] unless missing.empty?
           return [nil, i, err('UNDECLARED_EXCEPTION', "ensures_on names undeclared exception #{extra.first}", start, 0)] unless extra.empty?
         end
-        return [nil, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)] unless body.length == 1
+                if body.length != 1
+          target = [klass, singleton ? '.' : '#', name].compact.join
+          method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
+                     params: params, return_type: return_type.strip, types: @types || {}, specfuns: @specfuns || {},
+                     clauses: clauses, body: body.map { |part| part[:text] }.join("\n"), body_line: body.first&.dig(:line),
+                     header_line: start + 1, unsupported_body: true }
+          return [method, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)]
+        end
         # Prism parses the Ruby body independently. Contract expressions are parsed by
         # the restricted RubyVow expression parser, never evaluated as Ruby.
         parsed = Prism.parse(body.first[:text])

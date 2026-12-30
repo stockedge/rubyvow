@@ -31,9 +31,10 @@ module RubyVow
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
         post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{@method[:body]})") }
-        if nullable_operation_in_source?(@method[:body], nullable_guards)
+        if nullable_operation_in_source?(@method[:body], nullable_guards) || declared_posts.any? { |text| nullable_operation_in_source?(text, nullable_guards) }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
         end
+        return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset') if @method[:unsupported_body]
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
         body_expression = parse(@method[:body])
@@ -161,6 +162,7 @@ module RubyVow
         pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }
         @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
         post_texts = clauses.map { |c| expand_specfuns(c[:text].gsub(/\bold\(([a-z_]\w*)\)/, '\\1')) }
+        return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset') if @method[:unsupported_body]
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
         declarations = params.map { |p| "(declare-const #{p} Int)" }.join("\n")
