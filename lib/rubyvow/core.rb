@@ -14,6 +14,9 @@ require_relative 'verification/process_runner'
 require_relative 'verification/lean'
 require_relative 'verification/checker'
 require_relative 'verification/termination'
+require_relative 'verification/guarantees'
+require_relative 'verification/stack_model'
+require_relative 'dependency_closure'
 require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
 require_relative 'analysis/enums'
@@ -35,7 +38,7 @@ module RubyVow
     end
 
     def checker_digest
-      files = %w[core.rb ../evidence_checker.rb ../evidence.rb ../cli.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb ir/relational.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb analysis/services.rb analysis/source_effects.rb analysis/ownership.rb verification/checker.rb verification/loop_checker.rb verification/state_checker.rb verification/termination.rb verification/lean.rb verification/z3.rb verification/quarantine.rb verification/process_runner.rb]
+      files = %w[core.rb ../evidence_checker.rb ../evidence.rb ../cli.rb dependency_closure.rb frontend/source.rb ir/expression.rb ir/ruby_flow.rb ir/relational.rb analysis/types.rb analysis/enums.rb analysis/finite_collections.rb analysis/services.rb analysis/source_effects.rb analysis/ownership.rb verification/checker.rb verification/loop_checker.rb verification/state_checker.rb verification/termination.rb verification/guarantees.rb verification/stack_model.rb verification/lean.rb verification/z3.rb verification/quarantine.rb verification/process_runner.rb]
       root = File.expand_path(__dir__)
       material = files.map do |rel|
         path = File.join(root, rel)
@@ -106,7 +109,7 @@ module RubyVow
                  'REFUTED'
                elsif state_result&.dig(:status) == 'ERROR' || loop_result&.dig(:status) == 'ERROR'
                  'ERROR'
-                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_') }
+                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION NO_RAISE_VIOLATION CONTRADICTORY_EXIT_DECLARATION].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_') }
                  'ERROR'
                elsif errors.any? || obligations.empty?
                  'UNKNOWN'

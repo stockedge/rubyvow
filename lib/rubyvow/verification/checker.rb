@@ -11,6 +11,7 @@ module RubyVow
         termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
+          return error_result('NO_RAISE_VIOLATION', 'no_raise method has an explicit exception exit') if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
           if @method[:clauses].any? { |c| c[:kind] == 'fails' } && @method[:clauses].none? { |c| c[:kind] == 'ensures' }
             exception_obligations = check_exception_exit(params)
             exception_errors = exception_obligations.flat_map do |obligation|
@@ -98,10 +99,14 @@ module RubyVow
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'SOLVER_OR_PROOF_UNKNOWN'] : []
           }
         end
-        { obligations: termination_obligations + obligations, errors: [] }
+        no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
+        { obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []), errors: [] }
       rescue IR::ParseError => e
         result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
         result[:obligations] = (termination_obligations || []) + result[:obligations]
+        result[:obligations] << { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
+                                  scope: 'source', backend: 'none', assurance: 'unknown', assumptions: [], evidence: nil,
+                                  counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] } if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
         result
       end
 
@@ -187,6 +192,27 @@ module RubyVow
         obligations
       rescue IR::ParseError => e
         [unknown_obligation('EXCEPTION_POST_UNSUPPORTED', e.message)]
+      end
+
+      def check_no_raise
+        parser = Prism.parse(@method[:body].to_s)
+        return { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN', scope: 'source', backend: 'none', assurance: 'unknown', assumptions: [], evidence: nil, counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] } unless parser.success?
+        calls = []
+        variables = @method[:params].map { |parameter| parameter[:name] }
+        visit = lambda do |node|
+          local_read = node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil? && variables.include?(node.name.to_s)
+          if node.is_a?(Prism::CallNode) && !local_read && !%w[+ - * == != < <= > >= && || ! -@].include?(node.name.to_s)
+            calls << node.name.to_s
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+        end
+        visit.call(parser.value)
+        status = calls.empty? ? 'CONDITIONAL' : 'UNKNOWN'
+        { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: status, scope: 'primitive IR',
+          backend: 'lean', assurance: status == 'CONDITIONAL' ? 'finite_expression_tcb' : 'unknown',
+          assumptions: status == 'CONDITIONAL' ? ['source lowers to the total primitive integer/Bool expression kernel'] : [],
+          evidence: { body: @method[:body], calls: calls }, counterexample: nil,
+          reason_codes: status == 'CONDITIONAL' ? ['NO_RAISE_TRANSLATION_TCB'] : ['NO_RAISE_CALL_UNPROVEN'] }
       end
 
       def expand_specfuns(text, stack = [])

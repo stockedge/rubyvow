@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "json"
+
 module RubyVow
   module Analysis
     # Small, deterministic example-guided synthesizer. It proposes expressions

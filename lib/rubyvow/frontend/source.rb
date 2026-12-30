@@ -298,6 +298,8 @@ module RubyVow
             clauses << { kind: c[1], text: c[2], line: i + 1 }
           elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
             clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: i + 1 }
+          elsif text == 'no_raise'
+            clauses << { kind: 'no_raise', text: '', line: i + 1 }
           elsif text.match?(/\Aensuers\b/)
             return [nil, i, err('UNKNOWN_CLAUSE', "Unrecognized contract clause #{text.split.first}", i, 0)]
           elsif text == 'pure'
@@ -311,9 +313,10 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures decreases fails ensures_on]
+        allowed = %w[requires ensures decreases fails ensures_on no_raise]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
+        return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' }
         exception_only = clauses.any? { |c| c[:kind] == 'fails' } && clauses.any? { |c| c[:kind] == 'ensures_on' }
         return [nil, i, err('MISSING_ENSURES', 'A verified method needs ensures or a complete exception-only contract', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' } || exception_only
         if exception_only

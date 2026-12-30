@@ -1,12 +1,15 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "open3"
+require "pathname"
 require "rubyvow/runtime/resources"
 require "rubyvow/analysis/services"
 
 class T41ServiceLayersTest < Minitest::Test
   Runtime = RubyVow::Runtime
   Analysis = RubyVow::Analysis::Services
+  ROOT = Pathname(__dir__).join("../..").realpath
 
   def test_three_services_two_wrappers_acquire_once_and_release_in_reverse_order
     events = []
@@ -83,5 +86,20 @@ class T41ServiceLayersTest < Minitest::Test
 
     manifest[:providers][0][:operations]["put"][:requires] = "key != nil"
     assert_equal "TESTED", Analysis.analyze(manifest).fetch("status")
+
+    manifest[:providers][0][:operations]["put"][:ensures] = "result == true && record.persisted"
+    assert_equal "TESTED", Analysis.analyze(manifest).fetch("status"), "stronger implementation guarantee is allowed"
+    manifest[:services][0][:operations]["put"][:ensures] = "result == true && record.persisted"
+    manifest[:providers][0][:operations]["put"][:ensures] = "result == true"
+    assert_equal "REFUTED", Analysis.analyze(manifest).fetch("status"), "weaker implementation guarantee is rejected"
+  end
+
+  def test_real_rails_database_runs_through_three_services_and_two_wrappers
+    ruby = ENV["RUBYVOW_RUBY"]
+    assert ruby && File.file?(ruby), "T41 requires RUBYVOW_RUBY for its real Rails service fixture"
+    suite = ROOT.join("test/integration/rv29_service_layers_rails_test.rb")
+    out, err, status = Open3.capture3(ruby, "-I", ROOT.join("lib").to_s, suite.to_s)
+    assert status.success?, "#{suite} failed:\n#{err}\n#{out}"
+    assert_match(/1 runs, \d+ assertions, 0 failures, 0 errors, 0 skips/, out)
   end
 end

@@ -84,5 +84,7 @@ class T44TaskScopeReplayTest < Minitest::Test
     assert_equal "UNKNOWN", external.run.fetch("status")
     changed = Runtime::VirtualScheduler.new(program_digest: "other-program", seed: 9)
     assert_equal "UNKNOWN", changed.replay(first.snapshot).fetch("status")
+    changed_seed = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 10)
+    assert_equal "UNKNOWN", changed_seed.replay(first.snapshot).fetch("status")
   end
 end

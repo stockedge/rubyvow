@@ -28,9 +28,11 @@ module RubyVow
 
       def attempt(error_class = StandardError)
         validate_error_class!(error_class)
-        Ok.new(yield)
-      rescue error_class => error
-        Err.new(error)
+        begin
+          Ok.new(yield)
+        rescue error_class => error
+          Err.new(error)
+        end
       end
 
       def unwrap!(result)

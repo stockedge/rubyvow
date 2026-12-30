@@ -30,9 +30,10 @@ that runtime effects match the trace.
 Negative fixtures under `test/fixtures/services_analysis/` cover a transitive
 undeclared write, double release, and child-task escape. Unit tests also cover
 provider cycles, acquire/release pairing, move/defer handling, and task limit
-and await violations. T41 adds a runtime provider chain with two wrappers and
-checks authority-root and precondition-refinement controls. T42 checks cleanup
-on normal, return, break, next, exception, and cancellation traces. The
+and await violations. T41 runs a real Rails/SQLite service fixture through
+three providers and two wrappers, then checks provider cycles, authority-root
+and precondition-refinement controls. T42 checks cleanup on normal, return,
+break, next, exception, and cancellation traces. The
 runtime `ResourceScope` runs every registered release in reverse acquisition
 order and keeps release failures as evidence beside a primary exception.
 

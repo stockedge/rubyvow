@@ -4,16 +4,19 @@ require "json"
 require "optparse"
 require "digest"
 require "pathname"
+require "fileutils"
 require_relative "evidence_checker"
 require_relative "spec_diff"
 require_relative "analysis/source_effects"
 require_relative "consumers"
 require_relative "spec_packages"
+require_relative "analysis/property_cli"
+require_relative "analysis/offline_synthesis"
 
 module RubyVow
   module CLI
     EXIT = Consumers::EXIT_CODES
-    COMMANDS = %w[init build check effects verify infer spec-diff equiv assumptions report lsp specs].freeze
+    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report lsp specs pbt model-check counterexample synthesize].freeze
 
     def self.run(argv)
       args = argv.dup
@@ -21,19 +24,93 @@ module RubyVow
       return usage unless command
       return status_line("ERROR", "unknown command: #{command}", 2) unless COMMANDS.include?(command)
       return RubyVow::LSP.run if command == "lsp"
+      command = "equiv" if command == "prove-equivalent"
+      command = "verify" if command == "prove"
 
-      opts = { format: "text", backend: nil, effect_manifest: nil, store: File.expand_path("../../.rubyvow/spec-packages", __dir__), approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
+      opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil,
+               left_target: "call", right_target: "call",
+               verified: false, evidence: nil, manifest: nil, output: nil,
+               store: File.expand_path("../../.rubyvow/spec-packages", __dir__), approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
       parser = OptionParser.new do |o|
         o.on("--format FORMAT", %w[text json]) { |v| opts[:format] = v }
         o.on("--backend NAME") { |v| opts[:backend] = v }
         o.on("--manifest PATH") { |v| opts[:effect_manifest] = v }
         o.on("--store PATH") { |v| opts[:store] = v }
         o.on("--approval-lock PATH") { |v| opts[:approval_lock] = v }
+        o.on("--seed INTEGER", Integer) { |v| opts[:seed] = v }
+        o.on("--runs INTEGER", Integer) { |v| opts[:runs] = v }
+        o.on("--left-target NAME") { |v| opts[:left_target] = v }
+        o.on("--right-target NAME") { |v| opts[:right_target] = v }
+        o.on("--verified") { opts[:verified] = true }
+        o.on("--evidence PATH") { |v| opts[:evidence] = v }
+        o.on("--manifest PATH") { |v| opts[:effect_manifest] = v; opts[:manifest] = v }
+        o.on("--output PATH") { |v| opts[:output] = v }
       end
       begin
         parser.parse!(args)
       rescue OptionParser::ParseError => e
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: e.message }] }, 2, opts[:format])
+      end
+      if command == "equiv"
+        left_path, right_path = args.shift(2)
+        unless left_path && right_path && File.file?(left_path) && File.file?(right_path)
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "EQUIVALENCE_INPUT", message: "prove-equivalent requires two existing Ruby source files" }] }, 2, opts[:format])
+        end
+        begin
+          result = stringify_keys(RubyVow::Core.equivalent(left_path, right_path,
+            target_a: opts[:left_target], target_b: opts[:right_target]))
+          result["command"] = "prove-equivalent"
+          code = case result["status"]
+                 when "REFUTED" then 1
+                 when "ERROR" then 2
+                 else 3
+                 end
+          return emit(result, code, opts[:format])
+        rescue StandardError => error
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "EQUIVALENCE_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
+        end
+      end
+      if %w[pbt model-check counterexample synthesize].include?(command)
+        manifest_path = args.shift
+        unless manifest_path && File.file?(manifest_path)
+          return emit({ schema: 1, status: "ERROR", errors: [{ code: "INPUT_MISSING", message: "#{command} requires an existing JSON manifest or report" }] }, 2, opts[:format])
+        end
+        begin
+          input = JSON.parse(File.read(manifest_path), allow_duplicate_key: false)
+          result = case command
+                   when "pbt"
+                     seed = opts[:seed] || input["seed"]
+                     raise ArgumentError, "pbt requires --seed or a manifest seed" unless seed.is_a?(Integer)
+                     RubyVow::Analysis::PropertyCLI.pbt(input, seed: seed, runs: opts[:runs])
+                   when "model-check" then RubyVow::Analysis::PropertyCLI.model_check(input)
+                   when "counterexample" then RubyVow::Analysis::PropertyCLI.replay(input)
+                   when "synthesize"
+                     examples = input.fetch("examples")
+                     unless examples.is_a?(Array)
+                       raise ArgumentError, "synthesize examples must be an array"
+                     end
+                     RubyVow::Analysis::OfflineSynthesis.new.synthesize(
+                       examples: examples.map do |example|
+                         raise ArgumentError, "each synthesis example needs input and expected" unless example.is_a?(Hash) && example.key?("input") && example.key?("expected")
+                         { input: example.fetch("input"), expected: example.fetch("expected") }
+                       end,
+                       max_candidates: input.fetch("max_candidates", 10_000)
+                     ).transform_keys(&:to_s)
+                   end
+          result = stringify_keys(result)
+          code = case result["status"]
+                 when "REFUTED" then 1
+                 when "TESTED", "UNIQUE_CANDIDATE" then 0
+                 when "BOUNDED", "AMBIGUOUS", "NO_CANDIDATE", "SEARCH_LIMIT", "UNKNOWN" then 3
+                 else 4
+                 end
+          return emit(result, code, opts[:format])
+        rescue JSON::ParserError, KeyError, ArgumentError => error
+          return emit({ schema: 1, status: "ERROR", errors: [{ code: "MANIFEST_INVALID", message: error.message }] }, 2, opts[:format])
+        end
+      end
+      if command == "build"
+        return build_verified(opts)
       end
       if command == "spec-diff"
         old_path, new_path = args.shift(2)
@@ -62,7 +139,7 @@ module RubyVow
         code = result["status"] == "TESTED" ? 0 : (Array(result["reason_codes"]).include?("PACKAGE_INTEGRITY_FAILED") ? 4 : 2)
         return emit(result, code, opts[:format])
       end
-      if %w[init build].include?(command)
+      if command == "init"
         payload = { schema: 3, status: "UNSUPPORTED", command: command, message: "#{command} is not implemented in this build" }
         return emit(payload, 3, opts[:format])
       end
@@ -97,6 +174,7 @@ module RubyVow
           return emit({ schema: 3, status: "ERROR", errors: [{ code: "CORE_SHAPE", message: "core returned a non-object" }] }, 4, opts[:format])
         end
         result = stringify_keys(result)
+        result["command"] = command
         if result["status"] == "ERROR"
           codes = Array(result["errors"]).filter_map { |e| e.is_a?(Hash) ? e["code"] : nil }
           internal = codes.any? { |c| c.to_s.match?(/\A(?:INTERNAL|CHECKER_INTERNAL|EVIDENCE_INCONSISTENT)/) }
@@ -117,12 +195,12 @@ module RubyVow
         end
         coverage = RubyVow::Consumers.verify_source_report(path, result)
         result = coverage.fetch("report")
+        result["command"] = command
         return emit(result, 4, opts[:format]) unless coverage.fetch("valid")
         # A checker result is only accepted when the exact contract and evidence fields exist.
         # This boundary intentionally refuses producer statuses without complete evidence.
         code = adjudicate(result)
         result["schema"] ||= 3
-        result["command"] = command
         result["backend_requested"] = opts[:backend] if opts[:backend]
         emit(result, code, opts[:format])
       rescue StandardError => e
@@ -151,6 +229,77 @@ module RubyVow
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true
       0
+    end
+
+    def self.build_verified(opts)
+      unless opts[:verified]
+        return emit({ schema: 3, status: "UNSUPPORTED", command: "build",
+          message: "build requires --verified" }, 3, opts[:format])
+      end
+      unless opts[:evidence] && opts[:manifest] && opts[:output] &&
+             [opts[:evidence], opts[:manifest]].all? { |path| File.file?(path) }
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_ARGUMENTS",
+          message: "build --verified requires existing --evidence and --manifest files plus --output" }] }, 2, opts[:format])
+      end
+      unless defined?(RubyVow::DependencyClosure) && RubyVow::DependencyClosure.respond_to?(:check)
+        return emit({ schema: 3, status: "UNSUPPORTED", command: "build",
+          message: "dependency closure checker is unavailable" }, 3, opts[:format])
+      end
+      begin
+        report = JSON.parse(File.read(opts[:evidence]), allow_duplicate_key: false)
+        manifest = JSON.parse(File.read(opts[:manifest]), allow_duplicate_key: false)
+        checked = RubyVow::DependencyClosure.check(report: report, manifest: manifest)
+        checked = stringify_keys(checked)
+        unless checked["status"] == "VALID" && checked["valid"] == true
+          status = checked["status"] == "REJECTED" ? "ERROR" : "UNKNOWN"
+          code = status == "ERROR" ? 4 : 3
+          return emit({ schema: 3, status: status, command: "build", dependency_closure: checked }, code, opts[:format])
+        end
+
+        root = File.expand_path(".")
+        output = File.expand_path(opts[:output])
+        parent = File.dirname(output)
+        if File.exist?(output) || File.symlink?(output)
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_OUTPUT_EXISTS",
+            message: "verified build output already exists" }] }, 2, opts[:format])
+        end
+        unless File.directory?(parent)
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_OUTPUT_PARENT_MISSING",
+            message: "verified build output parent directory must already exist" }] }, 2, opts[:format])
+        end
+        files = manifest.fetch("source_manifest")
+        stage = "#{output}.stage-#{Process.pid}-#{Thread.current.object_id}"
+        raise ArgumentError, "verified build stage path already exists" if File.exist?(stage)
+        FileUtils.mkdir(stage)
+        begin
+          files.each do |record|
+            relative = record.fetch("path")
+            raise ArgumentError, "build source path must be a string" unless relative.is_a?(String)
+            clean = Pathname(relative)
+            raise ArgumentError, "unsafe build source path" if clean.absolute? || clean.each_filename.any? { |part| part == ".." }
+            source = File.expand_path(relative, root)
+            raise ArgumentError, "build source escapes checkout" unless source.start_with?(root + File::SEPARATOR)
+            raise ArgumentError, "build source missing: #{relative}" unless File.file?(source)
+            real_source = File.realpath(source)
+            real_root = File.realpath(root)
+            raise ArgumentError, "build source resolves outside checkout: #{relative}" unless real_source.start_with?(real_root + File::SEPARATOR)
+            raise ArgumentError, "build source digest changed: #{relative}" unless Digest::SHA256.file(source).hexdigest == record.fetch("digest")
+            destination = File.join(stage, relative)
+            FileUtils.mkdir_p(File.dirname(destination))
+            FileUtils.copy_file(source, destination)
+          end
+          File.rename(stage, output)
+        rescue StandardError
+          FileUtils.rm_rf(stage) if File.exist?(stage)
+          raise
+        end
+        emit({ schema: 3, status: "VERIFIED_BUILD_STAGED", command: "build", verified: true,
+          output: output, source_count: files.length, dependency_closure: checked }, 0, opts[:format])
+      rescue JSON::ParserError, KeyError, ArgumentError => error
+        emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_INPUT_INVALID", message: error.message }] }, 2, opts[:format])
+      rescue StandardError => error
+        emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
+      end
     end
 
     def self.stringify_keys(value)

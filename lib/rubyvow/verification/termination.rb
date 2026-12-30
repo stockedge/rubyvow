@@ -9,7 +9,17 @@ module RubyVow
 
       def run
         measure = @method[:clauses].find { |c| c[:kind] == 'decreases' }&.dig(:text)&.strip
-        return [] unless measure
+        unless measure
+          calls = method_calls(@method[:body])
+          code = if calls.any? { |name| %w[sleep wait join lock synchronize acquire].include?(name) }
+                   'BLOCKING_PROGRESS_UNPROVEN'
+                 elsif calls.any? { |name| name == @method[:name] }
+                   'RECURSION_UNBOUNDED'
+                 else
+                   'TERMINATION_EVIDENCE_MISSING'
+                 end
+          return [unknown(code, 'A total method needs a finite primitive body or a checked decreasing recursion; calls and waits are not assumed to progress')]
+        end
         unless @method[:params].any? { |p| p[:name] == measure && p[:type] == 'Integer' }
           return [unknown('MEASURE_NOT_INTEGER_PARAMETER', 'decreases must name an Integer parameter')]
         end
@@ -71,6 +81,21 @@ module RubyVow
       end
 
       private
+
+      def method_calls(source)
+        parsed = Prism.parse(source.to_s)
+        return ['<parse-error>'] unless parsed.success?
+        names = []
+        visit = lambda do |node|
+          if node.is_a?(Prism::CallNode)
+            operator = %w[+ - * == != < <= > >= && || ! -@].include?(node.name.to_s)
+            names << node.name.to_s unless operator
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+        end
+        visit.call(parsed.value)
+        names
+      end
 
       def find_bad(params, pre, guard, next_measure, measure)
         recurse = lambda do |index, env|

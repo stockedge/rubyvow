@@ -10,8 +10,9 @@ require_relative "consumers"
 
 module RubyVow
   module Acceptance
-    SUITES = (%w[cli core integration language11 ownership sql transactions quint concurrency translation synthesis packages lsp layers linear results tasks history guarantees models proof-closure soundness checker-mutants end-to-end] + (1..54).map { |n| format("t%02d", n) }).freeze
     BASE_SUITES = %w[conformance differential rails rubylemma proofs package].freeze
+    NAMED_SUITES = %w[sql transactions quint concurrency layers linear results tasks history ownership synthesis].freeze
+    SUITES = (%w[cli core integration language11 translation packages lsp guarantees models proof-closure soundness checker-mutants end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
 
     def self.repository_root
       File.expand_path("../..", __dir__)
@@ -129,6 +130,8 @@ module RubyVow
                 when "core" then ["test/core_test.rb"]
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
+                when *NAMED_SUITES
+                  ["test/named/#{name}_test.rb"]
                 else
                   ["test/conformance/#{name.upcase}_test.rb"]
                 end
@@ -191,6 +194,7 @@ module RubyVow
     def self.supported_suite?(name)
       return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
       return true if %w[cli core integration].include?(name)
+      return File.file?(File.expand_path("../../test/named/#{name}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
       # T54 is a fixed-corpus gate. Individual F01/F02/F12 probes do not
       # satisfy it; keep the suite visibly unsupported until every mutation
       # and protected replay requirement is present.
@@ -199,6 +203,13 @@ module RubyVow
       # are useful integration evidence but do not implement definition/fix or
       # full UTF-16 behavior, so do not auto-promote the conformance ID.
       return false if name == "t38"
+      # T39's complete command family and packaged-evidence replay criteria are
+      # still partial; synthetic CLI tests must not mark it supported.
+      return false if name == "t39"
+      # T48 validates dependency-closure structure and rejects incomplete
+      # evidence, but no current producer emits a complete real release proof
+      # report to exercise a positive verified-build replay end to end.
+      return false if name == "t48"
       # T37 currently tests the local integrity store only, not the four real
       # dependency families and their verified end-to-end contract routes.
       return false if name == "t37"

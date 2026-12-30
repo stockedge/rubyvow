@@ -99,8 +99,11 @@ module RubyVow
       def validate_services!
         @definitions.group_by(&:service).each do |service, providers|
           if @allowed_roots
-            unauthorized = providers.find { |provider| provider.root && !@allowed_roots.include?(provider.root) }
-            raise ArgumentError, "provider #{unauthorized.name} cannot acquire authority root #{unauthorized.root}" if unauthorized
+            unauthorized = providers.find { |provider| !provider.root || !@allowed_roots.include?(provider.root) }
+            if unauthorized
+              root = unauthorized.root || "<missing>"
+              raise ArgumentError, "provider #{unauthorized.name} cannot acquire authority root #{root}"
+            end
           end
           base = providers.reject(&:wrapper_for)
           raise ArgumentError, "duplicate provider for #{service} without a wrapper" if base.length > 1
@@ -113,6 +116,10 @@ module RubyVow
             raise ArgumentError, "wrapper #{wrapper.name} targets another service" unless target.service == service
             raise ArgumentError, "wrapper #{wrapper.name} must list its target in needs" unless wrapper.needs.include?(target.name)
           end
+          outermost = providers.reject do |provider|
+            providers.any? { |wrapper| wrapper.wrapper_for == provider.name }
+          end
+          raise ArgumentError, "provider chain for #{service} has multiple outermost providers" unless outermost.length == 1
         end
       end
 

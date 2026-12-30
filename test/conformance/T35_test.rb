@@ -83,4 +83,25 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'UNKNOWN', unsupported[:status]
     assert_includes unsupported[:reason_codes], 'K_UNSUPPORTED'
   end
+
+  def test_return_removal_gets_a_replayed_counterexample_and_exceptions_stay_out_of_scope
+    source = <<~RUBY
+      class Rule
+        def self.adjust(x)
+          if x > 0
+            return x
+          end
+          x - 1
+        end
+      end
+    RUBY
+    removed = K.new.check(source, target: 'Rule.adjust', ir_override: 'x - 1')
+    assert_equal 'REFUTED', removed[:status], removed.inspect
+    assert_equal 1, removed.dig(:obligations, 0, :counterexample, 'x')
+
+    exception_source = "class Rule\n def self.fail(x)\n raise TypeError\n end\nend"
+    exception = K.new.check(exception_source, target: 'Rule.fail')
+    assert_equal 'UNKNOWN', exception[:status], exception.inspect
+    assert_includes exception.dig(:errors).map { |error| error[:code] }, 'K_UNSUPPORTED'
+  end
 end

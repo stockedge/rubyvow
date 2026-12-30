@@ -58,6 +58,7 @@ module RubyVow
 
       def replay(saved)
         return report("UNKNOWN", "program digest changed", "reason" => "program_changed") unless saved.is_a?(Hash) && saved["program_digest"] == @program_digest
+        return report("UNKNOWN", "replay seed changed", "reason" => "seed_changed") unless saved["seed"] == @seed
         result = run
         return result unless result.fetch("status") == "TESTED"
         if saved["trace"] != @trace

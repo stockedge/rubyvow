@@ -336,6 +336,12 @@ module RubyVow
             end
           when "use", "borrow"
             errors << issue("RESOURCE_USE_AFTER_CONSUME", "#{name} used without ownership on path #{index}", "REFUTED") unless live[name]
+          when "capture", "escape"
+            if live[name]
+              errors << issue("RESOURCE_ESCAPE", "linear resource #{name} escapes its owning scope on path #{index}", "REFUTED")
+            else
+              errors << issue("RESOURCE_USE_AFTER_CONSUME", "#{name} escapes without ownership on path #{index}", "REFUTED")
+            end
           when "defer", "errdefer"
             if !live[name] || deferred[name]
               errors << issue("RESOURCE_DEFER", "#{name} cannot be deferred on path #{index}", "REFUTED")

@@ -1,6 +1,6 @@
 # RubyVow
 
-RubyVow is an early, fail closed Ruby contract checker. It currently exposes a gem and command line shell, schema 3 evidence validation, and a resumable milestone ledger. No public product version has been assigned. The gem's internal `0` placeholder is packaging metadata only.
+RubyVow is an early, fail closed Ruby contract checker. It currently exposes a gem and command line shell, schema 3 evidence validation, and a resumable milestone ledger. The gem uses an internal `0` packaging placeholder.
 
 The gem requires Ruby 3.3 or later, where Prism is available as a default gem.
 
@@ -17,13 +17,23 @@ gem install --local work/rubyvow.gem --install-dir work/gem-home
 bin/rubyvow check path/to/file.rb --format json
 bin/rubyvow effects path/to/file.rb --manifest path/to/effects.json --format json
 bin/rubyvow spec-diff old.rbv new.rbv --format json
+bin/rubyvow pbt property.json --seed 17 --runs 200 --format json
+bin/rubyvow counterexample artifacts/property-report.json --format json
+bin/rubyvow model-check finite-model.json --format json
+bin/rubyvow synthesize examples.json --format json
+bin/rubyvow prove-equivalent before.rb after.rb --left-target Rule.call --right-target Rule.call --format json
+bin/rubyvow build --verified --evidence artifacts/final.json --manifest build-manifest.json --output work/staged-source --format json
 bin/agent-status --format json
 bin/agent-next --target full-spec
 bin/acceptance --all --target full-spec --output artifacts/final.json
 bin/replay-evidence --input artifacts/final.json --clean
 ```
 
-`full-spec` selects the internal work plan. Local gem builds are for validation only. No release or publishing workflow is provided.
+`full-spec` selects the internal work plan. Local gem builds are for validation only.
+
+`pbt`, `counterexample`, `model-check`, `synthesize`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis never approves or edits source. The complete RV27/T39 acceptance gate remains unsupported.
+
+`build --verified` validates evidence and a trusted source manifest through the independent dependency-closure checker before staging a source copy. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
 
 Solver-backed suites use `RUBYVOW_Z3` when explicitly set in the environment. RubyLemma conformance uses `RUBYLEMMA_ROOT` only when explicitly set; the checkout must match the pinned revision and have a clean worktree. The runner does not search for binaries or checkouts on the user's behalf. If a solver result conflicts with an independently replayed counterexample, the CLI exits 4 and records a persistent quarantine for that solver command and binary digest under `.rubyvow/`; subsequent solver calls for that binary return `UNKNOWN` until the local quarantine is reviewed and cleared.
 

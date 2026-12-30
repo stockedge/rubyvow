@@ -38,6 +38,26 @@ class T42LinearCleanupTest < Minitest::Test
     end
   end
 
+  def test_move_transfers_defer_obligation_and_linear_escape_is_refuted
+    moved = Analysis.analyze(resource_paths: [{ outcome: "normal", events: [
+      { op: "acquire", name: "owner" }, { op: "defer", name: "owner" },
+      { op: "move", name: "owner", target: "returned" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "TESTED", moved.fetch("status")
+    assert_equal "returned", moved.fetch("resource_cleanup_order").first.first.fetch("resource")
+
+    escaped = Analysis.analyze(resource_paths: [{ outcome: "normal", events: [
+      { op: "acquire", name: "owner" }, { op: "capture", name: "owner" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "REFUTED", escaped.fetch("status")
+    assert_includes escaped.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_ESCAPE"
+
+    returned = Analysis.analyze(resource_paths: [{ outcome: "return", events: [
+      { op: "acquire", name: "owner" }, { op: "return_owned", name: "owner" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "TESTED", returned.fetch("status")
+  end
+
   def test_nonlocal_break_and_return_run_reverse_cleanup_and_preserve_primary_error
     events = []
     scope = Runtime::ResourceScope.new([

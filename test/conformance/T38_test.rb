@@ -6,8 +6,10 @@ require "tmpdir"
 require "uri"
 require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/acceptance"
+require_relative "../support/installed_rubyvow"
 
 class T38LspConsumerTest < Minitest::Test
+  include InstalledRubyVow
   def test_json_rpc_initialize_open_change_stale_change_close_and_shutdown
     server = RubyVow::LSP::Server.new
     initialized = server.handle("initialize")
@@ -138,5 +140,73 @@ class T38LspConsumerTest < Minitest::Test
     suite = RubyVow::Acceptance.summarize_outputs("consumer", ["test/conformance/T38_test.rb"], [["1 runs, 1 assertions, 0 failures, 0 errors, 0 skips", "", status]])
     assert_equal "TESTED", suite.fetch(:consumer_diagnostic).fetch("status")
     assert_equal 3, suite.fetch(:consumer_diagnostic).fetch("exit_code")
+  end
+
+  def test_built_gem_serves_json_rpc_over_stdio
+    with_installed_rubyvow do |invoke, _gem_root|
+      requests = [
+        { "jsonrpc" => "2.0", "id" => 1, "method" => "initialize", "params" => {} },
+        { "jsonrpc" => "2.0", "method" => "initialized", "params" => {} },
+        { "jsonrpc" => "2.0", "id" => 2, "method" => "shutdown", "params" => {} },
+        { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+      ]
+      input = requests.map do |request|
+        body = JSON.generate(request)
+        "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+      end.join
+      stdout, stderr, process = invoke.call("lsp", stdin: input)
+      assert process.success?, stderr
+      messages = parse_lsp_frames(stdout)
+      initialized = messages.find { |message| message["id"] == 1 }
+      shutdown = messages.find { |message| message["id"] == 2 }
+      assert initialized, stdout
+      assert_equal "RubyVow", initialized.dig("result", "serverInfo", "name")
+      refute initialized.dig("result", "serverInfo").key?("version")
+      assert shutdown, stdout
+      assert_nil shutdown["result"]
+    end
+  end
+
+  private
+
+  def parse_lsp_frames(output)
+    messages = []
+    cursor = 0
+    while (header = /Content-Length:\s*(\d+)/i.match(output, cursor))
+      start = output.index("{", header.end(0))
+      raise "LSP frame body missing" unless start
+      depth = 0
+      quoted = false
+      escaped = false
+      finish = nil
+      (start...output.length).each do |index|
+        character = output[index]
+        if quoted
+          if escaped
+            escaped = false
+          elsif character == "\\"
+            escaped = true
+          elsif character == '"'
+            quoted = false
+          end
+        elsif character == '"'
+          quoted = true
+        elsif character == "{"
+          depth += 1
+        elsif character == "}"
+          depth -= 1
+          if depth.zero?
+            finish = index + 1
+            break
+          end
+        end
+      end
+      raise "unterminated LSP frame" unless finish
+      body = output[start...finish]
+      raise "LSP Content-Length mismatch" unless body.bytesize == Integer(header[1], 10)
+      messages << JSON.parse(body)
+      cursor = finish
+    end
+    messages
   end
 end

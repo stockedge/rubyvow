@@ -7,8 +7,10 @@ require "tmpdir"
 require "stringio"
 require "fileutils"
 require_relative "../../lib/rubyvow"
+require_relative "../support/installed_rubyvow"
 
 class T37LocalContractPackageSubsetTest < Minitest::Test
+  include InstalledRubyVow
   def test_install_list_and_audit_lock_files_without_granting_trust
     Dir.mktmpdir("rubyvow-t37") do |root|
       source = package(root)
@@ -70,6 +72,20 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
         assert_equal "TESTED", JSON.parse(output.string).fetch("status")
       ensure
         $stdout = previous
+      end
+    end
+  end
+
+  def test_built_and_installed_gem_runs_specs_install_list_and_audit
+    with_installed_rubyvow do |invoke, _gem_root|
+      Dir.mktmpdir("rubyvow-t37-installed") do |root|
+        manifest = package(root)
+        store = File.join(root, "store")
+        [["install", manifest], ["list"], ["audit"]].each do |action, path|
+          stdout, stderr, process = invoke.call("specs", action, *([path].compact), "--store", store, "--format", "json")
+          assert process.success?, "#{action}: #{stderr} #{stdout}"
+          assert_equal "TESTED", JSON.parse(stdout).fetch("status")
+        end
       end
     end
   end

@@ -29,9 +29,13 @@ class T30TypedRelationDualAdapterGateTest < Minitest::Test
       stdout + stderr
     end
     combined = outputs.join("\n")
+    assert_equal SUITES.length, outputs.length
+    outputs.each do |output|
+      assert_match(/\d+ runs, \d+ assertions, 0 failures, 0 errors, 0 skips/, output,
+                   "each T30 child suite must run with no skips")
+    end
     assert_match(/SQLITE_RELATIONS=PASS/, combined)
     assert_match(/POSTGRESQL_RELATIONS=PASS/, combined)
     assert_match(/2 runs, \d+ assertions, 0 failures, 0 errors, 0 skips/, combined)
-    assert_match(/visibleRowsPreservesTenant|1 runs, 5 assertions, 0 failures, 0 errors, 0 skips/, combined)
   end
 end
