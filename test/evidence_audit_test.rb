@@ -65,10 +65,45 @@ class EvidenceAuditTest < Minitest::Test
   def test_evidence_line_endings_and_digest_are_lf_stable
     attributes = File.read(File.join(ROOT, ".gitattributes"))
     assert_includes attributes, "work/evidence/*.json text eol=lf"
+    evidence_files = Dir[File.join(ROOT, "work", "evidence", "*.json")]
+    refute_empty evidence_files
+    evidence_files.each { |path| refute_includes File.binread(path), "\r", File.basename(path) }
     bytes = File.binread(File.join(ROOT, "work", "evidence", "T01.json"))
-    refute_includes bytes, "\r"
     item = JSON.parse(File.read(File.join(ROOT, "work", "plan.json"))).fetch("items").find { |entry| entry.fetch("id") == "T01" }
     assert_equal item.fetch("evidence").fetch("sha256"), Digest::SHA256.hexdigest(bytes)
+  end
+
+  def test_clean_git_checkouts_keep_evidence_digest_with_both_autocrlf_values
+    Dir.mktmpdir("rubyvow-evidence-eol") do |directory|
+      seed = File.join(directory, "seed")
+      FileUtils.mkdir_p(File.join(seed, "work", "evidence"))
+      FileUtils.cp(File.join(ROOT, ".gitattributes"), File.join(seed, ".gitattributes"))
+      FileUtils.cp(File.join(ROOT, "work", "plan.json"), File.join(seed, "work", "plan.json"))
+      Dir[File.join(ROOT, "work", "evidence", "*.json")].each do |path|
+        FileUtils.cp(path, File.join(seed, "work", "evidence", File.basename(path)))
+      end
+      git!("init", seed)
+      git!("-C", seed, "config", "user.name", "Evidence Test")
+      git!("-C", seed, "config", "user.email", "evidence-test@invalid.example")
+      git!("-C", seed, "add", ".gitattributes", "work/plan.json", "work/evidence")
+      git!("-C", seed, "commit", "-m", "fixture")
+
+      %w[true false].each do |autocrlf|
+        checkout = File.join(directory, "checkout-#{autocrlf}")
+        git!("-c", "core.autocrlf=#{autocrlf}", "clone", "--local", seed, checkout)
+        git!("-C", checkout, "config", "core.autocrlf", autocrlf)
+        git!("-C", checkout, "checkout", "--force", "HEAD")
+        plan = JSON.parse(File.read(File.join(checkout, "work", "plan.json")))
+        plan.fetch("items").each do |entry|
+          evidence = entry["evidence"]
+          next unless evidence && evidence.fetch("path").start_with?("work/evidence/")
+          bytes = File.binread(File.join(checkout, evidence.fetch("path")))
+          assert_equal evidence.fetch("sha256"), Digest::SHA256.hexdigest(bytes), "#{entry.fetch('id')} core.autocrlf=#{autocrlf}"
+          refute_includes bytes, "\r", "#{entry.fetch('id')} core.autocrlf=#{autocrlf}"
+        end
+        assert_empty git!("-C", checkout, "status", "--porcelain").strip, "core.autocrlf=#{autocrlf}"
+      end
+    end
   end
 
   def test_plan_has_the_specified_independent_prerequisites
@@ -197,8 +232,17 @@ class EvidenceAuditTest < Minitest::Test
       assert_equal 3, item.dig("evidence", "observed_obligations")
       assert_includes File.read(File.join(root, "WORK_LEDGER.md")), "| V01 | VERIFYING |"
       refute_includes File.binread(File.join(root, "work", "plan.json")), "\r"
+      refute_includes File.binread(File.join(root, "work", "evidence", "V01.json")), "\r"
       audit = RubyVowEvidenceAudit.collect(root: root, external_artifacts: File.join(root, "none"))
       assert_equal "INVALID", audit.fetch("items").find { |entry| entry.fetch("id") == "V01" }.dig("evidence_check", "status")
     end
+  end
+
+  private
+
+  def git!(*args)
+    stdout, stderr, status = Open3.capture3("git", *args)
+    assert status.success?, "git #{args.join(' ')} failed: #{stderr}\n#{stdout}"
+    stdout
   end
 end

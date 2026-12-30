@@ -10,6 +10,7 @@ Plan target: full-spec
 | ID | State |
 |---|---|
 | T01 | VERIFYING |
+| V01 | VERIFYING |
 <!-- RUBYVOW_PLAN_STATES_END -->
 
 ## Initial implementation slice

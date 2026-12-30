@@ -165,6 +165,30 @@ module RubyVow
       { status: 'VALID', closure: ordered.uniq }
     end
 
+    # Return the affected proof ids when one or more dependencies change.
+    # This is the reverse edge traversal used by failure recovery: the roots
+    # and every transitive consumer become stale together.
+    def reverse_dependency_closure(obligations, roots)
+      graph = dependency_graph(obligations)
+      raise ArgumentError, "invalid dependency graph: #{graph.dig(:errors, 0, :code)}" unless graph[:status] == 'VALID'
+      by_id = obligations.to_h { |item| [item['id'], item] }
+      raise ArgumentError, 'invalidation roots must name known obligations' unless
+        roots.is_a?(Array) && roots.all? { |id| by_id.key?(id) }
+      dependents = Hash.new { |hash, key| hash[key] = [] }
+      obligations.each do |item|
+        Array(item['dependency_ids']).each { |dependency| dependents[dependency] << item['id'] }
+      end
+      affected = roots.uniq
+      cursor = 0
+      while cursor < affected.length
+        dependents[affected[cursor]].each do |id|
+          affected << id unless affected.include?(id)
+        end
+        cursor += 1
+      end
+      affected.sort
+    end
+
     def report_state(doc)
       return rejected('REPORT_SCHEMA_UNSUPPORTED', 'checker report must use schema 3') unless doc['schema'] == 3
       return unknown('REPORT_NOT_PROVED', "checker report status is #{doc['status'].inspect}") unless doc['status'] == 'PROVED'

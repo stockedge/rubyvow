@@ -153,7 +153,8 @@ module RubyVowEvidenceAudit
         "source_sha256" => nil, "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
     end
     observed = components.count { |component| component.fetch("status") == "TESTED" }
-    complete = observed == commands.length
+    independent_check = { "status" => "NOT_RUN" }
+    complete = observed == commands.length && independent_check.fetch("status") == "PASSED"
     source_digests = components.map { |component| component["source_sha256"] }.compact
     summary = {
       "schema" => 1, "kind" => "task_evidence_summary", "item_id" => "V01",
@@ -166,7 +167,7 @@ module RubyVowEvidenceAudit
       "test_counts" => %w[expected executed assertions failed skipped].to_h do |key|
         [key, components.sum { |component| component.fetch(key) }]
       end,
-      "independent_check" => { "status" => "NOT_RUN" }
+      "independent_check" => independent_check
     }
     relative = "work/evidence/V01.json"
     evidence_path = File.join(root, relative)

@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "kind": "task_evidence_summary",
+  "item_id": "V01",
+  "command": "ruby work/collect-evidence.rb --capture V01",
+  "status": "INCOMPLETE",
+  "complete": false,
+  "exit_code": 1,
+  "source_sha256": "b16b449ee10607aa24286bd247f3387ec39b41697b23c1ed49c799179f61dd19",
+  "components": [
+    {
+      "criterion": "gem_build_and_install",
+      "status": "TESTED",
+      "exit_code": 0,
+      "expected": 1,
+      "executed": 1,
+      "assertions": 15,
+      "failed": 0,
+      "skipped": 0,
+      "source_sha256": "cfaabdb49686e2b95307f411fee3430d308b8136618d0162b566a4cdc783fc01",
+      "report_sha256": "eb07fc02821ccbcae9a6bc3666913f695d833ac8c91d665f9ccb923285a27ed5"
+    },
+    {
+      "criterion": "input_unchanged",
+      "status": "TESTED",
+      "exit_code": 0,
+      "expected": 2,
+      "executed": 2,
+      "assertions": 48,
+      "failed": 0,
+      "skipped": 0,
+      "source_sha256": "6b9c14baa94ba30f14a80fdd0ad9c8452d2e49f8da89437655ac49528dbca0d7",
+      "report_sha256": "de3b42128391cd14c4505f99d626e3273abea2de91e30f8bcba1d7a316c4c60d"
+    },
+    {
+      "criterion": "rails_startup",
+      "status": "TESTED",
+      "exit_code": 0,
+      "expected": 2,
+      "executed": 2,
+      "assertions": 16,
+      "failed": 0,
+      "skipped": 0,
+      "source_sha256": "79aea019b0dff251c025c1871091cc39fd977702bd3510e09ba6ab2b3ff553ee",
+      "report_sha256": "16c50ecd457beb4fac8f5b9382ddd12e9aa7e530e3fe72008d091761ec5c77e9"
+    },
+    {
+      "criterion": "collision_refusal",
+      "status": "TESTED",
+      "exit_code": 0,
+      "expected": 1,
+      "executed": 1,
+      "assertions": 3,
+      "failed": 0,
+      "skipped": 0,
+      "source_sha256": "213577d20a8850c984a76331e238db49baecff061c60f6b6fac44c9fc3c91476",
+      "report_sha256": "61628d31ce3415f73781d86c4b8e0e979064a6f7ff832224cc171267cac0e59c"
+    }
+  ],
+  "obligations": {
+    "expected": 4,
+    "observed": 4
+  },
+  "test_counts": {
+    "expected": 6,
+    "executed": 6,
+    "assertions": 82,
+    "failed": 0,
+    "skipped": 0
+  },
+  "independent_check": {
+    "status": "NOT_RUN"
+  }
+}

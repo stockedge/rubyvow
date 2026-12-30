@@ -117,7 +117,7 @@ class T48DependencyClosureTest < Minitest::Test
     report = RubyVow::Core.check(source, replay_candidate: true)
     assert_equal 'SMT_VALID', report[:status], report[:errors].inspect
     assert_equal false, report[:independent_checker]
-    assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status)
+    assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
     assert_equal true, report.dig(:candidate_replay, :valid)
     manifest = release_manifest(report)
     independent = @checker.replay_candidate(report: report, manifest: manifest)

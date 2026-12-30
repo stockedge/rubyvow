@@ -30,7 +30,7 @@
       "id": "V01",
       "title": "gem、CLI、通常 Ruby 経路、RV01",
       "kind": "milestone",
-      "state": "TODO",
+      "state": "VERIFYING",
       "priority": 1,
       "depends_on": [
         "V00"
@@ -48,7 +48,14 @@
         "source and evidence SHA-256"
       ],
       "spec_reference": "RubyVow-Agent section 7 milestone table",
-      "evidence": null
+      "evidence": {
+        "path": "work/evidence/V01.json",
+        "sha256": "3f399eb86ffb1ab84d4dd7991c8ed9cdc4739b979512862d9dec6ed27280063c",
+        "command": "ruby work/collect-evidence.rb --capture V01",
+        "exit_code": 1,
+        "expected_obligations": 4,
+        "observed_obligations": 4
+      }
     },
     {
       "id": "V02",

@@ -3,9 +3,15 @@
 require "minitest/autorun"
 require "open3"
 require "rbconfig"
+require "digest"
+require "fileutils"
+require "pathname"
+require "tmpdir"
 require_relative "../../lib/rubyvow"
 
 class T54FaultControlsTest < Minitest::Test
+  ROOT = File.expand_path("../..", __dir__)
+
   def test_f02_independent_prism_inventory_catches_deleted_early_return
     path = File.expand_path("../fixtures/t12_rails_policy/app/policies/document_policy.rb", __dir__)
     source = File.read(path)
@@ -54,6 +60,83 @@ class T54FaultControlsTest < Minitest::Test
     always_false = ->(_report) { 1 }
     assert mutation_detected.call(always_true), "always-true decision mutant survived negative control"
     assert mutation_detected.call(always_false), "always-false decision mutant survived positive control"
+  end
+
+  def test_recovery_invalidates_reverse_dependencies_then_replays_before_promotion
+    source_fixture = File.expand_path("../soundness/fixtures/identity.rbv", __dir__)
+    original = File.binread(source_fixture)
+    Dir.mktmpdir("rubyvow-t54-recovery-", File.join(ROOT, "work")) do |directory|
+      source = File.join(directory, "identity.rbv")
+      File.binwrite(source, original)
+      report = RubyVow::Core.check(source, replay_candidate: true)
+      assert_equal "SMT_VALID", report.fetch(:status), report.inspect
+      assert_equal "CANDIDATE_REPLAYED", report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
+      keys = report.fetch(:expected_keys)
+      refute_empty keys
+
+      # Model the proof dependency graph recorded by this run. Invalidation
+      # walks reverse edges so a changed base proof also stales every consumer.
+      dependency_ids = keys.each_with_index.map do |id, index|
+        { "id" => id, "dependency_ids" => index.zero? ? [] : [keys[index - 1]] }
+      end
+      graph = RubyVow::DependencyClosure.dependency_graph(dependency_ids)
+      assert_equal "VALID", graph.fetch(:status)
+      affected = RubyVow::DependencyClosure.reverse_dependency_closure(dependency_ids, [keys.first])
+      assert_equal keys.sort, affected.sort
+
+      corrupted_report = RubyVow::EvidenceChecker.stringify(report)
+      corrupted_obligation = corrupted_report.fetch("obligations").first
+      proof = corrupted_obligation.dig("evidence", "lean_source")
+      refute_nil proof
+      theorem = proof.lines.find { |line| line.include?("theorem rubyvow_post_") }
+      refute_nil theorem, "proof theorem mutation was not reached"
+      bad_line = theorem.chomp.sub(/: .* := by[^\r\n]*/, ": True := by trivial") + "\n"
+      bad_proof = proof.sub(theorem, bad_line)
+      refute_equal proof, bad_proof
+      corrupted_obligation["status"] = "PROVED"
+      corrupted_obligation.dig("evidence")["lean_source"] = bad_proof
+      corrupted_obligation["artifact_digest"] = Digest::SHA256.hexdigest(bad_proof)
+      corrupted_report.fetch("proof_ref").each do |reference|
+        reference["artifact_digest"] = corrupted_obligation.fetch("artifact_digest") if reference["obligation_id"] == corrupted_obligation.fetch("id")
+      end
+      failed_replay = RubyVow::EvidenceChecker.verify_isolated(source, corrupted_report)
+      refute failed_replay.fetch(:valid)
+      assert_includes failed_replay.fetch(:errors), "PROOF_CLAIM_MISMATCH:#{corrupted_obligation.fetch('id')}"
+      invalidated = { "run_id" => report.fetch(:run_id), "stale_keys" => affected.sort,
+        "cause" => "checker rejected a substituted theorem after artifact digest recomputation" }
+      assert_equal keys.sort, invalidated.fetch("stale_keys")
+
+      # Recovery restores the input, replays every obligation, and rechecks
+      # every generated Ruby byte. This yields a candidate only; promotion
+      # still requires a protected checker approval that this test does not mint.
+      replayed = RubyVow::EvidenceChecker.verify_isolated(source, RubyVow::EvidenceChecker.stringify(report))
+      assert replayed.fetch(:valid), replayed.inspect
+      generated = Array(report[:translation_checks]).flat_map do |check|
+        Array(check[:obligations]).filter_map do |item|
+          digest = item.dig(:evidence, :emitted_ruby_digest)
+          next unless digest
+          { "target" => check[:target], "path" => "generated/#{Digest::SHA256.hexdigest(check[:target])[0, 16]}.rb", "digest" => digest }
+        end
+      end
+      manifest = { "schema" => 1, "artifact_kind" => "release_source", "synthetic_fixture" => false,
+        "targets" => report[:target], "source_manifest" => report[:input_manifest],
+        "expected_keys" => report[:expected_keys], "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES,
+        "generated_artifacts" => generated }
+      candidate = RubyVow::DependencyClosure.replay_candidate(report: report, manifest: manifest)
+      assert_equal "CANDIDATE_REPLAYED", candidate.fetch(:status), candidate.inspect
+      assert_equal false, candidate.fetch(:promotion_eligible)
+      promotion = RubyVow::DependencyClosure.check(report: report, manifest: manifest,
+        trusted_checker_digest: nil)
+      assert_equal "UNKNOWN", promotion.fetch(:status)
+      assert_equal "REPORT_NOT_PROVED", promotion.dig(:errors, 0, :code)
+      untrusted_claim = RubyVow::EvidenceChecker.stringify(report).merge(
+        "status" => "PROVED", "complete" => true, "independent_checker" => true, "replay_result" => "PROVED")
+      approval_gate = RubyVow::DependencyClosure.check(report: untrusted_claim, manifest: manifest,
+        trusted_checker_digest: nil)
+      assert_equal "UNKNOWN", approval_gate.fetch(:status)
+      assert_equal "TRUSTED_CHECKER_APPROVAL_MISSING", approval_gate.dig(:errors, 0, :code)
+      refute File.exist?(File.join(directory, "published"))
+    end
   end
 
   def test_general_k_acceptance_soundness_is_kernel_checked_and_mutation_sensitive

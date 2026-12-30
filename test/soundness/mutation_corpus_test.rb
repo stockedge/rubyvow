@@ -292,7 +292,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
         gate = lambda do |**_arguments|
           gate_ready << true
           gate_release.pop
-          { status: "VALID", valid: true, dependency_closure: ["controlled-stage-race"], errors: [] }
+          { status: "VALID", valid: true, dependency_closure: ["controlled-stage-race"], generated_artifacts: [], errors: [] }
         end
         emit = lambda do |payload, code, _format|
           emitted << [payload, code]
@@ -319,7 +319,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
         raced_digest = Digest::SHA256.file(raced_source).hexdigest
         File.write(evidence_path, JSON.generate({ "schema" => 3, "status" => "controlled-promotion-test" }))
         File.write(manifest_path, JSON.generate({ "schema" => 1, "artifact_kind" => "release_source",
-          "source_manifest" => [{ "path" => relative, "digest" => raced_digest }] }))
+          "source_manifest" => [{ "path" => relative, "digest" => raced_digest }], "generated_artifacts" => [] }))
 
         one_winner_path = File.join(race_root, "single-winner")
         _codes, outcomes = run_race.call(relative, one_winner_path)
@@ -334,7 +334,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
         changed_relative = Pathname.new(changed_source).relative_path_from(Pathname.new(ROOT)).to_s
         changed_digest = Digest::SHA256.file(changed_source).hexdigest
         File.write(manifest_path, JSON.generate({ "schema" => 1, "artifact_kind" => "release_source",
-          "source_manifest" => [{ "path" => changed_relative, "digest" => changed_digest }] }))
+          "source_manifest" => [{ "path" => changed_relative, "digest" => changed_digest }], "generated_artifacts" => [] }))
         changed_output = File.join(race_root, "changed-output")
         _codes, changed_outcomes = run_race.call(changed_relative, changed_output,
           before_release: -> { File.write(changed_source, "module RaceInput; VALUE = 4; end\n") })
