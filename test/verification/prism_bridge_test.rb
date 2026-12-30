@@ -19,10 +19,13 @@ class PrismBridgeTest < Minitest::Test
     { path: [0], child_paths: [], ast_tag: "variable", k_tag: "variable", ir_tag: "variable", output_tag: "variable", payload: "n" },
     { path: [1], child_paths: [], ast_tag: "integer", k_tag: "integer", ir_tag: "integer", output_tag: "integer", payload: "1" }
   ].freeze
+  SOURCE_ADD = [:expr, [:binary, "+", [:var, "n"], [:int, 1]]].freeze
+  IR_ADD = [:expr, [:binary, "+", [:variable, "n"], [:integer, 1]]].freeze
 
   def test_reparses_both_artifacts_and_kernel_checks_all_node_rows
     result = RubyVow::Verification::PrismBridge.check_artifacts(
-      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: ROWS)
+      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: ROWS,
+      source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
     assert_equal 3, result.fetch(:row_count)
     assert_equal false, result.fetch(:promotion_eligible)
@@ -32,7 +35,7 @@ class PrismBridgeTest < Minitest::Test
     target = { class_name: "Account", method_name: "add", singleton: true, parameters: ["n"] }
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: target,
-      translation_node_certificate: ROWS)
+      translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
     assert_equal Digest::SHA256.hexdigest(SOURCE), result.fetch(:source_ruby_digest)
     assert_equal Digest::SHA256.hexdigest(SOURCE), result.fetch(:emitted_ruby_digest)
@@ -40,7 +43,7 @@ class PrismBridgeTest < Minitest::Test
     wrong_signature = target.merge(parameters: ["other"])
     rejected = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: wrong_signature,
-      translation_node_certificate: ROWS)
+      translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", rejected.fetch(:status)
     assert_equal "PRISM_TARGET_SIGNATURE_MISMATCH", rejected.dig(:errors, 0, :code)
   end
@@ -49,15 +52,35 @@ class PrismBridgeTest < Minitest::Test
     changed_payload = Marshal.load(Marshal.dump(ROWS))
     changed_payload[2][:payload] = "2"
     payload_result = RubyVow::Verification::PrismBridge.check_artifacts(
-      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: changed_payload)
+      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: changed_payload,
+      source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", payload_result.fetch(:status)
     assert_equal "PRISM_NODE_CERTIFICATE_MISMATCH", payload_result.dig(:errors, 0, :code)
 
     wrong_tag = Marshal.load(Marshal.dump(ROWS))
     wrong_tag[0][:output_tag] = "subtract"
     tag_result = RubyVow::Verification::PrismBridge.check_artifacts(
-      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: wrong_tag)
+      source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: wrong_tag,
+      source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", tag_result.fetch(:status)
+  end
+
+  def test_substituted_k_or_ir_tree_is_rejected_even_when_rows_match
+    wrong_k = [:expr, [:binary, "-", [:var, "n"], [:int, 1]]]
+    k_result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: {
+        class_name: "Account", method_name: "add", singleton: true, parameters: ["n"]
+      }, translation_node_certificate: ROWS, source_k_tree: wrong_k, reparsed_ir_tree: IR_ADD)
+    assert_equal "REJECTED", k_result.fetch(:status), k_result.inspect
+    assert_equal "LEAN_BRIDGE_REJECTED", k_result.dig(:errors, 0, :code)
+
+    wrong_ir = [:expr, [:binary, "-", [:variable, "n"], [:integer, 1]]]
+    ir_result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: {
+        class_name: "Account", method_name: "add", singleton: true, parameters: ["n"]
+      }, translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: wrong_ir)
+    assert_equal "REJECTED", ir_result.fetch(:status), ir_result.inspect
+    assert_equal "LEAN_BRIDGE_REJECTED", ir_result.dig(:errors, 0, :code)
   end
 
   def test_missing_parent_child_or_duplicate_path_is_rejected
@@ -95,7 +118,31 @@ class PrismBridgeTest < Minitest::Test
       RubyVow::Verification::PrismBridge.selected_body(source, target))
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: source, emitted_ruby: output, emitted_target: target,
-      translation_node_certificate: rows)
+      translation_node_certificate: rows,
+      source_k_tree: [:expr, [:binary, "+", [:var, "x"], [:int, 1]]],
+      reparsed_ir_tree: [:expr, [:binary, "+", [:variable, "x"], [:integer, 1]]])
+    assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_nonterminal_local_binding_is_bound_to_the_checked_k_and_ir_trees
+    source = <<~RUBY
+      class BindingCase
+        def self.run(x)
+          amount = x + 1
+          amount * 2
+        end
+      end
+    RUBY
+    report = RubyVow::Verification::KCorrespondence.new.check(source, target: "BindingCase.run")
+    assert_equal "CONDITIONAL", report.fetch(:status), report.inspect
+    evidence = report.dig(:obligations, 0, :evidence)
+    rows = evidence.fetch(:translation_node_certificate)
+    assert_includes rows.map { |row| row.fetch("k_tag") }, "bind"
+    result = RubyVow::Verification::PrismBridge.check_artifacts(
+      source_ruby: evidence.fetch(:translation_source_ruby),
+      emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: evidence.fetch(:emitted_target),
+      translation_node_certificate: rows, source_k_tree: evidence.fetch(:source_k_tree),
+      reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree))
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 
@@ -126,7 +173,9 @@ class PrismBridgeTest < Minitest::Test
       RubyVow::Verification::PrismBridge.selected_body(source, target))
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: source, emitted_ruby: output, emitted_target: target,
-      translation_node_certificate: rows)
+      translation_node_certificate: rows,
+      source_k_tree: [:ite, [:binary, ">", [:var, "x"], [:int, 0]], [:expr, [:var, "x"]], [:expr, [:int, 0]]],
+      reparsed_ir_tree: [:ite, [:binary, ">", [:variable, "x"], [:integer, 0]], [:expr, [:variable, "x"]], [:expr, [:integer, 0]]])
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 
@@ -148,7 +197,8 @@ class PrismBridgeTest < Minitest::Test
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: evidence.fetch(:translation_source_ruby),
       emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
-      translation_node_certificate: evidence.fetch(:translation_node_certificate))
+      translation_node_certificate: evidence.fetch(:translation_node_certificate),
+      source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree))
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 
@@ -165,7 +215,9 @@ class PrismBridgeTest < Minitest::Test
       RubyVow::Verification::PrismBridge.selected_body(source, target), declared_exceptions: ["DeclaredError"])
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: source, emitted_ruby: source, emitted_target: target,
-      translation_node_certificate: rows, declared_exceptions: ["DeclaredError"])
+      translation_node_certificate: rows, declared_exceptions: ["DeclaredError"],
+      source_k_tree: [:expr, [:raise, "DeclaredError"]],
+      reparsed_ir_tree: [:expr, [:raise, "DeclaredError"]])
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 
@@ -187,7 +239,8 @@ class PrismBridgeTest < Minitest::Test
     rows = RubyVow::Verification::PrismBridge.rows_for(selected, record_declarations: declarations)
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: evidence.fetch(:translation_source_ruby), emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
-      translation_node_certificate: rows, record_declarations: declarations)
+      translation_node_certificate: rows, record_declarations: declarations,
+      source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree))
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 
@@ -208,7 +261,9 @@ class PrismBridgeTest < Minitest::Test
     result = RubyVow::Verification::PrismBridge.check_artifacts(
       source_ruby: source, emitted_ruby: source, emitted_target: target,
       translation_node_certificate: rows, record_declarations: declarations,
-      parameter_types: { "point" => "Point" })
+      parameter_types: { "point" => "Point" },
+      source_k_tree: [:expr, [:field, "right", 1, [:var, "point"]]],
+      reparsed_ir_tree: [:expr, [:field, "right", 1, [:variable, "point"]]])
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
   end
 end

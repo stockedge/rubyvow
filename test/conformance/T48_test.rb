@@ -125,7 +125,8 @@ class T48DependencyClosureTest < Minitest::Test
       'translation_node_certificate' => [{ 'path' => [], 'child_paths' => [], 'ast_tag' => 'nil', 'k_tag' => 'nil', 'ir_tag' => 'nil', 'output_tag' => 'nil', 'payload' => 'nil' }],
       'translation_node_certificate_digest' => 'd' * 64, 'translation_source_ruby_digest' => 's' * 64,
       'emitted_ruby_digest' => 'e' * 64, 'record_declarations' => { 'Point' => %w[left right] },
-      'declared_exceptions' => ['RejectionError'], 'parameter_types' => { 'point' => 'Point' }
+      'declared_exceptions' => ['RejectionError'], 'parameter_types' => { 'point' => 'Point' },
+      'source_k_tree' => [:expr, [:nil]], 'reparsed_ir_tree' => [:expr, [:nil]]
     }
     check = { 'target' => 'Rule.apply', 'obligations' => [{ 'evidence' => evidence }] }
     seen = nil
@@ -147,6 +148,8 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal evidence['parameter_types'], seen[:parameter_types]
     assert_equal evidence['emitted_target'], seen[:emitted_target]
     assert_equal evidence['translation_node_certificate'], seen[:translation_node_certificate]
+    assert_equal evidence['source_k_tree'], seen[:source_k_tree]
+    assert_equal evidence['reparsed_ir_tree'], seen[:reparsed_ir_tree]
   end
 
   def test_only_independently_proved_and_nonsynthetic_reports_can_reach_replay

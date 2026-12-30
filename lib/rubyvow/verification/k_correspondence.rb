@@ -166,6 +166,7 @@ module RubyVow
                          evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true,
                                      used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {},
                                      source_term: source_term, ir_term: target_term,
+                                     source_k_tree: source_tree,
                                      translation_source_ruby: augmented_source,
                                      translation_source_ruby_digest: Digest::SHA256.hexdigest(augmented_source),
                                      translation_node_certificate: node_rows,

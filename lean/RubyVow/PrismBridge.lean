@@ -195,11 +195,15 @@ def flatten (expression : BridgeExpr) : List NodeRow := flattenAt [] expression
 structure TranslationCertificate where
   source : BridgeExpr
   output : BridgeExpr
+  sourceK : _root_.KExpr
+  outputIR : _root_.IRExpr
   rows : List NodeRow
 deriving Repr, DecidableEq
 
 def certificateValid (certificate : TranslationCertificate) : Prop :=
   certificate.source = certificate.output ∧
+  toK certificate.source = certificate.sourceK ∧
+  _root_.lower (toK certificate.output) = certificate.outputIR ∧
   certificate.rows = flatten certificate.source ∧
   certificate.rows = flatten certificate.output ∧
   certificate.rows ≠ []
@@ -207,11 +211,16 @@ def certificateValid (certificate : TranslationCertificate) : Prop :=
 theorem translation_certificate_sound (certificate : TranslationCertificate)
     (hvalid : certificateValid certificate) (functions : _root_.StaticCall)
     (environment : _root_.Environment) :
-    _root_.evalK functions environment (toK certificate.source) =
-      _root_.evalRuby functions environment
-        (_root_.eraseIR (_root_.lower (toK certificate.output))) := by
+    _root_.evalK functions environment certificate.sourceK =
+      _root_.evalIR functions environment certificate.outputIR ∧
+    _root_.evalIR functions environment certificate.outputIR =
+      _root_.evalRuby functions environment (_root_.eraseIR certificate.outputIR) := by
   have same : certificate.source = certificate.output := hvalid.1
-  rw [same]
-  rw [_root_.eval_preserved, _root_.erased_preserved]
+  have sourceK : toK certificate.source = certificate.sourceK := hvalid.2.1
+  have outputIR : _root_.lower (toK certificate.output) = certificate.outputIR := hvalid.2.2.1
+  constructor
+  · rw [← sourceK, ← outputIR, same]
+    exact _root_.eval_preserved functions environment (toK certificate.output)
+  · exact _root_.erased_preserved functions environment certificate.outputIR
 
 end RubyVow.PrismBridge

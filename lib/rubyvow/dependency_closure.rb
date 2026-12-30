@@ -355,7 +355,8 @@ module RubyVow
             emitted_target: target, translation_node_certificate: rows,
             record_declarations: evidence['record_declarations'] || {},
             declared_exceptions: evidence['declared_exceptions'] || [],
-            parameter_types: evidence['parameter_types'] || {})
+            parameter_types: evidence['parameter_types'] || {},
+            source_k_tree: evidence['source_k_tree'], reparsed_ir_tree: evidence['reparsed_ir_tree'])
           raise TypeError, 'PrismBridge returned a non-object result' unless result.is_a?(Hash)
         rescue StandardError => error
           next bridge_unavailable(check['target'], 'K_BRIDGE_UNAVAILABLE', "independent bridge could not run: #{error.class}: #{error.message}")

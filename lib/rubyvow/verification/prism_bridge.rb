@@ -27,10 +27,11 @@ module RubyVow
       DIGEST = /\A[0-9a-f]{64}\z/.freeze
       module_function
 
-      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
+      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
+        return rejected('K_IR_DERIVATION_MISSING', 'exact source K tree and reparsed IR tree are required') unless source_k_tree && reparsed_ir_tree
         source_tree = selected_body(source_ruby, target)
         output_tree = selected_body(generated_ruby, target)
         if target.is_a?(Hash)
@@ -48,7 +49,7 @@ module RubyVow
         return rejected('PRISM_NODE_TREE_MISMATCH', 'independently reparsed source and generated Ruby node trees differ') unless source_rows == output_rows
         normalized = normalize_rows(rows)
         return rejected('PRISM_NODE_CERTIFICATE_MISMATCH', 'producer node certificate differs from independently reparsed Prism nodes') unless normalized == source_rows
-        check_trees(source_view, output_view, normalized,
+        check_trees(source_view, output_view, normalized, source_k_tree: source_k_tree, reparsed_ir_tree: reparsed_ir_tree,
           source_ruby: source_ruby, generated_ruby: generated_ruby, timeout_seconds: timeout_seconds)
       rescue ArgumentError, KeyError, TypeError => error
         rejected('PRISM_NODE_CERTIFICATE_INVALID', error.message)
@@ -62,19 +63,18 @@ module RubyVow
       # rows cannot stand in for Prism-derived observations.
       def check_rows(rows, timeout_seconds: 90)
         normalized = normalize_rows(rows)
-        expression = expression_from_rows(normalized)
-        check_trees(expression, expression, normalized, timeout_seconds: timeout_seconds)
+        rejected('K_IR_DERIVATION_MISSING', 'rows alone cannot establish the source K and output IR derivations')
       rescue ArgumentError, KeyError, TypeError => error
         rejected('PRISM_NODE_CERTIFICATE_INVALID', error.message)
       end
 
-      def check_trees(source_view, output_view, normalized, source_ruby: nil, generated_ruby: nil, timeout_seconds: 90)
+      def check_trees(source_view, output_view, normalized, source_k_tree:, reparsed_ir_tree:, source_ruby: nil, generated_ruby: nil, timeout_seconds: 90)
         root = File.expand_path('../../..', __dir__)
         semantics_path = File.join(root, 'lean', 'RubyVow', 'KSemantics.lean')
         bridge_path = File.join(root, 'lean', 'RubyVow', 'PrismBridge.lean')
         semantics = File.read(semantics_path, encoding: 'UTF-8')
         bridge = File.read(bridge_path, encoding: 'UTF-8').sub(/^import RubyVow\.KSemantics\s*/, '')
-        source = [semantics, bridge, emitted_certificate(source_view, output_view, normalized)].join("\n")
+        source = [semantics, bridge, emitted_certificate(source_view, output_view, source_k_tree, reparsed_ir_tree, normalized)].join("\n")
         lean = Lean.new.check(source, timeout_seconds: timeout_seconds)
         return { status: 'KERNEL_CHECKED', valid: true, promotion_eligible: false,
           candidate_only: true, row_count: normalized.length,
@@ -143,16 +143,19 @@ module RubyVow
         "(#{expression})"
       end
 
-      def emitted_certificate(source_view, output_view, rows)
+      def emitted_certificate(source_view, output_view, source_k_tree, reparsed_ir_tree, rows)
         source_expr = lean_expr(source_view)
         output_expr = lean_expr(output_view)
+        k_expr = lean_k_control(source_k_tree)
+        ir_expr = lean_ir_control(reparsed_ir_tree)
         lean_rows = rows.map do |row|
           "{ path := #{lean_nat_list(row['path'])}, childPaths := [#{row['child_paths'].map { |path| lean_nat_list(path) }.join(', ')}], astTag := .#{lean_tag(row['ast_tag'])}, kTag := .#{lean_tag(row['k_tag'])}, irTag := .#{lean_tag(row['ir_tag'])}, outputTag := .#{lean_tag(row['output_tag'])}, payload := #{lean_string(row['payload'])} }"
         end.join(', ')
         <<~LEAN
           open RubyVow.PrismBridge
           def prismCertificate : TranslationCertificate := {
-            source := #{source_expr}, output := #{output_expr}, rows := [#{lean_rows}]
+            source := #{source_expr}, output := #{output_expr}, sourceK := #{k_expr},
+            outputIR := #{ir_expr}, rows := [#{lean_rows}]
           }
           theorem prismCertificate_valid : certificateValid prismCertificate := by
             unfold certificateValid
@@ -162,12 +165,114 @@ module RubyVow
             · rfl
             constructor
             · rfl
+            constructor
+            · rfl
+            constructor
+            · rfl
             · simp [prismCertificate]
           theorem prismCertificate_sound (functions : StaticCall) (environment : Environment) :
-            evalK functions environment (toK prismCertificate.source) =
-              evalRuby functions environment (eraseIR (lower (toK prismCertificate.output))) :=
+            evalK functions environment prismCertificate.sourceK =
+              evalIR functions environment prismCertificate.outputIR ∧
+            evalIR functions environment prismCertificate.outputIR =
+              evalRuby functions environment (eraseIR prismCertificate.outputIR) :=
             translation_certificate_sound prismCertificate prismCertificate_valid functions environment
         LEAN
+      end
+
+      def lean_k_control(tree)
+        raise ArgumentError, 'source K control tree must be a nonempty array' unless tree.is_a?(Array) && !tree.empty?
+        case tree[0].to_s
+        when 'expr' then lean_k_expr(tree.fetch(1))
+        when 'let' then "KExpr.bind #{lean_string(tree.fetch(1).to_s)} (#{lean_k_expr(tree.fetch(2))}) (#{lean_k_control(tree.fetch(3))})"
+        when 'ite' then "KExpr.branch (#{lean_k_expr(tree.fetch(1))}) (#{lean_k_control(tree.fetch(2))}) (#{lean_k_control(tree.fetch(3))})"
+        else raise ArgumentError, "unsupported K control constructor #{tree[0].inspect}"
+        end
+      end
+
+      def lean_ir_control(tree)
+        raise ArgumentError, 'reparsed IR control tree must be a nonempty array' unless tree.is_a?(Array) && !tree.empty?
+        case tree[0].to_s
+        when 'expr' then lean_ir_expr(tree.fetch(1))
+        when 'let' then "IRExpr.bind #{lean_string(tree.fetch(1).to_s)} (#{lean_ir_expr(tree.fetch(2))}) (#{lean_ir_control(tree.fetch(3))})"
+        when 'ite' then "IRExpr.branch (#{lean_ir_expr(tree.fetch(1))}) (#{lean_ir_control(tree.fetch(2))}) (#{lean_ir_control(tree.fetch(3))})"
+        else raise ArgumentError, "unsupported IR control constructor #{tree[0].inspect}"
+        end
+      end
+
+      def lean_k_expr(tree)
+        raise ArgumentError, 'source K expression tree must be a nonempty array' unless tree.is_a?(Array) && !tree.empty?
+        case tree[0].to_s
+        when 'int' then "KExpr.integer (#{Integer(tree.fetch(1))})"
+        when 'bool' then "KExpr.boolean #{!!tree.fetch(1)}"
+        when 'nil' then 'KExpr.nil'
+        when 'var' then "KExpr.variable #{lean_string(tree.fetch(1).to_s)}"
+        when 'pair' then "KExpr.pair (#{lean_k_expr(tree.fetch(1))}) (#{lean_k_expr(tree.fetch(2))})"
+        when 'record' then lean_k_expr(encode_record_tree(tree.fetch(3)))
+        when 'inline' then "KExpr.bind #{lean_string(tree.fetch(1).to_s)} (#{lean_k_expr(tree.fetch(2))}) (#{lean_k_expr(tree.fetch(3))})"
+        when 'branch' then "KExpr.branch (#{lean_k_expr(tree.fetch(1))}) (#{lean_k_expr(tree.fetch(2))}) (#{lean_k_expr(tree.fetch(3))})"
+        when 'first' then "KExpr.first (#{lean_k_expr(tree.fetch(1))})"
+        when 'second' then "KExpr.second (#{lean_k_expr(tree.fetch(1))})"
+        when 'field' then lean_k_expr(record_projection_tree(tree.fetch(3), Integer(tree.fetch(2))))
+        when 'call' then "KExpr.call #{lean_string(tree.fetch(1).to_s)} (#{lean_k_expr(tree.fetch(2))})"
+        when 'raise' then "KExpr.raise #{lean_string(tree.fetch(1).to_s)}"
+        when 'unary' then "KExpr.#{unary_constructor(tree.fetch(1))} (#{lean_k_expr(tree.fetch(2))})"
+        when 'binary' then "KExpr.#{binary_constructor(tree.fetch(1))} (#{lean_k_expr(tree.fetch(2))}) (#{lean_k_expr(tree.fetch(3))})"
+        else raise ArgumentError, "unsupported K expression constructor #{tree[0].inspect}"
+        end
+      end
+
+      def lean_ir_expr(tree)
+        raise ArgumentError, 'reparsed IR expression tree must be a nonempty array' unless tree.is_a?(Array) && !tree.empty?
+        tag = tree[0].to_s
+        case tag
+        when 'integer' then "IRExpr.integer (#{Integer(tree.fetch(1))})"
+        when 'boolean' then "IRExpr.boolean #{!!tree.fetch(1)}"
+        when 'nil' then 'IRExpr.nil'
+        when 'variable'
+          name = tree.fetch(1).to_s
+          %w[true false].include?(name) ? "IRExpr.boolean #{name}" : "IRExpr.variable #{lean_string(name)}"
+        when 'pair' then "IRExpr.pair (#{lean_ir_expr(tree.fetch(1))}) (#{lean_ir_expr(tree.fetch(2))})"
+        when 'record' then lean_ir_expr(encode_record_tree(tree.fetch(3)))
+        when 'inline' then "IRExpr.bind #{lean_string(tree.fetch(1).to_s)} (#{lean_ir_expr(tree.fetch(2))}) (#{lean_ir_expr(tree.fetch(3))})"
+        when 'branch' then "IRExpr.branch (#{lean_ir_expr(tree.fetch(1))}) (#{lean_ir_expr(tree.fetch(2))}) (#{lean_ir_expr(tree.fetch(3))})"
+        when 'first' then "IRExpr.first (#{lean_ir_expr(tree.fetch(1))})"
+        when 'second' then "IRExpr.second (#{lean_ir_expr(tree.fetch(1))})"
+        when 'field' then lean_ir_expr(record_projection_tree(tree.fetch(3), Integer(tree.fetch(2))))
+        when 'call' then "IRExpr.call #{lean_string(tree.fetch(1).to_s)} (#{lean_ir_expr(tree.fetch(2))})"
+        when 'raise' then "IRExpr.raise #{lean_string(tree.fetch(1).to_s)}"
+        when 'unary' then "IRExpr.#{unary_constructor(tree.fetch(1))} (#{lean_ir_expr(tree.fetch(2))})"
+        when 'binary' then "IRExpr.#{binary_constructor(tree.fetch(1))} (#{lean_ir_expr(tree.fetch(2))}) (#{lean_ir_expr(tree.fetch(3))})"
+        when 'andThen' then "IRExpr.andThen (#{lean_ir_expr(tree.fetch(1))}) (#{lean_ir_expr(tree.fetch(2))})"
+        when 'orElse' then "IRExpr.orElse (#{lean_ir_expr(tree.fetch(1))}) (#{lean_ir_expr(tree.fetch(2))})"
+        else raise ArgumentError, "unsupported IR expression constructor #{tag.inspect}"
+        end
+      end
+
+      def encode_record_tree(values)
+        raise ArgumentError, 'record constructor has no fields' unless values.is_a?(Array) && !values.empty?
+        return [:pair, values.first, [:nil]] if values.length == 1
+        [:pair, values.first, encode_record_tree(values.drop(1))]
+      end
+
+      def record_projection_tree(record, index)
+        raise ArgumentError, 'record projection index must be nonnegative' unless index >= 0
+        selected = record
+        index.times { selected = [:second, selected] }
+        [:first, selected]
+      end
+
+      def unary_constructor(operator)
+        { '!' => 'not', '-' => 'negate' }.fetch(operator.to_s) do
+          raise ArgumentError, "unsupported unary operator #{operator.inspect}"
+        end
+      end
+
+      def binary_constructor(operator)
+        { '+' => 'add', '-' => 'subtract', '*' => 'multiply', '==' => 'equal', '!=' => 'notEqual',
+          '<' => 'less', '<=' => 'lessEqual', '>' => 'greater', '>=' => 'greaterEqual',
+          '&&' => 'andThen', '||' => 'orElse' }.fetch(operator.to_s) do
+          raise ArgumentError, "unsupported binary operator #{operator.inspect}"
+        end
       end
 
       def normalize_rows(rows)
