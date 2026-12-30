@@ -2,6 +2,7 @@
 
 require "json"
 require "digest"
+require "openssl"
 require "prism"
 require_relative "../../lib/rubyvow/verification/lean"
 
@@ -12,6 +13,55 @@ require_relative "../../lib/rubyvow/verification/lean"
 module T40RepairedPolicyProof
   CONTRACT = "same_tenant && (admin || owner)".freeze
   BOOL_NAMES = %w[same_tenant admin owner].freeze
+
+  # This intake exists only in the T40 test harness. Its ephemeral key and
+  # scope cannot authorize a production contract or a release.
+  def issue_test_only_contract_approval(source_path:, fixture_path:)
+    source_digest = Digest::SHA256.file(source_path).hexdigest
+    fixture_digest = Digest::SHA256.file(fixture_path).hexdigest
+    key = OpenSSL::PKey.generate_key("ED25519")
+    payload = {
+      "schema" => 1,
+      "status" => "APPROVED",
+      "approval_id" => "t40-test-only-#{source_digest[0, 12]}",
+      "scope" => "t40_test_only_contract_fixture",
+      "production_approval" => false,
+      "source_sha256" => source_digest,
+      "fixture_sha256" => fixture_digest
+    }
+    signature = key.sign(nil, JSON.generate(payload.sort.to_h))
+    approval = payload.merge("signature" => [signature].pack("m0"))
+    public_key = OpenSSL::PKey.read(key.public_to_pem)
+    verified = verify_test_only_contract_approval(approval, public_key,
+      source_sha256: source_digest, fixture_sha256: fixture_digest)
+    {
+      "status" => verified ? "TEST_ONLY_APPROVED" : "REJECTED",
+      "scope" => payload.fetch("scope"), "production_approval" => false,
+      "source_sha256" => source_digest, "fixture_sha256" => fixture_digest,
+      "negative_controls" => {
+        "changed_source" => !verify_test_only_contract_approval(approval, public_key,
+          source_sha256: "0" * 64, fixture_sha256: fixture_digest),
+        "changed_fixture" => !verify_test_only_contract_approval(approval, public_key,
+          source_sha256: source_digest, fixture_sha256: "0" * 64),
+        "changed_signature" => !verify_test_only_contract_approval(approval.merge("signature" => ["x" * 64].pack("m0")), public_key,
+          source_sha256: source_digest, fixture_sha256: fixture_digest),
+        "production_scope" => !verify_test_only_contract_approval(approval.merge("scope" => "release_source"), public_key,
+          source_sha256: source_digest, fixture_sha256: fixture_digest)
+      }
+    }
+  end
+
+  def verify_test_only_contract_approval(approval, public_key, source_sha256:, fixture_sha256:)
+    return false unless approval.is_a?(Hash) && public_key.oid == "ED25519"
+    return false unless approval["schema"] == 1 && approval["status"] == "APPROVED"
+    return false unless approval["scope"] == "t40_test_only_contract_fixture" && approval["production_approval"] == false
+    return false unless approval["source_sha256"] == source_sha256 && approval["fixture_sha256"] == fixture_sha256
+    signature = approval.fetch("signature").unpack1("m0")
+    signed = approval.reject { |name, _| name == "signature" }
+    public_key.verify(nil, signature, JSON.generate(signed.sort.to_h))
+  rescue KeyError, ArgumentError, OpenSSL::PKey::PKeyError
+    false
+  end
 
   def prove_repaired_policy_source(source_path:, fixture_path:)
     source = File.binread(source_path).force_encoding(Encoding::UTF_8)

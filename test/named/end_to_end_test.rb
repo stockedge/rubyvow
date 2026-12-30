@@ -8,9 +8,11 @@ require "rbconfig"
 require "digest"
 require "fileutils"
 require "securerandom"
+require "openssl"
 require "stringio"
 require_relative "../support/installed_rubyvow"
 require_relative "../support/t40_repaired_policy_proof"
+require_relative "../../lib/rubyvow/dependency_closure"
 
 class EndToEndInstalledGemTest < Minitest::Test
   include InstalledRubyVow
@@ -87,6 +89,11 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert repaired_policy_proof.fetch("lean_checked")
         assert repaired_policy_proof.dig("admin_first_mutation", "lean_refutation_checked")
         assert_equal "NOT_PROVIDED", repaired_policy_proof.fetch("external_approval")
+        contract_approval = issue_test_only_contract_approval(source_path: repaired_policy_path,
+          fixture_path: fixture_path)
+        assert_equal "TEST_ONLY_APPROVED", contract_approval.fetch("status")
+        assert_equal false, contract_approval.fetch("production_approval")
+        assert contract_approval.fetch("negative_controls").values.all?, contract_approval.inspect
         repair_child = verify_repaired_policy(gem_root, repaired_policy_path, fixture_path,
           repair.fetch("candidate_expression"))
         assert_equal "TESTED", repair_child.fetch("status"), repair_child.inspect
@@ -264,6 +271,15 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal "TESTED", task_evidence.fetch("replay_status")
         assert_equal "REFUTED", task_evidence.fetch("tamper_status")
         assert_equal "UNKNOWN", task_evidence.fetch("changed_program_status")
+        assert_equal "REFUTED", task_evidence.fetch("extra_event_status")
+        verified_build = run_test_only_verified_build(gem_root)
+        assert_equal "VERIFIED_BUILD_STAGED", verified_build.fetch("status"), verified_build.inspect
+        assert_equal false, verified_build.fetch("production_approval")
+        assert_equal false, verified_build.fetch("release_promotion")
+        assert_equal "TEST_ONLY_APPROVED", verified_build.fetch("approval_scope")
+        assert verified_build.fetch("artifact_mappings").all? { |mapping| mapping.fetch("digest_matches") }, verified_build.inspect
+        assert verified_build.fetch("ordinary_ruby_exclusion").fetch("excluded")
+        assert verified_build.fetch("ordinary_ruby_exclusion").fetch("did_not_execute")
 
         # Compose the exact Rails/Rack policy, persisted order/Quint, and
         # PostgreSQL concurrency suites only when their locked tools are
@@ -319,7 +335,9 @@ class EndToEndInstalledGemTest < Minitest::Test
             "initial_tree_digest" => initial_gem_tree_digest,
             "installed_tree_digest" => installed_gem_tree_digest(gem_root) },
           "scenarios" => {
-            "A_permission" => { "status" => "TESTED", "proof_status" => repaired_policy_proof.fetch("status"),
+            "A_permission" => { "status" => (policy.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
+              "finite_semantics_status" => "TESTED", "test_only_contract_approval" => contract_approval,
+              "proof_status" => repaired_policy_proof.fetch("status"),
               "proof_scope" => repaired_policy_proof.fetch("scope"),
               "approval_status" => repair.fetch("approved") ? "APPROVED" : "NOT_APPROVED",
               "truth_table_rows" => truth_table.length,
@@ -327,7 +345,7 @@ class EndToEndInstalledGemTest < Minitest::Test
               "repair" => repair, "repair_child" => repair_child, "repair_output" => repair_output,
               "repair_error" => repair_error, "repair_exit" => repair_process.exitstatus,
               "source_bound_finite_bool_proof" => repaired_policy_proof,
-              "child" => policy, "gaps" => ["no trusted external or human approval was supplied",
+              "child" => policy, "gaps" => ["no production or human approval was supplied",
                 "proof scope excludes Rails authorization lifecycle and production deployment"] },
             "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
               "two_order_schedule" => two_order_schedule, "quint_rails_child" => orders,
@@ -346,14 +364,22 @@ class EndToEndInstalledGemTest < Minitest::Test
                 { "phase" => "second-installed-gem-policy-replay", "evidence" => second_environment_replay.fetch("repair_replay") },
                 { "phase" => "removed-gem", "evidence" => policy_output.lines.find { |line| line.include?("GEM_REMOVED=") }.to_s.strip }
               ] },
-            "D_tasks_replay" => task_evidence.merge("build_output" => build_output, "build_error" => build_error,
+            "D_tasks_replay" => task_evidence.merge("status" => (task_evidence.fetch("task_status") == "TESTED" &&
+                task_evidence.fetch("replay_process_status") == "TESTED" && verified_build.fetch("status") == "VERIFIED_BUILD_STAGED" ? "TESTED" : "PARTIAL"),
+              "verified_build" => verified_build, "build_output" => build_output, "build_error" => build_error,
               "build_exit" => build_exit, "build_status" => JSON.parse(build_output).fetch("status"),
               "approval_rejection" => approval_rejection, "approval_rejection_output" => diff_output,
               "approval_preview_output" => preview_output, "approval_preview_error" => preview_error,
               "approval_preview_exit" => preview_process.exitstatus,
               "approval_rejection_error" => diff_error, "approval_rejection_exit" => diff_process.exitstatus)
           },
-          "gaps" => ["permission repair proof is limited to its declared finite Boolean semantics; trusted external approval is not provided",
+          "required_child_results" => { "A_permission" => policy.fetch("status"),
+            "B_orders" => orders.fetch("status"), "B_concurrency" => concurrency.fetch("status"),
+            "C_install_remove" => (policy.fetch("status") == "TESTED" && update_invalidation.fetch("status") == "INVALIDATED" ? "TESTED" : "PARTIAL"),
+            "D_tasks_replay" => (task_evidence.fetch("replay_process_status") == "TESTED" && verified_build.fetch("status") == "VERIFIED_BUILD_STAGED" ? "TESTED" : "PARTIAL") },
+          "all_required_child_results_tested" => [policy, orders, concurrency].all? { |item| item.fetch("status") == "TESTED" } &&
+            task_evidence.fetch("replay_process_status") == "TESTED" && verified_build.fetch("status") == "VERIFIED_BUILD_STAGED",
+          "gaps" => ["permission repair proof is limited to its declared finite Boolean semantics; no production approval is provided",
             ("RV20 Quint/Rails unavailable: #{orders.fetch('missing').join(', ')}" unless orders.fetch("executed")),
             ("RV22 PostgreSQL concurrency unavailable: #{concurrency.fetch('missing').join(', ')}" unless concurrency.fetch("executed")),
             ("second installed-gem replay incomplete" unless second_environment_replay.fetch("verified")),
@@ -367,6 +393,7 @@ class EndToEndInstalledGemTest < Minitest::Test
             { "test" => "installed-gem-check", "output" => ordinary_check_output, "error" => ordinary_check_error, "exit_code" => ordinary_check_exit },
             { "test" => "second-installed-gem-policy-replay", "evidence" => second_environment_replay },
             { "test" => "installed-gem-build-verified-rejection", "output" => build_output, "error" => build_error, "exit_code" => build_exit },
+            { "test" => "installed-gem-build-verified-test-only-approval", "evidence" => verified_build },
             { "test" => "installed-gem-approval-rejection", "output" => diff_output, "error" => diff_error, "exit_code" => diff_process.exitstatus },
             { "test" => "installed-gem-semantic-repair", "output" => repair_output, "error" => repair_error, "exit_code" => repair_process.exitstatus },
             { "test" => "repair-policy-independent-child", "output" => repair_child.fetch("stdout"), "error" => repair_child.fetch("stderr") },
@@ -397,6 +424,94 @@ class EndToEndInstalledGemTest < Minitest::Test
       end
     RBV
     path
+  end
+
+  def run_test_only_verified_build(gem_root)
+    source_root = File.join(gem_root, "work")
+    FileUtils.mkdir_p(source_root)
+    source_path = File.join(source_root, "t40_verified_withdraw.rbv")
+    fixture_source = File.expand_path("../../examples/verified_withdraw.rbv", __dir__)
+    File.binwrite(source_path, File.binread(fixture_source))
+    report_stdout, report_stderr, report_process = Open3.capture3(RbConfig.ruby,
+      "-I", File.join(gem_root, "lib"), File.join(gem_root, "exe", "rubyvow"),
+      "proof-report", source_path, "--format", "json", chdir: gem_root)
+    raise "installed-gem proof-report failed: #{report_stderr}\n#{report_stdout}" unless report_process.success?
+    report = JSON.parse(report_stdout)
+    raise "installed-gem FullK report was not PROVED" unless report.fetch("status") == "PROVED" &&
+      report.fetch("translation_checks").all? { |item| item["status"] == "PROVED" && item["bridge_status"] == "KERNEL_CHECKED" }
+
+    generated = report.fetch("translation_checks").flat_map do |check|
+      check.fetch("obligations").map do |obligation|
+        evidence = obligation.fetch("evidence")
+        { "target" => check.fetch("target"),
+          "path" => "generated/#{Digest::SHA256.hexdigest(check.fetch('target'))[0, 16]}.rb",
+          "digest" => evidence.fetch("emitted_ruby_digest") }
+      end
+    end
+    manifest = { "schema" => 1, "artifact_kind" => "release_source", "synthetic_fixture" => false,
+      "targets" => report.fetch("target"), "source_manifest" => report.fetch("input_manifest"),
+      "expected_keys" => report.fetch("expected_keys"), "generated_artifacts" => generated,
+      "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES }
+    # This file is deliberately outside the release source manifest. Its
+    # absence from the staged tree is part of the ordinary-Ruby boundary test.
+    ordinary_root = Dir.mktmpdir("rubyvow-t40-ordinary-ruby-")
+    ordinary_path = File.join(ordinary_root, "ordinary.rb")
+    File.write(ordinary_path, "File.write('ordinary-ruby-ran', 'bad')\n")
+
+    key = OpenSSL::PKey.generate_key("ED25519")
+    approval = {
+      "schema" => 1, "status" => "APPROVED", "approval_id" => "t40-isolated-test-key",
+      "issuer" => "isolated T40 test only", "issued_at" => "test-only", "scope" => "release_source",
+      "checker_digest" => report.fetch("checker_digest"),
+      "checker_manifest_digest" => RubyVow::DependencyClosure.checker_manifest_digest_for(gem_root),
+      "environment_digest" => report.fetch("environment_digest"), "targets" => report.fetch("target"),
+      "policy_digest" => report.fetch("policy_digest"), "goal_digest" => report.fetch("goal_digest"),
+      "expected_keys" => report.fetch("expected_keys"), "source_manifest" => report.fetch("input_manifest"),
+      "test_only" => true
+    }
+    signature = [key.sign(nil, RubyVow::DependencyClosure.canonical_json(approval))].pack("m0")
+    Dir.mktmpdir("rubyvow-t40-test-approval-") do |approval_root|
+      approval_path = File.join(approval_root, "approval.json")
+      public_key_path = File.join(approval_root, "public.pem")
+      report_path = File.join(approval_root, "report.json")
+      manifest_path = File.join(approval_root, "manifest.json")
+      output_root = File.join(approval_root, "build-out")
+      Dir.mkdir(output_root)
+      output_path = File.join(output_root, "candidate")
+      File.write(approval_path, JSON.generate(approval.merge("signature" => signature)))
+      File.write(public_key_path, key.public_to_pem)
+      File.write(report_path, JSON.generate(report))
+      File.write(manifest_path, JSON.generate(manifest))
+      env = {
+        "RUBYVOW_TRUSTED_CHECKER_DIGEST" => report.fetch("checker_digest"),
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE" => approval_path,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256" => Digest::SHA256.file(approval_path).hexdigest,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE" => public_key_path,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256" => Digest::SHA256.file(public_key_path).hexdigest
+      }
+      stdout, stderr, process = Open3.capture3(env, RbConfig.ruby, "-I", File.join(gem_root, "lib"),
+        File.join(gem_root, "exe", "rubyvow"), "build", "--verified", "--evidence", report_path,
+        "--manifest", manifest_path, "--output", output_path, "--format", "json", chdir: gem_root)
+      raise "installed-gem verified build failed: #{stderr}\n#{stdout}" unless process.success?
+      result = JSON.parse(stdout)
+      raise "verified build status differs" unless result.fetch("status") == "VERIFIED_BUILD_STAGED"
+      mappings = manifest.fetch("generated_artifacts").map do |item|
+        staged_path = File.join(output_path, item.fetch("path"))
+        { "target" => item.fetch("target"), "path" => item.fetch("path"),
+          "digest" => item.fetch("digest"),
+          "digest_matches" => File.file?(staged_path) && Digest::SHA256.file(staged_path).hexdigest == item.fetch("digest") }
+      end
+      { "status" => result.fetch("status"), "output" => output_path,
+        "approval_scope" => "TEST_ONLY_APPROVED", "production_approval" => false,
+        "release_promotion" => false, "approval_id" => approval.fetch("approval_id"),
+        "approval_key_ephemeral" => true, "report_status" => report.fetch("status"),
+        "artifact_mappings" => mappings,
+        "ordinary_ruby_exclusion" => { "source" => ordinary_path, "excluded" => !File.exist?(File.join(output_path, "ordinary.rb")),
+          "did_not_execute" => !File.exist?(File.join(ordinary_root, "ordinary-ruby-ran")) },
+        "stdout" => stdout, "stderr" => stderr, "exit_code" => process.exitstatus }
+    end
+  ensure
+    FileUtils.remove_entry(ordinary_root) if ordinary_root && File.directory?(ordinary_root)
   end
 
   def run_configured_suite(relative_test, required_env, gem_root, extra_env = {})
@@ -886,9 +1001,13 @@ class EndToEndInstalledGemTest < Minitest::Test
       tampered = Marshal.load(Marshal.dump(saved))
       tampered.fetch("trace").first["payload"] = { "changed" => true }
       tamper = schedule(program_digest).replay(tampered)
+      extra_event = Marshal.load(Marshal.dump(saved))
+      extra_event.fetch("trace") << Marshal.load(Marshal.dump(extra_event.fetch("trace").last))
+      extra = schedule(program_digest).replay(extra_event)
       changed = schedule("changed-#{program_digest}").replay(saved)
       puts JSON.generate({ "replay_status" => replay.fetch("status"),
-        "tamper_status" => tamper.fetch("status"), "changed_program_status" => changed.fetch("status") })
+        "tamper_status" => tamper.fetch("status"), "extra_event_status" => extra.fetch("status"),
+        "changed_program_status" => changed.fetch("status") })
     RUBY
     replay_stdout, replay_stderr, replay_status = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"),
       "-e", replay_child, trace_program, stdin_data: JSON.generate(snapshot))
@@ -897,6 +1016,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       "task_stderr" => task_stderr, "events" => events, "resource_events" => task.fetch("resource_events"),
       "release_count" => release_count, "cancel_index" => cancel_index || -1, "release_index" => release_index || -1,
       "replay_status" => replay.fetch("replay_status"), "tamper_status" => replay.fetch("tamper_status"),
+      "extra_event_status" => replay.fetch("extra_event_status"),
       "changed_program_status" => replay.fetch("changed_program_status"),
       "replay_stdout" => replay_stdout, "replay_stderr" => replay_stderr,
       "replay_process_status" => replay_status.success? ? "TESTED" : "REFUTED" }

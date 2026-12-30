@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "base64"
+require "digest"
+require "json"
+require "openssl"
 require "tmpdir"
 require_relative "../lib/rubyvow/acceptance"
 
@@ -37,6 +41,112 @@ class AcceptanceSummaryTest < Minitest::Test
     end
   ensure
     previous ? ENV["RUBYVOW_T37_ARTIFACT_DIR"] = previous : ENV.delete("RUBYVOW_T37_ARTIFACT_DIR")
+  end
+
+  def test_t48_and_t54_require_independently_pinned_receipt_and_exact_checkout_inventory
+    names = %w[RUBYVOW_T54_RECEIPT_FILE RUBYVOW_T54_PUBLIC_KEY_FILE RUBYVOW_T54_RECEIPT_SHA256
+      RUBYVOW_T54_PUBLIC_KEY_SHA256 RUBYVOW_T54_TRUSTED_COMMIT RUBYVOW_T54_SOURCE_INVENTORY_SHA256
+      RUBYVOW_T54_CANDIDATE_COMMIT RUBYVOW_T54_CANDIDATE_INVENTORY_SHA256 RUBYVOW_T54_TOOLCHAIN_SHA256]
+    previous = names.to_h { |name| [name, ENV[name]] }
+    names.each { |name| ENV.delete(name) }
+    refute RubyVow::Acceptance.supported_suite?("t48")
+    refute RubyVow::Acceptance.supported_suite?("t54")
+    assert_match(/independently pinned protected receipt/, RubyVow::Acceptance.unsupported_suite_reason("t48"))
+  ensure
+    previous&.each { |name, value| value ? ENV[name] = value : ENV.delete(name) }
+  end
+
+  def test_t40_requires_its_own_externally_pinned_installed_gem_receipt
+    names = %w[RUBYVOW_T40_RECEIPT_FILE RUBYVOW_T40_PUBLIC_KEY_FILE RUBYVOW_T40_RECEIPT_SHA256
+      RUBYVOW_T40_PUBLIC_KEY_SHA256 RUBYVOW_T40_TRUSTED_COMMIT RUBYVOW_T40_CANDIDATE_COMMIT
+      RUBYVOW_T40_SOURCE_INVENTORY_SHA256 RUBYVOW_T40_CANDIDATE_INVENTORY_SHA256 RUBYVOW_T40_TOOLCHAIN_SHA256]
+    previous = names.to_h { |name| [name, ENV[name]] }
+    names.each { |name| ENV.delete(name) }
+    refute RubyVow::Acceptance.supported_suite?("t40")
+    assert_match(/T40 installed-gem receipt/, RubyVow::Acceptance.unsupported_suite_reason("t40"))
+  ensure
+    previous&.each { |name, value| value ? ENV[name] = value : ENV.delete(name) }
+  end
+
+  def test_t40_receipt_coverage_requires_every_named_installed_gem_test_without_skips
+    runs = RubyVow::Acceptance::T40_TEST_NAMES.map do |path, names|
+      { "path" => path, "test_names" => names, "runs" => names.length, "assertions" => names.length,
+        "exit_code" => 0, "failures" => 0, "errors" => 0, "skips" => 0 }
+    end
+    assert RubyVow::Acceptance.valid_t40_suite_runs?(runs)
+    refute RubyVow::Acceptance.valid_t40_suite_runs?(runs[0...-1])
+    skipped = Marshal.load(Marshal.dump(runs))
+    skipped.first["skips"] = 1
+    refute RubyVow::Acceptance.valid_t40_suite_runs?(skipped)
+    duplicate = Marshal.load(Marshal.dump(runs))
+    duplicate[1]["path"] = duplicate[0]["path"]
+    refute RubyVow::Acceptance.valid_t40_suite_runs?(duplicate)
+  end
+
+  def test_t48_t54_acceptance_requires_valid_signed_receipt_exact_inventory_and_pins
+    with_signed_t54_receipt do |payload, private_key, public_bytes, receipt_path, key_path|
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      assert RubyVow::Acceptance.supported_suite?("t48")
+      assert RubyVow::Acceptance.supported_suite?("t54")
+
+      ENV["RUBYVOW_T54_TRUSTED_COMMIT"] = "c" * 40
+      refute RubyVow::Acceptance.supported_suite?("t48"), "a different trusted commit must reject"
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      ENV["RUBYVOW_T54_TOOLCHAIN_SHA256"] = "e" * 64
+      refute RubyVow::Acceptance.supported_suite?("t54"), "a different toolchain pin must reject"
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+
+      missing_coverage = Marshal.load(Marshal.dump(payload))
+      missing_coverage["suites"].reject! { |suite| suite["suite"] == "test/conformance/T48_test.rb" }
+      write_signed_receipt(missing_coverage, private_key, receipt_path)
+      ENV["RUBYVOW_T54_RECEIPT_SHA256"] = Digest::SHA256.file(receipt_path).hexdigest
+      refute RubyVow::Acceptance.supported_suite?("t48"), "a validly signed receipt with missing T48 coverage must reject"
+
+      write_signed_receipt(payload, private_key, receipt_path)
+      configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      wrong_key = OpenSSL::PKey.generate_key("ED25519").public_to_pem
+      File.binwrite(key_path, wrong_key)
+      refute RubyVow::Acceptance.supported_suite?("t48"), "a key whose bytes do not match the external pin must reject"
+    end
+  ensure
+    clear_receipt_environment("T54")
+  end
+
+  def test_t40_acceptance_requires_signed_scenario_coverage_and_all_external_bindings
+    with_t40_signed_receipt do |payload, private_key, public_bytes, receipt_path, key_path|
+      configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      assert RubyVow::Acceptance.supported_suite?("t40")
+
+      %w[RUBYVOW_T40_TRUSTED_COMMIT RUBYVOW_T40_CANDIDATE_COMMIT RUBYVOW_T40_SOURCE_INVENTORY_SHA256
+        RUBYVOW_T40_TOOLCHAIN_SHA256 RUBYVOW_T40_CANDIDATE_INVENTORY_SHA256].each do |name|
+        original = ENV.fetch(name)
+        ENV[name] = original == "a" * 64 ? "b" * 64 : "a" * 64
+        refute RubyVow::Acceptance.supported_suite?("t40"), "#{name} mismatch must reject"
+        configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      end
+
+      missing_child = Marshal.load(Marshal.dump(payload))
+      missing_child.fetch("scenario_receipts").delete("B_concurrency")
+      write_signed_receipt(missing_child, private_key, receipt_path)
+      ENV["RUBYVOW_T40_RECEIPT_SHA256"] = Digest::SHA256.file(receipt_path).hexdigest
+      refute RubyVow::Acceptance.supported_suite?("t40"), "missing scenario evidence must reject"
+
+      altered_coverage = Marshal.load(Marshal.dump(payload))
+      altered_coverage.fetch("suite_runs").first.fetch("test_names").clear
+      write_signed_receipt(altered_coverage, private_key, receipt_path)
+      ENV["RUBYVOW_T40_RECEIPT_SHA256"] = Digest::SHA256.file(receipt_path).hexdigest
+      refute RubyVow::Acceptance.supported_suite?("t40"), "altered run coverage must reject"
+
+      configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      File.binwrite(receipt_path, File.binread(receipt_path).sub("T40_CHECKS_PASSED", "T40_CHECKS_FAILED"))
+      refute RubyVow::Acceptance.supported_suite?("t40"), "receipt tampering must reject"
+
+      configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      File.binwrite(key_path, OpenSSL::PKey.generate_key("ED25519").public_to_pem)
+      refute RubyVow::Acceptance.supported_suite?("t40"), "a public key that differs from its external pin must reject"
+    end
+  ensure
+    clear_receipt_environment("T40")
   end
 
   def test_t35_runs_the_bridge_matrix_and_requires_its_kernel_sources
@@ -102,5 +212,161 @@ class AcceptanceSummaryTest < Minitest::Test
   ensure
     ENV["RUBYVOW_T37_ARTIFACT_DIR"] = prior_artifacts
     ENV["RUBYVOW_T37_GEM_HOME"] = prior_home
+  end
+
+  private
+
+  def with_signed_t54_receipt
+    Dir.mktmpdir("rubyvow-acceptance-t54-outer-") do |directory|
+      key = OpenSSL::PKey.generate_key("ED25519")
+      public_bytes = key.public_to_pem
+      payload = acceptance_t54_payload
+      receipt_path = File.join(directory, "receipt.json")
+      key_path = File.join(directory, "public.pem")
+      File.binwrite(key_path, public_bytes)
+      write_signed_receipt(payload, key, receipt_path)
+      yield payload, key, public_bytes, receipt_path, key_path
+    end
+  end
+
+  def acceptance_t54_payload
+    receipt = RubyVow::Soundness::ProtectedReceipt
+    names = {
+      "test/conformance/T48_test.rb" => %w[test_candidate_replay test_artifact_binding],
+      "test/conformance/T54_test.rb" => receipt::REQUIRED_T54_TESTS,
+      "test/soundness/mutation_corpus_test.rb" => receipt::REQUIRED_CORPUS_TESTS,
+      "test/soundness/protected_receipt_test.rb" => receipt::REQUIRED_RECEIPT_TESTS
+    }
+    records = RubyVow::Soundness::MutationCorpus::IDS.map do |id|
+      definition = RubyVow::Soundness::MutationCorpus.case!(id)
+      statuses = Array(definition[:required_statuses]) + Array(definition[:acceptable_statuses]).first(1)
+      controls = Array(definition[:required_controls]).to_h { |name| [name, true] }
+      RubyVow::Soundness::MutationCorpus.evidence(id, observed: "observed", fired: true,
+        rejected: "rejected", reason_codes: Array(definition[:required_reason_codes]), statuses: statuses, controls: controls)
+    end
+    summary = RubyVow::Soundness::MutationCorpus.summarize(records)
+    summary["general_soundness_theorem_replayed"] = true
+    summary["evidence_sha256"] = "a" * 64
+    lean_output = "test-only kernel replay fixture"
+    source_digest = Digest::SHA256.file(File.expand_path("../lean/RubyVow/KSemantics.lean", __dir__)).hexdigest
+    summary["general_soundness"] = {
+      "status" => "KERNEL_REPLAYED", "theorem" => "RubyVow.Soundness.fullK_accept_sound",
+      "supporting_theorems" => receipt::GENERAL_SOUNDNESS_THEOREMS,
+      "generalized_parameters" => receipt::GENERAL_SOUNDNESS_PARAMETERS,
+      "shape_checks" => receipt::GENERAL_SOUNDNESS_SHAPE_CHECKS.to_h { |name| [name, true] },
+      "used_axioms" => receipt::APPROVED_LEAN_AXIOMS, "lean_valid" => true,
+      "typed_witness_replayed" => true, "axiom_audit_complete" => true, "unapproved_axioms" => [],
+      "protected_replay_complete" => false, "source_digest" => source_digest,
+      "source_path" => "/trusted/#{receipt::SOUNDNESS_SOURCE_PATH}",
+      "typed_witness_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::MutationCorpus::GENERAL_SOUNDNESS_WITNESS),
+      "lean_output" => lean_output, "checker_output_digest" => Digest::SHA256.hexdigest(lean_output)
+    }
+    source_files = [{ "path" => receipt::SOUNDNESS_SOURCE_PATH, "bytes" => File.size(File.expand_path("../lean/RubyVow/KSemantics.lean", __dir__)), "sha256" => source_digest }]
+    candidate_files = RubyVow::Acceptance.protected_candidate_inventory(RubyVow::Acceptance.repository_root)
+    candidate_digest = Digest::SHA256.hexdigest(receipt.canonical_json(candidate_files))
+    candidate_example = candidate_files.find { |item| item.fetch("path") == "examples/verified_withdraw.rbv" }
+    raise "candidate example missing from fixture inventory" unless candidate_example
+    input_manifest = [{ "path" => candidate_example.fetch("path"), "digest" => candidate_example.fetch("sha256") }]
+    toolchain = {
+      "ruby" => { "version" => RUBY_DESCRIPTION, "sha256" => "1" * 64 },
+      "lean" => { "version" => "Lean test fixture", "sha256" => "2" * 64 },
+      "z3" => { "version" => "Z3 test fixture", "sha256" => "3" * 64 },
+      "prism" => { "version" => "test fixture", "sha256" => "4" * 64 }
+    }
+    {
+      "schema" => 1, "kind" => receipt::KIND, "status" => "T54_CHECKS_PASSED",
+      "binding" => { "trusted_commit" => "a" * 40, "source_inventory_sha256" => Digest::SHA256.hexdigest(receipt.canonical_json(source_files)),
+        "source_file_count" => source_files.length, "source_bytes" => source_files.sum { |item| item.fetch("bytes") },
+        "source_files" => source_files, "candidate_commit" => "b" * 40,
+        "candidate_inventory_sha256" => candidate_digest, "candidate_file_count" => candidate_files.length,
+        "candidate_bytes" => candidate_files.sum { |item| item.fetch("bytes") }, "candidate_files" => candidate_files },
+      "candidate_replay" => { "status" => "CANDIDATE_REPLAYED", "replay_result" => "CANDIDATE_REPLAYED",
+        "translation_replay_status" => "CANDIDATE_REPLAYED", "candidate_proof_replay" => true,
+        "complete" => true, "promotion_eligible" => false, "release_promotion" => false,
+        "trusted_checkout" => "a" * 40, "candidate_checkout" => "b" * 40,
+        "candidate_inventory_digest" => candidate_digest, "candidate_replay_digest" => "5" * 64,
+        "checker_digest" => "6" * 64, "input_manifest" => input_manifest,
+        "source_manifest_digest" => Digest::SHA256.hexdigest(receipt.canonical_json(input_manifest)) },
+      "toolchain" => toolchain,
+      "suites" => receipt::SUITES.map do |suite|
+        tests = names.fetch(suite)
+        { "suite" => suite, "exit_code" => 0, "process_exit_code" => 0, "runs" => tests.length,
+          "assertions" => [tests.length, 1].max, "failures" => 0, "errors" => 0, "skips" => 0, "test_names" => tests }
+      end,
+      "mutation_summary" => summary
+    }
+  end
+
+  def configure_t54_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+    write_signed_receipt(payload, private_key, receipt_path)
+    File.binwrite(key_path, public_bytes)
+    binding = payload.fetch("binding")
+    toolchain_digest = Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(payload.fetch("toolchain")))
+    {
+      "RUBYVOW_T54_RECEIPT_FILE" => receipt_path,
+      "RUBYVOW_T54_PUBLIC_KEY_FILE" => key_path,
+      "RUBYVOW_T54_RECEIPT_SHA256" => Digest::SHA256.file(receipt_path).hexdigest,
+      "RUBYVOW_T54_PUBLIC_KEY_SHA256" => Digest::SHA256.hexdigest(public_bytes),
+      "RUBYVOW_T54_TRUSTED_COMMIT" => binding.fetch("trusted_commit"),
+      "RUBYVOW_T54_SOURCE_INVENTORY_SHA256" => binding.fetch("source_inventory_sha256"),
+      "RUBYVOW_T54_CANDIDATE_COMMIT" => binding.fetch("candidate_commit"),
+      "RUBYVOW_T54_CANDIDATE_INVENTORY_SHA256" => binding.fetch("candidate_inventory_sha256"),
+      "RUBYVOW_T54_TOOLCHAIN_SHA256" => toolchain_digest
+    }.each { |name, value| ENV[name] = value }
+  end
+
+  def with_t40_signed_receipt
+    Dir.mktmpdir("rubyvow-acceptance-t40-outer-") do |directory|
+      key = OpenSSL::PKey.generate_key("ED25519")
+      public_bytes = key.public_to_pem
+      files = RubyVow::Acceptance.protected_candidate_inventory(RubyVow::Acceptance.repository_root)
+      candidate_digest = Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(files))
+      payload = {
+        "schema" => 1, "kind" => "rubyvow.t40.protected-installed-gem", "status" => "T40_CHECKS_PASSED",
+        "trusted_commit" => "a" * 40, "candidate_commit" => "b" * 40,
+        "source_inventory_sha256" => "c" * 64, "candidate_inventory_sha256" => candidate_digest,
+        "toolchain_sha256" => "d" * 64,
+        "suite_runs" => RubyVow::Acceptance::T40_TEST_NAMES.map do |path, names|
+          { "path" => path, "test_names" => names, "runs" => names.length, "assertions" => names.length,
+            "exit_code" => 0, "failures" => 0, "errors" => 0, "skips" => 0 }
+        end,
+        "scenario_receipts" => %w[A_permission B_orders B_concurrency C_install_remove D_tasks_replay].to_h do |name|
+          [name, { "status" => "PASSED", "evidence_sha256" => Digest::SHA256.hexdigest(name), "release_promotion" => false }]
+        end
+      }
+      receipt_path = File.join(directory, "t40-receipt.json")
+      key_path = File.join(directory, "t40-public.pem")
+      File.binwrite(key_path, public_bytes)
+      write_signed_receipt(payload, key, receipt_path)
+      yield payload, key, public_bytes, receipt_path, key_path
+    end
+  end
+
+  def configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+    write_signed_receipt(payload, private_key, receipt_path)
+    File.binwrite(key_path, public_bytes)
+    {
+      "RUBYVOW_T40_RECEIPT_FILE" => receipt_path,
+      "RUBYVOW_T40_PUBLIC_KEY_FILE" => key_path,
+      "RUBYVOW_T40_RECEIPT_SHA256" => Digest::SHA256.file(receipt_path).hexdigest,
+      "RUBYVOW_T40_PUBLIC_KEY_SHA256" => Digest::SHA256.hexdigest(public_bytes),
+      "RUBYVOW_T40_TRUSTED_COMMIT" => payload.fetch("trusted_commit"),
+      "RUBYVOW_T40_CANDIDATE_COMMIT" => payload.fetch("candidate_commit"),
+      "RUBYVOW_T40_SOURCE_INVENTORY_SHA256" => payload.fetch("source_inventory_sha256"),
+      "RUBYVOW_T40_CANDIDATE_INVENTORY_SHA256" => payload.fetch("candidate_inventory_sha256"),
+      "RUBYVOW_T40_TOOLCHAIN_SHA256" => payload.fetch("toolchain_sha256")
+    }.each { |name, value| ENV[name] = value }
+  end
+
+  def write_signed_receipt(payload, private_key, path)
+    signature = private_key.sign(nil, RubyVow::Soundness::ProtectedReceipt.canonical_json(payload))
+    File.binwrite(path, JSON.generate("schema" => 1, "payload" => payload, "signature" => Base64.strict_encode64(signature)))
+  end
+
+  def clear_receipt_environment(prefix)
+    %w[RECEIPT_FILE PUBLIC_KEY_FILE RECEIPT_SHA256 PUBLIC_KEY_SHA256 TRUSTED_COMMIT SOURCE_INVENTORY_SHA256
+      CANDIDATE_COMMIT CANDIDATE_INVENTORY_SHA256 TOOLCHAIN_SHA256].each do |suffix|
+      ENV.delete("RUBYVOW_#{prefix}_#{suffix}")
+    end
   end
 end

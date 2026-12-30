@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "tmpdir"
+require "fileutils"
 require "open3"
 require "rbconfig"
 require "digest"
@@ -11,7 +12,10 @@ require "rubygems/installer"
 module InstalledRubyVow
   def with_installed_rubyvow
     root = File.expand_path("../..", __dir__)
-    Dir.mktmpdir("rubyvow-installed-gem-") do |directory|
+    directory = Dir.mktmpdir("rubyvow-installed-gem-")
+    original_directory = Dir.pwd
+    primary_error = nil
+    begin
       package = File.join(directory, "rubyvow.gem")
       spec = Gem::Specification.load(File.join(root, "rubyvow.gemspec"))
       raise "could not load rubyvow.gemspec" unless spec
@@ -31,7 +35,49 @@ module InstalledRubyVow
         Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), executable, *arguments, stdin_data: stdin)
       end
       yield invoke, gem_root, receipt
+    rescue Exception => error
+      primary_error = error
+      raise
+    ensure
+      begin
+        cleanup_installed_gem_sandbox(directory, original_directory: original_directory,
+          primary_error: primary_error)
+      rescue StandardError => cleanup_error
+        raise cleanup_error unless primary_error
+        warn "RubyVow temporary gem cleanup failed after #{primary_error.class}: #{cleanup_error.class}: #{cleanup_error.message}"
+      end
     end
+  end
+
+  def cleanup_installed_gem_sandbox(directory, original_directory:, primary_error: nil,
+      remove_entry: nil, retry_wait: ->(attempt) { sleep(0.1 * attempt) })
+    # Return to the caller's stable directory before removing the disposable
+    # install. Windows can report EACCES or EBUSY briefly for recently used
+    # gem trees, so removal below makes bounded retries.
+    Dir.chdir(original_directory) if File.directory?(original_directory) && Dir.pwd != original_directory
+    remove_installed_gem_sandbox(directory, remove_entry: remove_entry, retry_wait: retry_wait)
+  rescue StandardError => cleanup_error
+    raise unless primary_error
+    warn "RubyVow temporary gem cleanup failed after #{primary_error.class}: #{primary_error.message}; #{cleanup_error.class}: #{cleanup_error.message}"
+    false
+  end
+
+  def remove_installed_gem_sandbox(directory, remove_entry: nil,
+      retry_wait: ->(attempt) { sleep(0.1 * attempt) })
+    return unless directory && File.directory?(directory)
+
+    remove_entry ||= ->(path) { FileUtils.remove_entry(path) }
+    attempts = 0
+    begin
+      remove_entry.call(directory)
+    rescue Errno::EACCES, Errno::EBUSY, Errno::ENOTEMPTY
+      attempts += 1
+      raise if attempts >= 5
+      retry_wait.call(attempts)
+      retry
+    end
+    raise IOError, "temporary gem sandbox remained after cleanup: #{directory}" if File.exist?(directory)
+    true
   end
 
   def verify_installed_gem_in_second_environment(initial_install_receipt:, ordinary_source_path:, baseline_output:,

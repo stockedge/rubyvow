@@ -3,11 +3,14 @@
 require "json"
 require "optparse"
 require "digest"
+require "base64"
+require "openssl"
 require "fileutils"
 require "open3"
 require "securerandom"
 require "rubygems/package"
 require_relative "consumers"
+require_relative "soundness/protected_receipt"
 
 module RubyVow
   module Acceptance
@@ -22,6 +25,11 @@ module RubyVow
       lean/RubyVow/KSemantics.lean
       lean/RubyVow/PrismBridge.lean
     ].freeze
+    T40_TEST_NAMES = {
+      "test/named/end_to_end_test.rb" => %w[test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims],
+      "test/named/t40_repaired_policy_proof_test.rb" => %w[test_lean_proof_is_bound_to_accepted_repaired_source_and_detects_mutation test_rejects_source_outside_the_structural_bridge],
+      "test/named/t40_second_environment_test.rb" => %w[test_same_gem_package_replays_installed_only_scenario_in_fresh_gem_home]
+    }.freeze
     SUITES = (%w[cli core integration packages end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
 
     def self.repository_root
@@ -72,7 +80,7 @@ module RubyVow
           is_test_id = name.match?(/\At\d{2}\z/)
           { name: name, status: "UNSUPPORTED", expected: (is_test_id ? 1 : nil), executed: 0,
             unexecuted_suites: 1, unexecuted_tests: (is_test_id ? 1 : nil), failed: 0, skipped: 1,
-            reason: "suite not implemented; cannot claim acceptance" }
+            reason: unsupported_suite_reason(name) }
         end
       end
       code = if results.any? { |r| r[:failed].to_i.positive? }
@@ -139,6 +147,7 @@ module RubyVow
                 when "cli" then %w[test/cli_boundary_test.rb test/plan_validation_test.rb]
                 when "core" then ["test/core_test.rb"]
                 when "t35" then T35_TESTS
+                when "t40" then T40_TEST_NAMES.keys
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
                 when *NAMED_SUITES
@@ -219,18 +228,133 @@ module RubyVow
       end
       return t37_artifacts_available? if name == "t37"
       return File.file?(File.expand_path("../../test/named/#{name.tr('-', '_')}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
-      # Candidate end-to-end scenarios remain separate from the protected
-      # release proof required to complete T40.
-      return false if name == "t40"
-      # T54 is a fixed-corpus gate. Individual F01/F02/F12 probes do not
-      # satisfy it; keep the suite visibly unsupported until every mutation
-      # and protected replay requirement is present.
-      return false if name == "t54"
-      # T48 replays candidate artifacts but release acceptance requires an
-      # externally protected RUBYVOW_TRUSTED_CHECKER_DIGEST, not present here.
-      return false if name == "t48"
+      # These gates run only after external pins validate a protected receipt
+      # bound to this exact checkout and complete suite inventory.
+      return protected_receipt_available_for("T54", expected_suite: "test/conformance/#{name.upcase}_test.rb") if %w[t48 t54].include?(name)
+      return t40_protected_receipt_available? if name == "t40"
       return t35_components_available? if name == "t35"
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
+    end
+
+    def self.unsupported_suite_reason(name)
+      case name
+      when "t48", "t54"
+        "independently pinned protected receipt missing or rejected"
+      when "t40"
+        "independently pinned T40 installed-gem receipt missing or rejected"
+      else
+        "suite not implemented; cannot claim acceptance"
+      end
+    end
+
+    def self.protected_receipt_available_for(prefix, expected_suite: nil)
+      root = File.realpath(repository_root)
+      receipt_path = ENV.fetch("RUBYVOW_#{prefix}_RECEIPT_FILE")
+      key_config = ENV.fetch("RUBYVOW_#{prefix}_PUBLIC_KEY_FILE")
+      raise ArgumentError, "protected receipt and key must not be symlinks" if File.symlink?(receipt_path) || File.symlink?(key_config)
+      receipt_real = File.realpath(receipt_path)
+      key_real = File.realpath(key_config)
+      [receipt_real, key_real].each do |path|
+        raise ArgumentError, "protected evidence must be outside the checkout" if path == root || path.start_with?(root + File::SEPARATOR)
+        raise ArgumentError, "protected evidence must be regular files" unless File.file?(path) && !File.symlink?(path)
+      end
+      raise ArgumentError, "protected receipt exceeds size limit" if File.size(receipt_real) > 10 * 1024 * 1024
+      raise ArgumentError, "protected public key exceeds size limit" if File.size(key_real) > 64 * 1024
+      expected = {
+        "receipt_sha256" => ENV.fetch("RUBYVOW_#{prefix}_RECEIPT_SHA256"),
+        "public_key_sha256" => ENV.fetch("RUBYVOW_#{prefix}_PUBLIC_KEY_SHA256"),
+        "trusted_commit" => ENV.fetch("RUBYVOW_#{prefix}_TRUSTED_COMMIT"),
+        "source_inventory_sha256" => ENV.fetch("RUBYVOW_#{prefix}_SOURCE_INVENTORY_SHA256"),
+        "candidate_commit" => ENV.fetch("RUBYVOW_#{prefix}_CANDIDATE_COMMIT"),
+        "candidate_inventory_sha256" => ENV.fetch("RUBYVOW_#{prefix}_CANDIDATE_INVENTORY_SHA256"),
+        "toolchain_sha256" => ENV.fetch("RUBYVOW_#{prefix}_TOOLCHAIN_SHA256")
+      }
+      current_files = protected_candidate_inventory(root)
+      current_inventory_digest = Digest::SHA256.hexdigest(Soundness::ProtectedReceipt.canonical_json(current_files))
+      return false unless current_inventory_digest == expected.fetch("candidate_inventory_sha256")
+      result = Soundness::ProtectedReceipt.verify(envelope_bytes: File.binread(receipt_real),
+        public_key_bytes: File.binread(key_real), expected: expected)
+      return false unless result["valid"] == true && result["protected_replay_complete"] == true && result["release_promotion"] == false
+      return true unless expected_suite
+      envelope = JSON.parse(File.binread(receipt_real), allow_duplicate_key: false)
+      suites = envelope.dig("payload", "suites")
+      suites.is_a?(Array) && suites.any? { |suite| suite["suite"] == expected_suite && suite["runs"].positive? && suite["failures"].zero? && suite["errors"].zero? && suite["skips"].zero? }
+    rescue StandardError
+      false
+    end
+
+    # T40 is independently signed separately because its installed-gem and
+    # repaired-policy scenarios are not part of the T54 corpus receipt.
+    def self.t40_protected_receipt_available?
+      path = ENV.fetch("RUBYVOW_T40_RECEIPT_FILE")
+      key = ENV.fetch("RUBYVOW_T40_PUBLIC_KEY_FILE")
+      root = File.realpath(repository_root)
+      return false if [path, key].any? { |item| File.symlink?(item) }
+      [path, key].each do |item|
+        real = File.realpath(item)
+        return false if real == root || real.start_with?(root + File::SEPARATOR)
+        return false unless File.file?(real) && !File.symlink?(real)
+      end
+      return false if File.size(path) > 10 * 1024 * 1024 || File.size(key) > 64 * 1024
+      bytes = File.binread(path)
+      key_bytes = File.binread(key)
+      expected_sha = ENV.fetch("RUBYVOW_T40_RECEIPT_SHA256")
+      expected_key_sha = ENV.fetch("RUBYVOW_T40_PUBLIC_KEY_SHA256")
+      return false unless Digest::SHA256.hexdigest(bytes) == expected_sha && Digest::SHA256.hexdigest(key_bytes) == expected_key_sha
+      envelope = JSON.parse(bytes, allow_duplicate_key: false)
+      return false unless envelope.is_a?(Hash) && envelope.keys.sort == %w[payload schema signature]
+      payload = envelope.fetch("payload")
+      signature = Base64.strict_decode64(envelope.fetch("signature"))
+      public_key = OpenSSL::PKey.read(key_bytes)
+      return false unless envelope.fetch("schema") == 1 && payload.is_a?(Hash) && payload.fetch("schema") == 1 &&
+        payload.fetch("kind") == "rubyvow.t40.protected-installed-gem" && payload.fetch("status") == "T40_CHECKS_PASSED" &&
+        public_key.oid == "ED25519" && signature.bytesize == 64 && Base64.strict_encode64(signature) == envelope.fetch("signature") &&
+        public_key.verify(nil, signature, Soundness::ProtectedReceipt.canonical_json(payload))
+      required = %w[trusted_commit candidate_commit source_inventory_sha256 candidate_inventory_sha256 toolchain_sha256 suite_runs scenario_receipts]
+      return false unless payload.keys.sort == (required + %w[schema kind status]).sort &&
+        payload.fetch("trusted_commit").match?(Soundness::ProtectedReceipt::COMMIT) &&
+        payload.fetch("candidate_commit").match?(Soundness::ProtectedReceipt::COMMIT) &&
+        %w[source_inventory_sha256 candidate_inventory_sha256 toolchain_sha256].all? { |name| payload.fetch(name).match?(Soundness::ProtectedReceipt::DIGEST) } &&
+        %w[trusted_commit candidate_commit source_inventory_sha256 candidate_inventory_sha256 toolchain_sha256].all? do |name|
+          payload.fetch(name) == ENV.fetch("RUBYVOW_T40_#{name.upcase}")
+        end &&
+        valid_t40_suite_runs?(payload.fetch("suite_runs")) &&
+        payload.fetch("scenario_receipts").keys.sort == %w[A_permission B_orders B_concurrency C_install_remove D_tasks_replay].sort &&
+        payload.fetch("scenario_receipts").values.all? do |scenario|
+          scenario.is_a?(Hash) && scenario.keys.sort == %w[evidence_sha256 release_promotion status] &&
+            scenario.fetch("status") == "PASSED" && scenario.fetch("release_promotion") == false &&
+            scenario.fetch("evidence_sha256").match?(Soundness::ProtectedReceipt::DIGEST)
+        end
+      candidate_digest = protected_candidate_inventory(root)
+      Digest::SHA256.hexdigest(Soundness::ProtectedReceipt.canonical_json(candidate_digest)) == payload.fetch("candidate_inventory_sha256")
+    rescue StandardError
+      false
+    end
+
+    def self.protected_candidate_inventory(root)
+      output, error, status = Open3.capture3("git", "-C", root, "ls-files", "-z")
+      raise ArgumentError, "cannot enumerate protected candidate inventory: #{error.strip}" unless status.success?
+      output.split("\0").reject(&:empty?).sort.map do |relative|
+        path = File.join(root, relative)
+        stat = File.lstat(path)
+        raise ArgumentError, "candidate inventory contains non-regular path" unless stat.file? && !stat.symlink?
+        { "bytes" => stat.size, "path" => relative.tr("\\", "/"), "sha256" => Digest::SHA256.file(path).hexdigest }
+      end
+    end
+
+    def self.valid_t40_suite_runs?(runs)
+      return false unless runs.is_a?(Array) && runs.length == T40_TEST_NAMES.length
+      by_path = runs.to_h { |item| [item.fetch("path"), item] }
+      return false unless by_path.keys.sort == T40_TEST_NAMES.keys.sort && by_path.length == runs.length
+      T40_TEST_NAMES.all? do |path, expected_names|
+        item = by_path.fetch(path)
+        item.keys.sort == %w[assertions errors exit_code failures path runs skips test_names] &&
+          item.fetch("exit_code").zero? && item.fetch("runs") == expected_names.length &&
+          item.fetch("assertions").positive? && item.fetch("failures").zero? && item.fetch("errors").zero? &&
+          item.fetch("skips").zero? && item.fetch("test_names").sort == expected_names.sort
+      end
+    rescue StandardError
+      false
     end
 
     def self.t35_components
