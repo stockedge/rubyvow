@@ -6,3 +6,4 @@
 bin/* text eol=lf
 exe/* text eol=lf
 .gitattributes text eol=lf
+work/evidence/*.json text eol=lf

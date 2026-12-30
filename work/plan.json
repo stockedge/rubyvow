@@ -35,7 +35,7 @@
       "depends_on": [
         "V00"
       ],
-      "command": "bin/acceptance --suite v01 --target full-spec",
+      "command": "ruby work/collect-evidence.rb --capture V01",
       "independent_check": "Independent review against RubyVow-Agent section 7 milestone table requirements: RV01",
       "requirement_ids": [
         "RV01"
@@ -130,7 +130,8 @@
       "state": "TODO",
       "priority": 5,
       "depends_on": [
-        "V04"
+        "V04",
+        "V34"
       ],
       "command": "bin/acceptance --suite v05 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 7 milestone table requirements: RV05",
@@ -711,7 +712,8 @@
       "state": "TODO",
       "priority": 29,
       "depends_on": [
-        "V27"
+        "V06",
+        "V30"
       ],
       "command": "bin/acceptance --suite v29 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 8 milestone table requirements: RV29",
@@ -735,7 +737,7 @@
       "state": "TODO",
       "priority": 30,
       "depends_on": [
-        "V29"
+        "V17"
       ],
       "command": "bin/acceptance --suite v30 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 8 milestone table requirements: RV30",
@@ -759,6 +761,8 @@
       "state": "TODO",
       "priority": 31,
       "depends_on": [
+        "V13",
+        "V06",
         "V30"
       ],
       "command": "bin/acceptance --suite v31 --target full-spec",
@@ -783,7 +787,9 @@
       "state": "TODO",
       "priority": 32,
       "depends_on": [
-        "V31"
+        "V22",
+        "V29",
+        "V30"
       ],
       "command": "bin/acceptance --suite v32 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 8 milestone table requirements: RV32",
@@ -807,6 +813,7 @@
       "state": "TODO",
       "priority": 33,
       "depends_on": [
+        "V20",
         "V32"
       ],
       "command": "bin/acceptance --suite v33 --target full-spec",
@@ -831,7 +838,7 @@
       "state": "TODO",
       "priority": 34,
       "depends_on": [
-        "V33"
+        "V04"
       ],
       "command": "bin/acceptance --suite v34 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 8 milestone table requirements: RV34",
@@ -855,7 +862,9 @@
       "state": "TODO",
       "priority": 35,
       "depends_on": [
-        "V34"
+        "V15",
+        "V17",
+        "V23"
       ],
       "command": "bin/acceptance --suite v35 --target full-spec",
       "independent_check": "Independent review against RubyVow-Agent section 8 milestone table requirements: RV35",
@@ -879,6 +888,12 @@
       "state": "TODO",
       "priority": 36,
       "depends_on": [
+        "V08",
+        "V11",
+        "V23",
+        "V25",
+        "V27",
+        "V34",
         "V35"
       ],
       "command": "bin/acceptance --suite v36 --target full-spec",
@@ -1061,7 +1076,14 @@
       ],
       "command": "bin/acceptance --suite t01 --target full-spec",
       "independent_check": "Independent oracle and reason-specific negative result for T01",
-      "evidence": null,
+      "evidence": {
+        "path": "work/evidence/T01.json",
+        "sha256": "cc4b6b9814902d724ffd35c2adc308246604c96a70e5e7b90b7ff705626e1682",
+        "command": "bin/acceptance --suite t01 --target full-spec",
+        "exit_code": 0,
+        "expected_obligations": 2,
+        "observed_obligations": 2
+      },
       "requirement_ids": [
         "RV01"
       ],

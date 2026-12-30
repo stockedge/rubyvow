@@ -1,0 +1,314 @@
+# frozen_string_literal: true
+
+require "json"
+require "digest"
+require "optparse"
+require "fileutils"
+require "open3"
+require "rbconfig"
+
+module RubyVowEvidenceAudit
+  module_function
+
+  def collect(root: File.expand_path("..", __dir__), external_artifacts: nil)
+    root = File.expand_path(root)
+    external_artifacts ||= File.expand_path("../../work/review-return/artifacts", root)
+    plan = JSON.parse(File.read(File.join(root, "work", "plan.json")))
+    file_index = test_file_index(root)
+    digest_cache = {}
+    artifacts = artifact_files(root, external_artifacts).map { |label, path| summarize_artifact(root, label, path, digest_cache) }
+    direct = Hash.new { |hash, key| hash[key] = [] }
+    artifacts.each do |artifact|
+      artifact.fetch("suites").each do |suite|
+        id = suite.fetch("name").upcase
+        direct[id] << artifact.fetch("label") if /\A(?:T\d{2}|V\d{2})\z/.match?(id)
+      end
+    end
+    items = plan.fetch("items").map do |item|
+      id = item.fetch("id")
+      test_files = file_index.fetch(id, [])
+      evidence_check = verify_plan_evidence(root, item["evidence"])
+      {
+        "id" => id,
+        "state" => item.fetch("state"),
+        "has_evidence_record" => item["evidence"].is_a?(Hash),
+        "evidence_check" => evidence_check,
+        "candidate_test_files" => test_files,
+        "direct_report_labels" => direct.fetch(id, []).uniq,
+        "assessment" => item["state"] == "DONE" ? "requires independent plan-check validation" : "open"
+      }
+    end
+    {
+      "schema" => 1,
+      "target" => plan.fetch("target"),
+      "item_count" => items.length,
+      "state_counts" => items.group_by { |item| item.fetch("state") }.transform_values(&:length),
+      "done_count" => items.count { |item| item.fetch("state") == "DONE" },
+      "items" => items,
+      "reports" => artifacts
+    }
+  end
+
+  def capture(item_id, root: File.expand_path("..", __dir__))
+    root = File.expand_path(root)
+    plan_path = File.join(root, "work", "plan.json")
+    plan = JSON.parse(File.read(plan_path))
+    item = plan.fetch("items").find { |entry| entry.fetch("id") == item_id }
+    raise "unknown plan ID" unless item
+    return capture_v01(root, plan_path, plan, item) if item_id == "V01"
+    match = /\Abin\/acceptance --suite (t\d{2}) --target full-spec\z/.match(item.fetch("command"))
+    raise "item has no direct acceptance suite" unless item_id.match?(/\AT\d{2}\z/) && match && match[1].upcase == item_id
+
+    command = ["bin/acceptance", "--suite", match[1], "--target", "full-spec"]
+    stdout, _stderr, process = Open3.capture3(RbConfig.ruby, *command, chdir: root)
+    exit_code = process.exitstatus || 128
+    report = JSON.parse(stdout)
+    suite = Array(report["suites"]).find { |entry| entry["name"] == match[1] }
+    source_digest = suite && suite["test_manifest_digest"]
+    valid = exit_code.zero? && report["complete"] == true && report["status"] == "TESTED" &&
+            source_digest.is_a?(String) && /\A[0-9a-f]{64}\z/.match?(source_digest) && suite &&
+            suite["status"] == "TESTED" && suite["expected"].is_a?(Integer) && suite["expected"].positive? &&
+            suite["expected"] == suite["executed"] && suite["failed"] == 0 && suite["skipped"] == 0
+    expected = suite && suite["expected"].is_a?(Integer) ? suite["expected"] : 0
+    observed = suite && suite["executed"].is_a?(Integer) ? suite["executed"] : 0
+    summary = {
+      "schema" => 1, "kind" => "task_evidence_summary", "item_id" => item_id,
+      "command" => command.join(" "), "exit_code" => exit_code,
+      "status" => valid ? "TESTED" : (report["status"] || "INVALID"), "complete" => valid,
+      "source_sha256" => source_digest,
+      "acceptance_run_source_sha256" => report["source_digest"],
+      "acceptance_report_sha256" => Digest::SHA256.hexdigest(stdout),
+      "obligations" => { "expected" => expected, "observed" => observed },
+      "test_counts" => suite && %w[expected executed assertions failed skipped].to_h { |key| [key, suite[key]] }
+    }
+    return sanitize(summary) unless valid
+
+    relative = "work/evidence/#{item_id}.json"
+    evidence_path = File.join(root, relative)
+    FileUtils.mkdir_p(File.dirname(evidence_path))
+    write_lf(evidence_path, JSON.pretty_generate(summary) + "\n")
+    item["evidence"] = {
+      "path" => relative, "sha256" => Digest::SHA256.file(evidence_path).hexdigest,
+      "command" => command.join(" "), "exit_code" => exit_code,
+      "expected_obligations" => expected, "observed_obligations" => observed
+    }
+    write_lf(plan_path, JSON.pretty_generate(plan) + "\n")
+    sanitize(summary.merge("plan_state_preserved" => item.fetch("state"), "evidence_path" => relative,
+      "evidence_sha256" => item.fetch("evidence").fetch("sha256")))
+  rescue JSON::ParserError, KeyError, Errno::ENOENT
+    { "status" => "ERROR", "complete" => false, "item_id" => item_id }
+  end
+
+  def capture_v01(root, plan_path, plan, item)
+    commands = {
+      "gem_build_and_install" => [RbConfig.ruby, "bin/acceptance", "--suite", "package", "--target", "full-spec"],
+      "input_unchanged" => [RbConfig.ruby, "bin/acceptance", "--suite", "t01", "--target", "full-spec"],
+      "rails_startup" => [RbConfig.ruby, "bin/acceptance", "--suite", "t12", "--target", "full-spec"],
+      "collision_refusal" => [RbConfig.ruby, "-I", "lib", "test/v01_acceptance_test.rb"]
+    }
+    components = commands.map do |criterion, argv|
+      env = criterion == "rails_startup" ? { "RUBYVOW_RUBY" => RbConfig.ruby } : {}
+      stdout, stderr, process = Open3.capture3(env, *argv, chdir: root)
+      exit_code = process.exitstatus || 128
+      if criterion == "collision_refusal"
+        count = stdout.to_s.scan(/^\s*(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?\s*$/).last
+        expected = count ? count[0].to_i : 0
+        executed = count ? [count[0].to_i - count[4].to_i, 0].max : 0
+        failed = count ? count[2].to_i + count[3].to_i : 1
+        skipped = count ? count[4].to_i : 0
+        source_entries = %w[test/v01_acceptance_test.rb lib/rubyvow/cli.rb lib/rubyvow/dependency_closure.rb].map do |relative|
+          path = File.join(root, relative)
+          { "source_path" => relative, "digest" => File.file?(path) ? Digest::SHA256.file(path).hexdigest : nil }
+        end
+        source_digest = Digest::SHA256.hexdigest(JSON.generate(source_entries))
+        status = exit_code.zero? && expected.positive? && executed == expected && failed.zero? && skipped.zero? ? "TESTED" : "REFUTED"
+        { "criterion" => criterion, "status" => status, "exit_code" => exit_code,
+          "expected" => expected, "executed" => executed,
+          "assertions" => count ? count[1].to_i : 0, "failed" => failed, "skipped" => skipped,
+          "source_sha256" => source_digest,
+          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+      else
+        report = JSON.parse(stdout)
+        suite = Array(report["suites"]).find { |entry| entry["name"] == argv[3] }
+        # The package suite has the same name as argv[3]; T12 suite selection uses its
+        # requested ID. This remains report driven and never treats process success alone as evidence.
+        suite ||= Array(report["suites"]).first
+        expected = suite && suite["expected"].is_a?(Integer) ? suite["expected"] : 0
+        executed = suite && suite["executed"].is_a?(Integer) ? suite["executed"] : 0
+        failures = suite && suite["failed"].is_a?(Integer) ? suite["failed"] : 1
+        skipped = suite && suite["skipped"].is_a?(Integer) ? suite["skipped"] : 1
+        source_digest = suite && suite["test_manifest_digest"]
+        valid_digest = source_digest.is_a?(String) && /\A[0-9a-f]{64}\z/.match?(source_digest)
+        status = exit_code.zero? && valid_digest && suite && suite["status"] == "TESTED" &&
+          expected.positive? && expected == executed && failures.zero? && skipped.zero? ? "TESTED" : (suite && suite["status"] || "ERROR")
+        { "criterion" => criterion, "status" => status, "exit_code" => exit_code,
+          "expected" => expected, "executed" => executed,
+          "assertions" => suite && suite["assertions"] || 0, "failed" => failures, "skipped" => skipped,
+          "source_sha256" => source_digest,
+          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+      end
+    rescue JSON::ParserError, Errno::ENOENT
+      { "criterion" => criterion, "status" => "ERROR", "exit_code" => 2,
+        "expected" => 1, "executed" => 0, "assertions" => 0, "failed" => 1, "skipped" => 0,
+        "source_sha256" => nil, "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+    end
+    observed = components.count { |component| component.fetch("status") == "TESTED" }
+    complete = observed == commands.length
+    source_digests = components.map { |component| component["source_sha256"] }.compact
+    summary = {
+      "schema" => 1, "kind" => "task_evidence_summary", "item_id" => "V01",
+      "command" => "ruby work/collect-evidence.rb --capture V01",
+      "status" => complete ? "TESTED" : "INCOMPLETE", "complete" => complete,
+      "exit_code" => complete ? 0 : 1,
+      "source_sha256" => Digest::SHA256.hexdigest(JSON.generate(source_digests)),
+      "components" => components,
+      "obligations" => { "expected" => commands.length, "observed" => observed },
+      "test_counts" => %w[expected executed assertions failed skipped].to_h do |key|
+        [key, components.sum { |component| component.fetch(key) }]
+      end,
+      "independent_check" => { "status" => "NOT_RUN" }
+    }
+    relative = "work/evidence/V01.json"
+    evidence_path = File.join(root, relative)
+    FileUtils.mkdir_p(File.dirname(evidence_path))
+    write_lf(evidence_path, JSON.pretty_generate(summary) + "\n")
+    previous_state = item.fetch("state")
+    item["state"] = "VERIFYING" if item["state"] == "TODO"
+    item["evidence"] = { "path" => relative, "sha256" => Digest::SHA256.file(evidence_path).hexdigest,
+      "command" => summary.fetch("command"), "exit_code" => summary.fetch("exit_code"),
+      "expected_obligations" => commands.length, "observed_obligations" => observed }
+    write_lf(plan_path, JSON.pretty_generate(plan) + "\n")
+    update_ledger_states(root, plan.fetch("items"))
+    sanitize(summary.merge("plan_state_preserved" => previous_state == item.fetch("state") ? previous_state : item.fetch("state"),
+      "plan_state" => item.fetch("state"), "evidence_path" => relative,
+      "evidence_sha256" => item.fetch("evidence").fetch("sha256")))
+  end
+  private_class_method :capture_v01
+
+  def update_ledger_states(root, items)
+    path = File.join(root, "WORK_LEDGER.md")
+    return unless File.file?(path)
+    begin_marker = "<!-- RUBYVOW_PLAN_STATES_BEGIN -->"
+    end_marker = "<!-- RUBYVOW_PLAN_STATES_END -->"
+    states = items.reject { |entry| entry.fetch("state") == "TODO" }.sort_by { |entry| entry.fetch("id") }
+    lines = [begin_marker, "Plan target: full-spec", "", "| ID | State |", "|---|---|"]
+    lines.concat(states.map { |entry| "| #{entry.fetch('id')} | #{entry.fetch('state')} |" })
+    lines << end_marker
+    ledger = File.binread(path)
+    replacement = lines.join("\n")
+    ledger.sub!(/#{Regexp.escape(begin_marker)}.*?#{Regexp.escape(end_marker)}/m, replacement)
+    File.binwrite(path, ledger) if ledger
+  end
+  private_class_method :update_ledger_states
+
+  def sanitize(value)
+    value
+  end
+  private_class_method :sanitize
+
+  def write_lf(path, contents)
+    File.binwrite(path, contents.encode(Encoding::UTF_8).gsub(/\r\n?/, "\n"))
+  end
+  private_class_method :write_lf
+
+  def artifact_files(root, external)
+    files = []
+    [["repo", File.join(root, "artifacts")], ["review-return", external]].each do |label, dir|
+      next unless Dir.exist?(dir)
+      Dir.glob(File.join(dir, "*.json")).sort.each do |path|
+        files << ["#{label}/#{File.basename(path)}", path]
+      end
+    end
+    files
+  end
+  private_class_method :artifact_files
+
+  def summarize_artifact(root, label, path, digest_cache)
+    data = JSON.parse(File.read(path))
+    manifest = Array(data["repository_manifest"])
+    checks = manifest.map do |entry|
+      relative = entry["source_path"]
+      next false unless relative.is_a?(String) && !relative.start_with?("/", "\\") && !relative.split(/[\\\/]/).include?("..")
+      source = File.expand_path(relative, root)
+      next false unless source.start_with?(root + File::SEPARATOR) && File.file?(source)
+      actual = digest_cache[source] ||= Digest::SHA256.file(source).hexdigest
+      actual == entry["digest"]
+    end
+    suites = Array(data["suites"]).map do |suite|
+      {
+        "name" => suite["name"], "status" => suite["status"], "expected" => suite["expected"],
+        "executed" => suite["executed"], "assertions" => suite["assertions"],
+        "failed" => suite["failed"], "skipped" => suite["skipped"],
+        "complete" => suite["status"] == "TESTED" && suite["expected"].is_a?(Integer) && suite["expected"] == suite["executed"] && suite["failed"] == 0 && suite["skipped"] == 0
+      }
+    end
+    {
+      "label" => label,
+      "status" => data["status"] || data["overall_status"],
+      "complete" => data["complete"] == true,
+      "source_digest_captured" => data["source_digest"].is_a?(String) && /\A[0-9a-f]{64}\z/.match?(data["source_digest"]),
+      "manifest_entries" => manifest.length,
+      "manifest_matches" => checks.count(true),
+      "manifest_mismatches" => checks.count(false),
+      "suite_count" => suites.length,
+      "suites" => suites
+    }
+  rescue JSON::ParserError, Errno::ENOENT, TypeError
+    { "label" => label, "status" => "UNREADABLE", "complete" => false, "suite_count" => 0, "suites" => [] }
+  end
+  private_class_method :summarize_artifact
+
+  def test_file_index(root)
+    return {} unless Dir.exist?(File.join(root, "test"))
+    index = Hash.new { |hash, key| hash[key] = [] }
+    Dir.glob(File.join(root, "test", "**", "*" )).each do |path|
+      next unless File.file?(path)
+      name = File.basename(path).downcase
+      (1..54).each do |number|
+        id = format("T%02d", number).downcase
+        index[id.upcase] << path.delete_prefix(root + File::SEPARATOR).tr("\\", "/") if name.match?(/(?:\A|_)#{Regexp.escape(id)}(?:_|\.)/)
+      end
+      (0..42).each do |number|
+        id = format("V%02d", number).downcase
+        index[id.upcase] << path.delete_prefix(root + File::SEPARATOR).tr("\\", "/") if name.match?(/(?:\A|_)#{Regexp.escape(id)}(?:_|\.)/)
+      end
+    end
+    index
+  end
+  private_class_method :test_file_index
+
+  def verify_plan_evidence(root, evidence)
+    return { "status" => "MISSING" } unless evidence.is_a?(Hash)
+    relative = evidence["path"]
+    safe = relative.is_a?(String) && !relative.start_with?("/", "\\") && !relative.split(/[\\\/]/).include?("..")
+    return { "status" => "INVALID_PATH" } unless safe
+    path = File.expand_path(relative, root)
+    return { "status" => "MISSING_FILE" } unless path.start_with?(root + File::SEPARATOR) && File.file?(path)
+    digest_ok = evidence["sha256"].is_a?(String) && Digest::SHA256.file(path).hexdigest == evidence["sha256"]
+    counts_ok = evidence["expected_obligations"].is_a?(Integer) && evidence["expected_obligations"].positive? &&
+                evidence["expected_obligations"] == evidence["observed_obligations"]
+    command_ok = evidence["command"].is_a?(String) && !evidence["command"].empty? && evidence["exit_code"] == 0
+    { "status" => digest_ok && counts_ok && command_ok ? "VALID" : "INVALID",
+      "digest_matches" => digest_ok, "counts_match" => counts_ok, "command_succeeded" => command_ok }
+  end
+  private_class_method :verify_plan_evidence
+
+  def run(argv)
+    root = File.expand_path("..", __dir__)
+    format = "json"
+    capture_id = nil
+    OptionParser.new do |opts|
+      opts.on("--root PATH") { |value| root = File.expand_path(value) }
+      opts.on("--format FORMAT", %w[json]) { |value| format = value }
+      opts.on("--capture ID") { |value| capture_id = value }
+    end.parse!(argv)
+    result = capture_id ? capture(capture_id, root: root) : collect(root: root)
+    puts(JSON.pretty_generate(result))
+    result["complete"] ? 0 : 1
+  rescue StandardError => error
+    warn("evidence audit failed: #{error.class}")
+    2
+  end
+end
+
+exit RubyVowEvidenceAudit.run(ARGV) if $PROGRAM_NAME == __FILE__

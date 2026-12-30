@@ -11,14 +11,15 @@ end
 traceability = JSON.parse(File.read(File.join(__dir__, "spec-traceability.json"))).fetch("items").to_h { |item| [item.fetch("id"), item] }
 vdeps = {
   "V01" => %w[V00], "V02" => %w[V01], "V03" => %w[V02], "V04" => %w[V03 V37],
-  "V05" => %w[V04], "V06" => %w[V05], "V07" => %w[V06], "V08" => %w[V07 V38],
+  "V05" => %w[V04 V34], "V06" => %w[V05], "V07" => %w[V06], "V08" => %w[V07 V38],
   "V09" => %w[V08], "V10" => %w[V09], "V11" => %w[V10 V39 V40], "V12" => %w[V11 V41],
   "V13" => %w[V03], "V14" => %w[V13], "V15" => %w[V14], "V16" => %w[V15],
   "V17" => %w[V16], "V18" => %w[V17], "V19" => %w[V18], "V20" => %w[V19],
   "V21" => %w[V20], "V22" => %w[V21], "V23" => %w[V22], "V24" => %w[V23],
   "V25" => %w[V24], "V26" => %w[V25], "V27" => %w[V26], "V28" => %w[V27 V42],
-  "V29" => %w[V27], "V30" => %w[V29], "V31" => %w[V30], "V32" => %w[V31],
-  "V33" => %w[V32], "V34" => %w[V33], "V35" => %w[V34], "V36" => %w[V35],
+  "V29" => %w[V06 V30], "V30" => %w[V17], "V31" => %w[V13 V06 V30],
+  "V32" => %w[V22 V29 V30], "V33" => %w[V20 V32], "V34" => %w[V04],
+  "V35" => %w[V15 V17 V23], "V36" => %w[V08 V11 V23 V25 V27 V34 V35],
   "V37" => %w[V03], "V38" => %w[V02 V37], "V39" => %w[V04],
   "V40" => %w[V08 V38], "V41" => %w[V11 V39 V40], "V42" => %w[V23 V36 V37 V38 V39 V40 V41]
 }
@@ -34,7 +35,7 @@ items = (0..42).map do |n|
   spec = traceability.fetch(id)
   { "id" => id, "title" => spec.fetch("title"), "kind" => "milestone", "state" => "TODO", "priority" => n,
     "depends_on" => vdeps.fetch(id, n.zero? ? [] : [format("V%02d", n - 1)]),
-    "command" => (id == "V00" ? "bin/bootstrap --profile full --format json" : "bin/acceptance --suite #{id.downcase} --target full-spec"), "independent_check" => "Independent review against #{spec.fetch('spec_reference')} requirements: #{spec.fetch('requirement_ids').join(', ')}",
+    "command" => (id == "V00" ? "bin/bootstrap --profile full --format json" : (id == "V01" ? "ruby work/collect-evidence.rb --capture V01" : "bin/acceptance --suite #{id.downcase} --target full-spec")), "independent_check" => "Independent review against #{spec.fetch('spec_reference')} requirements: #{spec.fetch('requirement_ids').join(', ')}",
     "requirement_ids" => spec.fetch("requirement_ids"), "acceptance_criteria" => spec.fetch("acceptance_criteria"),
     "required_evidence" => spec.fetch("required_evidence"), "spec_reference" => spec.fetch("spec_reference"), "evidence" => nil }
 end

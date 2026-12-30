@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "kind": "task_evidence_summary",
+  "item_id": "T01",
+  "command": "bin/acceptance --suite t01 --target full-spec",
+  "exit_code": 0,
+  "status": "TESTED",
+  "complete": true,
+  "source_sha256": "2a692b7c39b97603262b0cccc1373b331b71abdd73d2a411e5636111adcd919a",
+  "acceptance_run_source_sha256": "7256dda6b0df691c0538028efac4a16a7278f2b4a26d1fe13e3ae5a1e02f073b",
+  "acceptance_report_sha256": "574a3093cb66db4ec75e8d1b65acae86c3bba5ad38526d2582f0611d8a55b2f8",
+  "obligations": {
+    "expected": 2,
+    "observed": 2
+  },
+  "test_counts": {
+    "expected": 2,
+    "executed": 2,
+    "assertions": 48,
+    "failed": 0,
+    "skipped": 0
+  }
+}
