@@ -184,9 +184,14 @@ module RubyVow
       if status == 'PROVED' && translation_checks.any? { |item| item[:status] != 'PROVED' }
         status = 'CONDITIONAL'
       end
-      translation_coverage_complete = !translation_checks.empty? &&
-        translation_checks.length == input.methods.count { |method| %w[verified total].include?(method[:mode]) } &&
-        translation_checks.map { |item| item[:target] }.uniq.length == translation_checks.length
+      translation_coverage_targets = input.methods.filter_map do |method|
+        method[:target] if %w[verified total].include?(method[:mode])
+      end.sort
+      checked_translation_targets = translation_checks.map { |item| item[:target] }
+      translation_coverage_complete = !translation_coverage_targets.empty? &&
+        checked_translation_targets.length == translation_coverage_targets.length &&
+        checked_translation_targets.uniq.length == checked_translation_targets.length &&
+        checked_translation_targets.sort == translation_coverage_targets
       translation_proved = translation_coverage_complete && translation_checks.all? { |item| item[:status] == 'PROVED' }
       goal_material = {
         'targets' => obligations.map { |o| o[:id].to_s.sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '') }.uniq.sort,
@@ -203,6 +208,7 @@ module RubyVow
         obligations: obligations, status: status, errors: errors,
         translation_checks: translation_checks,
         translation_certificates: translation_certificates,
+        translation_coverage_targets: translation_coverage_targets,
         translation_coverage_complete: translation_coverage_complete,
         translation_proved: translation_proved,
         translation_complete: translation_proved,
@@ -248,19 +254,28 @@ module RubyVow
         next unless evidence[:lean_valid] == true && evidence[:emitted_ruby_reparsed] == true
         proof_source = evidence[:lean_source]
         artifact_bytes = evidence[:emitted_ruby]
-        next unless proof_source.is_a?(String) && artifact_bytes.is_a?(String)
+        translation_source = evidence[:translation_source_ruby]
+        translation_source_digest = evidence[:translation_source_ruby_digest]
+        next unless proof_source.is_a?(String) && artifact_bytes.is_a?(String) && translation_source.is_a?(String)
+        next unless Digest::SHA256.hexdigest(translation_source) == translation_source_digest
         artifact_digest = Digest::SHA256.hexdigest(artifact_bytes)
         next unless evidence[:emitted_ruby_digest] == artifact_digest && evidence[:reparsed_artifact_digest] == artifact_digest
 
         certificate = {
           schema: 1, status: 'K_CERTIFICATE_READY', promotion_eligible: false,
           target: check[:target], obligation_id: obligation[:id], scope: obligation[:scope],
-          source: { digest: source_digest, body_digest: evidence[:source_body_digest], k_ast_digest: evidence[:source_k_ast_digest] },
+          source: { digest: source_digest, body_digest: evidence[:source_body_digest], k_ast_digest: evidence[:source_k_ast_digest],
+                    normalized_ruby: translation_source, normalized_ruby_digest: translation_source_digest,
+                    node_certificate: evidence[:translation_node_certificate],
+                    node_certificate_digest: evidence[:translation_node_certificate_digest],
+                    node_certificate_error: evidence[:translation_node_certificate_error],
+                    node_certificate_status: evidence[:translation_node_certificate_status] },
           proof: { source: proof_source, digest: Digest::SHA256.hexdigest(proof_source),
                    kernel_valid: true, used_axioms: evidence[:used_axioms] || [],
                    approved_axiom_types: evidence[:approved_axiom_types] || {} },
           artifact: { bytes: artifact_bytes, digest: artifact_digest,
-                      reparsed_digest: evidence[:reparsed_artifact_digest], body_digest: evidence[:emitted_body_digest] },
+                      reparsed_digest: evidence[:reparsed_artifact_digest], body_digest: evidence[:emitted_body_digest],
+                      target: evidence[:emitted_target] },
           assumptions: obligation[:assumptions], tcb: obligation[:trusted_components] || []
         }
         certificate[:certificate_digest] = Digest::SHA256.hexdigest(JSON.generate(canonical_json_material(certificate)))

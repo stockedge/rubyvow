@@ -260,7 +260,18 @@ module RubyVow
           begin
             require 'prism'
             parsed = Prism.parse(bytes)
-            next unless parsed.success? && parsed.value.statements.body.any? { |node| node.respond_to?(:name) && node.name == :__rubyvow_emitted }
+            next unless parsed.success?
+            target_match = check['target'].to_s.match(/\A([A-Z]\w*)\.(\w+[!?=]?)\z/)
+            next unless target_match
+            class_name, method_name = target_match.captures
+            classes = (parsed.value.statements&.body || []).select do |node|
+              node.is_a?(Prism::ClassNode) && node.constant_path.is_a?(Prism::ConstantReadNode) && node.constant_path.name.to_s == class_name
+            end
+            next unless classes.length == 1
+            methods = (classes.first.body&.body || []).select do |node|
+              node.is_a?(Prism::DefNode) && node.name.to_s == method_name && node.receiver.is_a?(Prism::SelfNode)
+            end
+            next unless methods.length == 1
           rescue LoadError, StandardError
             next
           end

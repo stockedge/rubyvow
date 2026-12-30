@@ -66,7 +66,9 @@ module RubyVow
 
       def parse_type_declarations(lines, errors)
         types = {}
+        method_body_lines = frontend_method_body_lines(lines)
         lines.each_with_index do |line, index|
+          next if method_body_lines.include?(index)
           m = line.strip.match(/\A(type|newtype)\s+([A-Z]\w*)\s*=\s*([A-Z]\w*)(?:\s+where\s+(.+))?\z/)
           next unless m
           kind, name, base, refinement = m.captures
@@ -100,8 +102,10 @@ module RubyVow
       # record layout from constructor use sites.
       def parse_record_declarations(lines, errors, enum_declarations)
         records = {}
+        method_body_lines = frontend_method_body_lines(lines)
         lines.each_with_index do |line, index|
           text = line.strip
+          next if method_body_lines.include?(index)
           next unless text.match?(/\Arecord\b/)
           match = text.match(/\Arecord\s+([A-Z]\w*)\s*\((.*)\)\z/)
           unless match
@@ -139,9 +143,26 @@ module RubyVow
         records
       end
 
+      # Match the frontend's supported method boundary rule so declaration
+      # scans do not reinterpret Ruby body expressions such as `record = x`.
+      # Top-level malformed record declarations still reach the diagnostic
+      # path regardless of their indentation.
+      def frontend_method_body_lines(lines)
+        body_lines = {}
+        lines.each_with_index do |line, index|
+          next unless line.match?(/^\s*(?:verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?\s*\(/)
+          close = ((index + 1)...lines.length).find { |cursor| lines[cursor].strip == 'end' }
+          next unless close
+          ((index + 1)...close).each { |cursor| body_lines[cursor] = true }
+        end
+        body_lines
+      end
+
       def parse_exception_declarations(lines, errors)
         exceptions = {}
+        method_body_lines = frontend_method_body_lines(lines)
         lines.each_with_index do |line, index|
+          next if method_body_lines.include?(index)
           text = line.strip
           next unless text.match?(/\Aexception\b/)
           match = text.match(/\Aexception\s+([A-Z]\w*(?:::[A-Z]\w*)*)\z/)
@@ -161,7 +182,9 @@ module RubyVow
 
       def parse_specfuns(lines, errors)
         functions = {}
+        method_body_lines = frontend_method_body_lines(lines)
         lines.each_with_index do |line, index|
+          next if method_body_lines.include?(index)
           match = line.strip.match(/\Aspecfun\s+([a-z_]\w*[!?]?)\((.*?)\)\s*->\s*(Integer|Bool)\s*\z/)
           next unless match
           name, params_text, result_type = match.captures

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'prism_bridge'
+
 module RubyVow
   module Verification
     # K correspondence checker for the source subset. Prism nodes are lowered
@@ -19,8 +21,15 @@ module RubyVow
         return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_TARGET_MISSING', message: "Target #{target} is not declared" }], reason_codes: ['K_UNSUPPORTED'] } unless method
         class_name = method[:class_name]
         return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_STATIC_REQUIRED', message: 'K frontend lowering currently requires a class static method' }], reason_codes: ['K_UNSUPPORTED'] } unless class_name && method[:singleton]
+        class_declarations = source.lines.filter_map do |line|
+          match = line.match(/\A\s*class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\b/)
+          match && match[1]
+        end
+        unless class_declarations == [class_name]
+          return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_SOURCE_CLASS_SCOPE', message: 'K source normalization accepts exactly the target class and rejects extra or competing class declarations' }], reason_codes: ['K_UNSUPPORTED'] }
+        end
 
-        ruby = erase_frontend_syntax(source, frontend.methods)
+        ruby = erase_frontend_syntax(frontend.methods, class_name)
         exceptions = method[:clauses].select { |clause| clause[:kind] == 'fails' }.flat_map { |clause| clause[:text].split(',').map(&:strip) }
         builtin_exceptions = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
         missing_exceptions = exceptions - frontend.exceptions.keys - builtin_exceptions
@@ -109,11 +118,14 @@ module RubyVow
         artifact_type = infer_ir_type(target_ir_tree, environment_types)
         raise ArgumentError, 'source and emitted Ruby artifact have incompatible K types' unless compatible_k_types?(source_type, artifact_type)
         target_term = emit_ir_ast(target_ir_tree)
-        emitted_method = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(target_ir_tree)}\nend"
-        emitted_ruby = [@record_runtime_source, emitted_method].reject(&:empty?).join("\n")
+        emitted_method = "  def self.#{@target_name}(#{params.join(', ')})\n    #{emit_ruby_ast(target_ir_tree)}\n  end"
+        emitted_class = "class #{@target_class_name}\n#{emitted_method}\nend"
+        emitted_ruby = [@record_runtime_source, emitted_class].reject(&:empty?).join("\n") + "\n"
         reparsed_ruby = Prism.parse(emitted_ruby)
         raise ArgumentError, 'emitted Ruby does not reparse' unless reparsed_ruby.success?
-        reparsed_method = find_method(reparsed_ruby.value, '__rubyvow_emitted')
+        reparsed_method = find_method(reparsed_ruby.value, @target_name)
+        raise ArgumentError, 'reparsed emitted method is not the target class singleton method' unless
+          method_in_class?(reparsed_ruby.value, reparsed_method, @target_class_name, singleton: true)
         reparsed_ir_tree = compile_ir_sequence(reparsed_method.body, nil)
         raise ArgumentError, 'reparsed emitted Ruby differs from selected IR artifact' unless reparsed_ir_tree == target_ir_tree
         raise ArgumentError, 'independent IR lowering differs from emitted Ruby artifact' if ir_override.nil? && reparsed_ir_tree != ir_tree
@@ -132,6 +144,14 @@ module RubyVow
           end
         end
         if lean[:valid]
+          emitted_target = { class_name: @target_class_name, method_name: @target_name, singleton: true, parameters: params }
+          node_certificate = begin
+            PrismBridge.rows_for(PrismBridge.selected_body(augmented_source, emitted_target))
+          rescue ArgumentError, KeyError, TypeError => error
+            { rows: nil, error: error.message }
+          end
+          node_rows = node_certificate.is_a?(Array) ? node_certificate : node_certificate[:rows]
+          node_error = node_certificate.is_a?(Hash) ? node_certificate[:error] : nil
           assumptions = ['Prism-to-K and K-to-Lean encoders preserve source semantics', 'method inputs inhabit the declared K types']
           trusted_components = ['Prism parser', 'RubyVow source/IR lowering', 'Lean kernel', 'CRuby parser and runtime']
           unless @record_declarations.empty?
@@ -144,11 +164,18 @@ module RubyVow
                          evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true,
                                      used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {},
                                      source_term: source_term, ir_term: target_term,
+                                     translation_source_ruby: augmented_source,
+                                     translation_source_ruby_digest: Digest::SHA256.hexdigest(augmented_source),
+                                     translation_node_certificate: node_rows,
+                                     translation_node_certificate_digest: node_rows && Digest::SHA256.hexdigest(JSON.generate(node_rows)),
+                                     translation_node_certificate_error: node_error,
+                                     translation_node_certificate_status: node_rows ? 'SOURCE_DERIVED_UNREPLAYED' : 'UNAVAILABLE',
                                      source_body_digest: digest_prism_body(method.body), source_k_ast_digest: Digest::SHA256.hexdigest(JSON.generate(source_tree)),
                                      reparsed_ir_term: emit_ir_ast(reparsed_ir_tree), reparsed_ir_tree: reparsed_ir_tree,
                                      reparsed_ir_digest: Digest::SHA256.hexdigest(JSON.generate(reparsed_ir_tree)),
                                      emitted_body_digest: digest_prism_body(reparsed_method.body),
                                      emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true,
+                                     emitted_target: emitted_target,
                                      record_declarations: @record_declarations, record_field_types: @record_field_types,
                                      record_runtime: @record_runtime_source,
                                      record_runtime_digest: Digest::SHA256.hexdigest(@record_runtime_source),
@@ -336,27 +363,30 @@ module RubyVow
         environment
       end
 
-      def erase_frontend_syntax(source, methods)
-        by_line = methods.to_h { |method| [method[:header_line], method] }
-        in_specfun = false
-        source.lines.each_with_index.filter_map do |line, index|
-          number = index + 1
-          stripped = line.strip
-          if in_specfun
-            in_specfun = false if stripped == 'end'
-            next
-          end
-          if stripped.match?(/\Aspecfun\b/)
-            in_specfun = true
-            next
-          end
-          next if stripped.match?(/\A(?:type|newtype|record|exception|enum)\b/)
-          if (method = by_line[number])
-            next "#{' ' * (line.bytesize - line.lstrip.bytesize)}def self.#{method[:name]}(#{method[:params].map { |parameter| parameter[:name] }.join(', ')})\n"
-          end
-          next if stripped.match?(/\A(?:requires|ensures|ensures_on|decreases|fails|no_raise|pure)\b/)
-          line
-        end.join
+      # Rebuild only frontend-recognized methods from the bodies that the
+      # frontend parsed. This avoids editing source lines by keyword, which
+      # could accidentally erase a string or heredoc whose contents resemble
+      # a declaration or contract clause.
+      def erase_frontend_syntax(methods, class_name)
+        selected = methods.select { |method| method[:class_name] == class_name && method[:singleton] }
+        raise ArgumentError, 'K frontend has no static methods for target class' if selected.empty?
+        raise ArgumentError, 'K frontend methods must have unique names' unless selected.map { |method| method[:name] }.uniq.length == selected.length
+
+        definitions = selected.map do |method|
+          params = method[:params].map { |parameter| parameter[:name] }.join(', ')
+          "  def self.#{method[:name]}(#{params})\n    #{method.fetch(:body)}\n  end"
+        end
+        "class #{class_name}\n#{definitions.join("\n")}\nend\n"
+      end
+
+      def method_in_class?(root, method, class_name, singleton:)
+        classes = (root.statements&.body || []).select do |node|
+          node.is_a?(Prism::ClassNode) && node.constant_path.is_a?(Prism::ConstantReadNode) && node.constant_path.name.to_s == class_name
+        end
+        return false unless classes.length == 1
+        body = classes.first.body&.body || []
+        return false unless body.include?(method)
+        method.respond_to?(:receiver) && (method.receiver.is_a?(Prism::SelfNode) == singleton)
       end
 
       def find_method(root, name)

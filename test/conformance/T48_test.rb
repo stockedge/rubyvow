@@ -52,7 +52,7 @@ class T48DependencyClosureTest < Minitest::Test
   end
 
   def test_translation_gate_binds_every_target_to_reparsed_generated_ruby_bytes
-    bytes = "def __rubyvow_emitted(x)\n x + 1\nend\n"
+    bytes = "class Counter\n  def self.bump(x)\n    x + 1\n  end\nend\n"
     digest = Digest::SHA256.hexdigest(bytes)
     report = {
       'target' => ['Counter.bump'], 'translation_complete' => true,
@@ -77,6 +77,17 @@ class T48DependencyClosureTest < Minitest::Test
     tampered = Marshal.load(Marshal.dump(report))
     tampered['translation_checks'][0]['obligations'][0]['evidence']['emitted_ruby'] += "# changed\n"
     assert_equal 'TRANSLATION_ARTIFACT_MISSING', @checker.validate_translation(tampered, manifest).dig(:errors, 0, :code)
+
+    wrong_target = Marshal.load(Marshal.dump(report))
+    wrong_bytes = "class Counter\n  def self.other(x)\n    x + 1\n  end\nend\n"
+    wrong_digest = Digest::SHA256.hexdigest(wrong_bytes)
+    wrong_evidence = wrong_target['translation_checks'][0]['obligations'][0]['evidence']
+    wrong_evidence['emitted_ruby'] = wrong_bytes
+    wrong_evidence['emitted_ruby_digest'] = wrong_digest
+    wrong_evidence['reparsed_artifact_digest'] = wrong_digest
+    wrong_manifest = Marshal.load(Marshal.dump(manifest))
+    wrong_manifest['generated_artifacts'][0]['digest'] = wrong_digest
+    assert_equal 'TRANSLATION_ARTIFACT_MISSING', @checker.validate_translation(wrong_target, wrong_manifest).dig(:errors, 0, :code)
   end
 
   def test_translation_gate_rejects_target_alias_and_conditional_proof

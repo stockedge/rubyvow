@@ -244,6 +244,43 @@ class T35KCorrespondenceTest < Minitest::Test
     refute_nil stale_artifact.dig(:obligations, 0, :counterexample)
   end
 
+  def test_frontend_erasure_uses_parsed_method_bodies_not_keyword_line_prefixes
+    method = { class_name: 'Rule', singleton: true, name: 'apply', params: [{ name: 'x' }], body: "'record remains a Ruby string'" }
+    lowered = K.new.send(:erase_frontend_syntax, [method], 'Rule')
+    assert_includes lowered, "'record remains a Ruby string'"
+    parsed = Prism.parse(lowered)
+    assert parsed.success?, parsed.errors.map(&:message).join('; ')
+
+    source = <<~RBV
+      class Rule
+        verified def self.apply(x: Integer) -> Integer
+          ensures result == x + 1
+          record = x + 1
+        end
+      end
+    RBV
+    frontend = RubyVow::Frontend::Source.new('input.rbv', source).parse
+    assert_empty frontend.errors
+    translated = K.new.check_frontend(source, target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', translated[:status], translated.inspect
+    assert_includes translated.dig(:obligations, 0, :evidence, :translation_source_ruby), 'record = x + 1'
+    unindented_body = source.sub('          record = x + 1', 'record = x + 1')
+    assert_empty RubyVow::Frontend::Source.new('input.rbv', unindented_body).parse.errors
+
+    malformed_top_level = RubyVow::Frontend::Source.new('input.rbv', "  record malformed\n").parse
+    assert_equal 'INVALID_RECORD', malformed_top_level.errors.first[:code]
+
+    competing_class = source + "\nclass Other\nend\n"
+    rejected = K.new.check_frontend(competing_class, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected[:status]
+    assert_equal 'K_SOURCE_CLASS_SCOPE', rejected.dig(:errors, 0, :code)
+
+    unknown_record = "record Phantom(value: MissingType)\n" + source
+    rejected_record = K.new.check_frontend(unknown_record, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected_record[:status]
+    assert_equal 'FRONTEND_UNKNOWN_TYPE', rejected_record.dig(:errors, 0, :code)
+  end
+
   def test_static_nonrecursive_helper_is_inlined_into_independent_k_and_ir_terms
     source = <<~RUBY
       class Rule
@@ -364,9 +401,10 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'Point = Data.define(:left, :middle, :right)', record_evidence[:record_runtime]
     assert_includes record_result.dig(:obligations, 0, :assumptions), 'declared records are generated as ordered immutable CRuby Data.define classes'
     assert_equal Digest::SHA256.hexdigest(record_evidence[:record_runtime]), record_evidence[:record_runtime_digest]
-    runtime_host = Class.new
-    runtime_host.class_eval(record_evidence.fetch(:emitted_ruby), 'rubyvow-t35-record.rb', 1)
-    assert_equal 7, runtime_host.new.__rubyvow_emitted(5)
+    runtime_host = Module.new
+    runtime_host.module_eval(record_evidence.fetch(:emitted_ruby), 'rubyvow-t35-record.rb', 1)
+    rule_runtime = runtime_host.const_get(:Rule)
+    assert_equal 7, rule_runtime.project(5)
     point = runtime_host.const_get(:Point).new(5, 6, 7)
     assert_raises(NoMethodError) { point.right = 8 }
 
@@ -384,10 +422,10 @@ class T35KCorrespondenceTest < Minitest::Test
                                    parameter_types: { 'point' => 'Point' }, record_declarations: declarations)
     assert_equal 'CONDITIONAL', parameter_result[:status], parameter_result.inspect
     assert parameter_result.dig(:obligations, 0, :evidence, :lean_valid)
-    parameter_runtime = Class.new
-    parameter_runtime.class_eval(parameter_result.dig(:obligations, 0, :evidence, :emitted_ruby), 'rubyvow-t35-record-parameter.rb', 1)
+    parameter_runtime = Module.new
+    parameter_runtime.module_eval(parameter_result.dig(:obligations, 0, :evidence, :emitted_ruby), 'rubyvow-t35-record-parameter.rb', 1)
     record_value = parameter_runtime.const_get(:Point).new(1, 2, 9)
-    assert_equal 9, parameter_runtime.new.__rubyvow_emitted(record_value)
+    assert_equal 9, parameter_runtime.const_get(:Rule).project_parameter(record_value)
 
     local_record = <<~RUBY
       class Rule
@@ -597,7 +635,7 @@ class T35KCorrespondenceTest < Minitest::Test
       class Rule
         verified def self.apply(x: Integer) -> Integer
           ensures result == x + 1
-          x + 1
+          record = x + 1
         end
       end
     RBV
@@ -608,29 +646,42 @@ class T35KCorrespondenceTest < Minitest::Test
       assert_equal ['Rule.apply'], report[:target]
       assert_equal ['CONDITIONAL'], report[:translation_checks].map { |item| item[:status] }
       assert_equal true, report[:translation_coverage_complete]
+      assert_equal ['Rule.apply'], report[:translation_coverage_targets]
       assert_equal false, report[:translation_proved]
       assert_equal false, report[:translation_complete]
       correspondence = report.dig(:translation_checks, 0, :obligations, 0)
       assert_equal 'CONDITIONAL', correspondence[:status]
       assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
+      assert_equal({ class_name: 'Rule', method_name: 'apply', singleton: true, parameters: ['x'] }, correspondence.dig(:evidence, :emitted_target))
+      node_rows = correspondence.dig(:evidence, :translation_node_certificate)
+      assert_equal 'bind', node_rows.first['ast_tag']
+      assert_equal 'record', node_rows.first['payload']
+      assert_equal 'SOURCE_DERIVED_UNREPLAYED', correspondence.dig(:evidence, :translation_node_certificate_status)
+      assert_equal Digest::SHA256.hexdigest(JSON.generate(node_rows)), correspondence.dig(:evidence, :translation_node_certificate_digest)
+      assert_match(/class Rule\s+def self\.apply\(x\)/, correspondence.dig(:evidence, :emitted_ruby))
+      assert_includes correspondence.dig(:evidence, :translation_source_ruby), 'record = x + 1'
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_body_digest))
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_k_ast_digest))
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :emitted_body_digest))
       certificate = report.fetch(:translation_certificates).fetch(0)
       assert_equal 'K_CERTIFICATE_READY', certificate[:status]
       assert_equal false, certificate[:promotion_eligible]
+      assert_equal correspondence.dig(:evidence, :translation_source_ruby), certificate.dig(:source, :normalized_ruby)
+      assert_equal correspondence.dig(:evidence, :translation_node_certificate), certificate.dig(:source, :node_certificate)
+      assert_equal correspondence.dig(:evidence, :emitted_target), certificate.dig(:artifact, :target)
       assert_equal correspondence.dig(:evidence, :emitted_ruby), certificate.dig(:artifact, :bytes)
       assert_equal Digest::SHA256.hexdigest(certificate.dig(:proof, :source)), certificate.dig(:proof, :digest)
       assert_equal Digest::SHA256.hexdigest(JSON.generate(RubyVow::Core.canonical_json_material(certificate.reject { |key, _value| key == :certificate_digest }))), certificate[:certificate_digest]
       tampered_certificate = Marshal.load(Marshal.dump(report))
       tampered_certificate[:translation_certificates][0][:artifact][:bytes] += "# changed\n"
       rejected_certificate = RubyVow::Core.replay_translation_certificates(path, tampered_certificate)
-      assert_equal 'K_CERTIFICATE_MISMATCH', rejected_certificate.dig(:errors, 0, :code)
+      assert_equal 'K_CERTIFICATE_MISMATCH', rejected_certificate.dig(:errors, 0, :code), rejected_certificate.inspect
       duplicate_certificate = Marshal.load(Marshal.dump(report))
       duplicate_certificate[:translation_certificates] << duplicate_certificate[:translation_certificates].first.dup
       rejected_duplicate = RubyVow::Core.replay_translation_certificates(path, duplicate_certificate)
       assert_equal 'K_CERTIFICATE_DUPLICATE_TARGET', rejected_duplicate.dig(:errors, 0, :code)
-      assert_equal true, report[:obligations].all? { |item| item[:claim].start_with?('requires ->') }
+      assert_equal ['all declared ensures hold'], report[:obligations].map { |item| item[:claim] }
+      assert_equal ['UNKNOWN'], report[:obligations].map { |item| item[:status] }
       assert_nil RubyVow::DependencyClosure.replay_translation(path, report)
       tampered_translation = Marshal.load(Marshal.dump(report))
       tampered_translation[:translation_checks][0][:status] = 'PROVED'

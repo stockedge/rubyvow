@@ -1,0 +1,111 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "tmpdir"
+require "fileutils"
+require "digest"
+require_relative "../work/capture-aggregate-evidence"
+
+class AggregateEvidenceCaptureTest < Minitest::Test
+  ROOT = File.expand_path("..", __dir__)
+
+  def test_captures_a_current_direct_suite_as_unreviewed_candidate_without_changing_plan
+    before_plan = Digest::SHA256.file(File.join(ROOT, "work", "plan.json")).hexdigest
+    Dir.mktmpdir("aggregate-evidence-capture", File.join(ROOT, "work")) do |dir|
+      report_path = File.join(dir, "current-report.json")
+      output_dir = File.join(dir, "evidence")
+      File.write(report_path, JSON.generate(valid_report))
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], root: ROOT,
+        output_dir: output_dir)
+
+      assert_equal 1, result.fetch("items_captured"), result.inspect
+      assert_equal 97, result.fetch("plan_item_count")
+      assert_equal 54, result.fetch("direct_T_item_count")
+      assert_includes result.fetch("captured_direct_T_ids"), "T32"
+      assert_equal "INCOMPLETE_CAPTURE", result.fetch("coverage_status")
+      item = result.fetch("reports").first.fetch("items").first
+      assert_equal "T32", item.fetch("item_id")
+      assert_equal "NOT_REVIEWED", item.fetch("independent_review_status")
+      refute item.fetch("approved")
+      evidence = JSON.parse(File.read(File.join(output_dir, "T32.json")))
+      assert_equal "CAPTURED_UNREVIEWED", evidence.fetch("status")
+      assert_equal "bin/acceptance --suite t32 --target full-spec", evidence.fetch("replay_command")
+      assert_equal "ruby -I lib test/conformance/T32_test.rb", evidence.fetch("observed_command")
+      assert_equal({ "expected_runs" => 1, "observed_runs" => 1, "missing_runs" => 0 },
+        evidence.fetch("test_execution_counts"))
+      assert_equal "NOT_ASSESSED", evidence.dig("plan_acceptance", "assessment_status")
+      binding = evidence.fetch("source_bindings").find { |entry| entry.fetch("source_path") == "test/conformance/T32_test.rb" }
+      assert_equal Digest::SHA256.file(File.join(ROOT, binding.fetch("source_path"))).hexdigest, binding.fetch("digest")
+      assert_equal before_plan, Digest::SHA256.file(File.join(ROOT, "work", "plan.json")).hexdigest
+      assert_equal false, result.fetch("plan_updated")
+    end
+  end
+
+  def test_rejects_failed_incomplete_stale_and_tampered_aggregate_inputs
+    Dir.mktmpdir("aggregate-evidence-rejections", File.join(ROOT, "work")) do |dir|
+      [
+        ["incomplete", ->(report) { report["complete"] = false }, "aggregate_incomplete_or_failed"],
+        ["failed", ->(report) { report["status"] = "REFUTED" }, "aggregate_incomplete_or_failed"],
+        ["stale-plan", ->(report) { report["plan_digest"] = "0" * 64 }, "plan_digest_stale"],
+        ["stale-source", ->(report) { report["repository_manifest"][0]["digest"] = "0" * 64 }, "repository_source_inventory_stale"],
+        ["bad-counts", ->(report) { report["suites"][0]["executed"] = 0; report["totals"]["tests_executed"] = 0 }, "suite_failed_incomplete_or_skipped"]
+      ].each do |name, mutate, expected_reason|
+        report = valid_report
+        mutate.call(report)
+        path = File.join(dir, "#{name}.json")
+        File.write(path, JSON.generate(report))
+        result = RubyVowAggregateEvidenceCapture.capture(report_paths: [path], root: ROOT,
+          output_dir: File.join(dir, "out-#{name}"))
+        rejected = result.fetch("reports").first
+        assert_equal "REJECTED", rejected.fetch("status"), name
+        assert_equal expected_reason, rejected.fetch("reason"), name
+        refute File.exist?(File.join(dir, "out-#{name}", "T32.json")), name
+      end
+    end
+  end
+
+  def test_rejects_duplicate_item_evidence_across_reports
+    Dir.mktmpdir("aggregate-evidence-duplicate", File.join(ROOT, "work")) do |dir|
+      paths = 2.times.map do |n|
+        path = File.join(dir, "#{n}.json")
+        File.write(path, JSON.generate(valid_report))
+        path
+      end
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: paths, root: ROOT,
+        output_dir: File.join(dir, "out"))
+      assert_equal 0, result.fetch("items_captured", -1), result.inspect
+      assert result.fetch("reports").all? { |report| report.fetch("status") == "REJECTED" }
+    end
+  end
+
+  private
+
+  def valid_report
+    inventory = RubyVow::Acceptance.source_inventory(root: ROOT)
+    manifest_digest = RubyVow::Acceptance.source_inventory_digest(inventory)
+    item = JSON.parse(File.read(File.join(ROOT, "work", "plan.json"))).fetch("items").find { |row| row.fetch("id") == "T32" }
+    test_path = "test/conformance/T32_test.rb"
+    source_manifest = RubyVowAggregateEvidenceCapture.source_manifest_for_suite("t32", [test_path], ROOT)
+    test_manifest_digest = Digest::SHA256.hexdigest(source_manifest.map { |row| "#{row.fetch('source_path')}:#{row.fetch('digest')}" }.join("\n"))
+    suite = {
+      "name" => "t32", "status" => "TESTED", "expected" => 1, "executed" => 1,
+      "unexecuted_suites" => 0, "unexecuted_tests" => 0, "assertions" => 4,
+      "failed" => 0, "skipped" => 0, "output" => "1 runs, 4 assertions, 0 failures, 0 errors, 0 skips\n",
+      "error" => "", "evidence_digest" => nil, "test_manifest_digest" => test_manifest_digest,
+      "command" => "ruby -I lib #{test_path}", "exit_code" => 0
+    }
+    suite["evidence_digest"] = Digest::SHA256.hexdigest(suite.fetch("output") + suite.fetch("error"))
+    log = %w[command output error exit_code expected executed failed skipped].to_h { |key| [key, suite.fetch(key)] }
+    suite["execution_log_digest"] = Digest::SHA256.hexdigest(JSON.generate(log))
+    {
+      "schema" => 3, "run_id" => "fixture-parser-test", "target" => "full-spec",
+      "status" => "TESTED", "complete" => true, "source_digest" => manifest_digest,
+      "repository_manifest" => inventory, "repository_manifest_digest" => manifest_digest,
+      "plan_digest" => Digest::SHA256.file(File.join(ROOT, "work", "plan.json")).hexdigest,
+      "suites" => [suite],
+      "totals" => { "suites_expected" => 1, "suites_executed" => 1, "suites_unexecuted" => 0,
+        "suites_failed" => 0, "tests_expected_known" => 1, "tests_executed" => 1,
+        "tests_unexecuted_known" => 0, "tests_failed" => 0, "unknown_test_count_suites" => 0 }
+    }
+  end
+end
