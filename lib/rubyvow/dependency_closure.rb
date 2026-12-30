@@ -89,7 +89,7 @@ module RubyVow
 
     # Candidate replay proves only that the supplied source and proof artifacts
     # agree under the local replay checker. It never grants release authority.
-    def replay_candidate(report:, manifest:, repository_root: File.expand_path('../..', __dir__))
+    def replay_candidate(report:, manifest:, repository_root: File.expand_path('../..', __dir__), candidate_source_root: nil)
       doc = stringify(report)
       lock = stringify(manifest)
       return rejected('DEPENDENCY_INPUT_INVALID', 'report and manifest must be objects') unless doc.is_a?(Hash) && lock.is_a?(Hash)
@@ -97,10 +97,10 @@ module RubyVow
       return rejected('SYNTHETIC_INPUT_FORBIDDEN', 'synthetic or fixture input cannot authorize a release build') if lock['artifact_kind'] != 'release_source' || lock['synthetic_fixture'] == true
       shape_error = candidate_report_shape(doc)
       return shape_error if shape_error
-      manifest_error = validate_manifest(doc, lock, repository_root)
+      manifest_error = validate_manifest(doc, lock, repository_root, candidate_source_root: candidate_source_root)
       return manifest_error if manifest_error
       root = File.realpath(repository_root)
-      source_paths = normalize_sources(lock['source_manifest'], root)
+      source_paths = normalize_sources(lock['source_manifest'], root, candidate_source_root: candidate_source_root)
       return unknown('INDEPENDENT_REPLAY_SCOPE_UNSUPPORTED', 'candidate source replay currently requires one source file per report') unless source_paths.length == 1
 
       require_relative 'evidence_checker'
@@ -201,7 +201,7 @@ module RubyVow
       candidate_report_shape(doc)
     end
 
-    def validate_manifest(doc, manifest, repository_root)
+    def validate_manifest(doc, manifest, repository_root, candidate_source_root: nil)
       required = %w[targets source_manifest expected_keys allowed_axiom_types]
       missing = required.reject { |key| manifest.key?(key) }
       return rejected('BUILD_MANIFEST_FIELDS', "manifest fields missing: #{missing.join(', ')}") unless missing.empty?
@@ -212,8 +212,8 @@ module RubyVow
       allowed = manifest['allowed_axiom_types']
       return rejected('AXIOM_POLICY_INVALID', 'allowed_axiom_types must map string names to string types') unless allowed.is_a?(Hash) && allowed.all? { |name, type| name.is_a?(String) && type.is_a?(String) && !type.empty? }
       root = File.realpath(repository_root)
-      manifest_sources = normalize_sources(manifest['source_manifest'], root)
-      report_sources = normalize_sources(doc['input_manifest'], root)
+      manifest_sources = normalize_sources(manifest['source_manifest'], root, candidate_source_root: candidate_source_root)
+      report_sources = normalize_sources(doc['input_manifest'], root, candidate_source_root: candidate_source_root)
       return rejected('SOURCE_MANIFEST_MISMATCH', 'build and checker source manifests differ') unless manifest_sources == report_sources
       nil
     rescue Errno::ENOENT, ArgumentError => error
@@ -545,12 +545,28 @@ module RubyVow
         errors: [{ code: code, message: message }] }
     end
 
-    def normalize_sources(sources, root)
+    def normalize_sources(sources, root, candidate_source_root: nil)
       raise ArgumentError, 'source manifest must be a nonempty array' unless sources.is_a?(Array) && !sources.empty?
+      allowed_roots = [File.realpath(root)]
+      if candidate_source_root
+        candidate_root = File.realpath(candidate_source_root)
+        raise ArgumentError, 'candidate source root must be a directory' unless File.directory?(candidate_root)
+        allowed_roots << candidate_root unless allowed_roots.include?(candidate_root)
+      end
       normalized = sources.map do |entry|
         raise ArgumentError, 'source manifest entry is malformed' unless entry.is_a?(Hash) && entry['path'] && entry['digest']
-        path = File.realpath(entry['path'])
-        raise ArgumentError, 'source path escapes the repository root' unless path.start_with?(root + File::SEPARATOR)
+        lexical = File.expand_path(entry['path'])
+        allowed_root = allowed_roots.select { |allowed| lexical.start_with?(allowed + File::SEPARATOR) }.max_by(&:length)
+        raise ArgumentError, 'source path escapes trusted and candidate roots' unless allowed_root
+        relative = lexical.delete_prefix(allowed_root + File::SEPARATOR)
+        cursor = allowed_root
+        relative.split(/[\\\/]/).each do |part|
+          cursor = File.join(cursor, part)
+          raise ArgumentError, "source path contains a symlink: #{cursor}" if File.lstat(cursor).symlink?
+        end
+        path = File.realpath(lexical)
+        raise ArgumentError, 'source path escapes its permitted root' unless path.start_with?(allowed_root + File::SEPARATOR)
+        raise ArgumentError, "source is not a regular file: #{path}" unless File.file?(path)
         raise ArgumentError, "source digest mismatch: #{path}" unless Digest::SHA256.file(path).hexdigest == entry['digest']
         { 'path' => path, 'digest' => entry['digest'] }
       end.sort_by { |entry| entry['path'] }

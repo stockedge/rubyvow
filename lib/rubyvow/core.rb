@@ -83,8 +83,15 @@ module RubyVow
       Digest::SHA256.hexdigest(JSON.generate({ ruby: RUBY_VERSION, prism: Prism::VERSION, settings: settings }))
     end
 
-    def check(path, source_path: nil, replay_candidate: false)
+    def check(path, source_path: nil, replay_candidate: false, candidate_root: nil)
+      candidate_root = File.realpath(candidate_root) if candidate_root
       source = File.binread(path)
+      if candidate_root
+        candidate_path = File.realpath(path)
+        unless candidate_path.start_with?(candidate_root + File::SEPARATOR)
+          raise ArgumentError, 'candidate source must remain inside the explicit candidate root'
+        end
+      end
       input = Frontend::Source.new(path, source, source_path: source_path).parse
       state_class_source = File.extname(path) == '.rbv' && source.match?(/^\s*verified\s+class\s+/)
       loop_source = File.extname(path) == '.rbv' && source.include?('total def sum(xs: Seq[Integer]) -> Integer')
@@ -236,7 +243,7 @@ module RubyVow
           errors: Array(independent_result[:errors])
         }
       end
-      report[:translation_certificate_replay] = replay_translation_certificates(path, report) if replay_candidate
+      report[:translation_certificate_replay] = replay_translation_certificates(path, report, candidate_root: candidate_root) if replay_candidate
       report
     rescue Errno::ENOENT => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('INPUT_NOT_FOUND', e.message, nil, nil)], reason_codes: ['INPUT_NOT_FOUND'] }
@@ -298,7 +305,7 @@ module RubyVow
     # Reuse the release candidate checker as a non-promoting independent
     # replay. Its source checker runs in an isolated process; its translation
     # checker regenerates each K proof and exact Ruby artifact from the source.
-    def replay_translation_certificates(path, report)
+    def replay_translation_certificates(path, report, candidate_root: nil)
       certificates = Array(report[:translation_certificates])
       checks = Array(report[:translation_checks])
       targets = Array(report[:target])
@@ -348,7 +355,8 @@ module RubyVow
         end,
         allowed_axiom_types: Verification::Lean::APPROVED_AXIOM_TYPES
       }
-      replay = DependencyClosure.replay_candidate(report: report, manifest: manifest, repository_root: root)
+      replay = DependencyClosure.replay_candidate(report: report, manifest: manifest, repository_root: root,
+        candidate_source_root: candidate_root)
       { status: replay[:status], candidate_only: replay[:candidate_only] == true,
         promotion_eligible: false, replay_digest: replay[:replay_digest],
         certificate_digests: certificates.map { |item| item[:certificate_digest] },

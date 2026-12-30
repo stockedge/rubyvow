@@ -57,4 +57,4 @@ jobs:
           lean --version
           z3 --version
       - name: Run protected T48 and T54 controls against candidate data
-        run: ruby trusted/tools/trusted_checker_job.rb --candidate-root "$GITHUB_WORKSPACE/candidate" --suite t48,t54
+        run: ruby trusted/tools/trusted_checker_job.rb --candidate-root "$GITHUB_WORKSPACE/candidate" --suite t48,t54 --replay-source examples/verified_withdraw.rbv

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'fileutils'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 require_relative '../../lib/rubyvow/cli'
@@ -49,6 +50,32 @@ class T48DependencyClosureTest < Minitest::Test
       { 'id' => 'same', 'dependency_ids' => [] }, { 'id' => 'same', 'dependency_ids' => [] }
     ])
     assert_equal 'DEPENDENCY_ID_INVALID', duplicate.dig(:errors, 0, :code)
+  end
+
+  def test_external_candidate_source_is_allowed_only_under_explicit_candidate_root
+    root = File.expand_path('../..', __dir__)
+    Dir.mktmpdir('rubyvow-candidate-root-') do |candidate_root|
+      source = File.join(candidate_root, 'candidate.rbv')
+      bytes = "class Rule\nend\n"
+      File.write(source, bytes)
+      manifest = [{ 'path' => source, 'digest' => Digest::SHA256.file(source).hexdigest }]
+      assert_raises(ArgumentError) { @checker.normalize_sources(manifest, root) }
+      normalized = @checker.normalize_sources(manifest, root, candidate_source_root: candidate_root)
+      assert_equal File.realpath(source), normalized.first.fetch('path')
+    end
+
+    Dir.mktmpdir('rubyvow-other-root-') do |other_root|
+      source = File.join(other_root, 'outside.rbv')
+      bytes = "class Rule\nend\n"
+      File.write(source, bytes)
+      manifest = [{ 'path' => source, 'digest' => Digest::SHA256.file(source).hexdigest }]
+      candidate_root = Dir.mktmpdir('rubyvow-allowed-root-')
+      assert_raises(ArgumentError) do
+        @checker.normalize_sources(manifest, root, candidate_source_root: candidate_root)
+      end
+    ensure
+      FileUtils.remove_entry(candidate_root) if candidate_root && File.directory?(candidate_root)
+    end
   end
 
   def test_translation_gate_binds_every_target_to_reparsed_generated_ruby_bytes

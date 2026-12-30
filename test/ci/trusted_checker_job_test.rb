@@ -107,6 +107,12 @@ class TrustedCheckerJobTest < Minitest::Test
       tests: passing_controls, candidate_gate: { status: 'UNKNOWN' })
     assert_equal ['REJECTED', 4], RubyVowTrustedCheckerJob.job_outcome(
       tests: passing_controls, candidate_gate: { status: 'REJECTED' })
+    assert_equal ['CONDITIONAL', 3], RubyVowTrustedCheckerJob.job_outcome(
+      tests: passing_controls, candidate_gate: nil,
+      candidate_replay: { 'status' => 'CONDITIONAL', 'promotion_eligible' => false })
+    assert_equal ['CANDIDATE_REPLAYED', 0], RubyVowTrustedCheckerJob.job_outcome(
+      tests: passing_controls, candidate_gate: nil,
+      candidate_replay: { 'status' => 'CANDIDATE_REPLAYED', 'promotion_eligible' => false })
     assert_equal ['ERROR', 1], RubyVowTrustedCheckerJob.job_outcome(
       tests: [{ exit_code: 1 }], candidate_gate: { status: 'UNKNOWN' })
   end
@@ -118,6 +124,7 @@ class TrustedCheckerJobTest < Minitest::Test
     assert_includes workflow, 'path: trusted'
     assert_includes workflow, 'path: candidate'
     assert_includes workflow, 'trusted/tools/trusted_checker_job.rb'
+    assert_includes workflow, '--replay-source examples/verified_withdraw.rbv'
     assert_includes workflow, 'persist-credentials: false'
     refute_includes workflow, 'pull_request_target'
     refute_includes workflow, 'workflow_dispatch'
