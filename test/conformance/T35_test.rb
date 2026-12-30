@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 
 class T35KCorrespondenceTest < Minitest::Test
@@ -21,6 +22,23 @@ class T35KCorrespondenceTest < Minitest::Test
     result = K.new.check(conditional, target: 'Rule.absolute')
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
+
+    nested_early_return = <<~RUBY
+      class Rule
+        def self.choose(flag, x)
+          if flag
+            if x > 0
+              return x
+            end
+            return nil
+          end
+          x + 1
+        end
+      end
+    RUBY
+    nested = K.new.check(nested_early_return, target: 'Rule.choose', parameter_types: { 'flag' => 'Bool', 'x' => 'Integer' })
+    assert_equal 'CONDITIONAL', nested[:status], nested.inspect
+    assert nested.dig(:obligations, 0, :evidence, :lean_valid)
 
     short_circuit = <<~RUBY
       class Rule
@@ -64,6 +82,25 @@ class T35KCorrespondenceTest < Minitest::Test
     mutated = K.new.check(source, target: 'Rule.present?', parameter_types: { 'x' => 'NilableInteger' }, ir_override: 'true')
     assert_equal 'REFUTED', mutated[:status], mutated.inspect
     refute_nil mutated.dig(:obligations, 0, :counterexample)
+
+    guarded = <<~RUBY
+      class Rule
+        def self.increment_if_present(x)
+          if x != nil
+            (x + 1) * 2
+          else
+            0
+          end
+        end
+      end
+    RUBY
+    guarded_result = K.new.check(guarded, target: 'Rule.increment_if_present', parameter_types: { 'x' => 'NilableInteger' })
+    assert_equal 'CONDITIONAL', guarded_result[:status], guarded_result.inspect
+    assert guarded_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    unsafe = K.new.check(guarded.sub('if x != nil', 'if x == nil'), target: 'Rule.increment_if_present', parameter_types: { 'x' => 'NilableInteger' })
+    assert_equal 'UNKNOWN', unsafe[:status], unsafe.inspect
+    assert_includes unsafe[:reason_codes], 'K_UNSUPPORTED'
   end
 
   def test_short_circuit_inversion_and_unsupported_calls_fail_closed
@@ -78,10 +115,40 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'REFUTED', mutant[:status]
     assert_equal(-3, mutant.dig(:obligations, 0, :counterexample, 'x'))
 
+    boolean_source = "class Rule\n def self.same(x, y)\n x && y\n end\nend"
+    reordered = K.new.check(boolean_source, target: 'Rule.same', parameter_types: { 'x' => 'Bool', 'y' => 'Bool' }, ir_override: 'y && x')
+    assert_equal 'CONDITIONAL', reordered[:status], reordered.inspect
+    assert_equal true, reordered.dig(:obligations, 0, :evidence, :lean_valid)
+    assert_includes reordered.dig(:obligations, 0, :evidence, :lean_source), 'rubyvow_k_boolean_equivalence'
+
     call = "class Rule\n def self.call(x)\n helper(x)\n end\nend"
     unsupported = K.new.check(call, target: 'Rule.call')
     assert_equal 'UNKNOWN', unsupported[:status]
     assert_includes unsupported[:reason_codes], 'K_UNSUPPORTED'
+
+    ill_typed = K.new.check('class Rule\n def self.bad(x)\n x + true\n end\nend', target: 'Rule.bad')
+    assert_equal 'UNKNOWN', ill_typed[:status]
+    assert_includes ill_typed[:reason_codes], 'K_UNSUPPORTED'
+
+    explicit_logical_call = K.new.check('class Rule\n def self.bad(x, y)\n x.&&(y)\n end\nend', target: 'Rule.bad', parameter_types: { 'x' => 'Bool', 'y' => 'Bool' })
+    assert_equal 'UNKNOWN', explicit_logical_call[:status]
+    assert_includes explicit_logical_call[:reason_codes], 'K_UNSUPPORTED'
+
+    monkey_patch = <<~RUBY
+      class Integer
+        def +(other)
+          0
+        end
+      end
+      class Rule
+        def self.bad(x)
+          x + 1
+        end
+      end
+    RUBY
+    rejected_patch = K.new.check(monkey_patch, target: 'Rule.bad')
+    assert_equal 'UNKNOWN', rejected_patch[:status]
+    assert_includes rejected_patch[:reason_codes], 'K_UNSUPPORTED'
   end
 
   def test_return_removal_gets_a_replayed_counterexample_and_exceptions_stay_out_of_scope
@@ -143,6 +210,11 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal(-3, mutant.dig(:obligations, 0, :counterexample, 'x'))
     assert_equal(-4, mutant.dig(:obligations, 0, :counterexample, 'source_result'))
     assert_equal(-2, mutant.dig(:obligations, 0, :counterexample, 'ir_result'))
+
+    changed_source = source.sub('amount = x + 1', 'amount = x + 3')
+    stale_artifact = K.new.check(changed_source, target: 'Rule.bound', ir_override: '(x + 1) * 2')
+    assert_equal 'REFUTED', stale_artifact[:status], stale_artifact.inspect
+    refute_nil stale_artifact.dig(:obligations, 0, :counterexample)
   end
 
   def test_static_nonrecursive_helper_is_inlined_into_independent_k_and_ir_terms
@@ -159,8 +231,8 @@ class T35KCorrespondenceTest < Minitest::Test
     result = K.new.check(source, target: 'Rule.apply')
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result.dig(:obligations, 0, :evidence, :lean_valid)
-    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'KExpr.bind "value"'
-    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'IRExpr.bind "value"'
+    assert_match(/KExpr\.bind "__rubyvow_inline_\d+_value"/, result.dig(:obligations, 0, :evidence, :lean_source))
+    assert_match(/IRExpr\.bind "__rubyvow_inline_\d+_value"/, result.dig(:obligations, 0, :evidence, :lean_source))
     assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'evalRuby'
     assert_equal true, result.dig(:obligations, 0, :evidence, :emitted_ruby_reparsed)
 
@@ -179,6 +251,76 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_includes rejected[:reason_codes], 'K_UNSUPPORTED'
   end
 
+  def test_static_call_arguments_use_caller_environment_and_alpha_renamed_formals
+    source = <<~RUBY
+      class Rule
+        def self.combine(left, right)
+          total = left * 10
+          total + right
+        end
+        def self.apply(left, right)
+          combine(1, left) + combine(right, left)
+        end
+      end
+    RUBY
+    result = K.new.check(source, target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    evidence = result.dig(:obligations, 0, :evidence)
+    assert evidence[:lean_valid], evidence[:lean_output]
+    assert_equal true, evidence[:emitted_ruby_reparsed]
+    assert_match(/__rubyvow_inline_\d+_left/, evidence[:emitted_ruby])
+    assert_match(/__rubyvow_inline_\d+_right/, evidence[:emitted_ruby])
+
+    qualified = K.new.check(source.sub('combine(1, left)', 'Rule.combine(1, left)'), target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', qualified[:status], qualified.inspect
+
+    wrong_arity = K.new.check(source.sub('combine(1, left)', 'combine(1)'), target: 'Rule.apply')
+    assert_equal 'UNKNOWN', wrong_arity[:status], wrong_arity.inspect
+    assert_includes wrong_arity[:reason_codes], 'K_UNSUPPORTED'
+
+    optional_target = K.new.check('class Rule\n def self.apply(x = 0)\n x\n end\nend', target: 'Rule.apply')
+    assert_equal 'UNKNOWN', optional_target[:status]
+    assert_includes optional_target[:reason_codes], 'K_UNSUPPORTED'
+
+    unsupported_signature = source.sub('def self.combine(left, right)', 'def self.combine(left, right = 0)')
+    rejected_signature = K.new.check(unsupported_signature, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected_signature[:status], rejected_signature.inspect
+    assert_includes rejected_signature[:reason_codes], 'K_UNSUPPORTED'
+
+    branch_helper = <<~RUBY
+      class Rule
+        def self.choose(flag, value)
+          if flag
+            selected = value + 1
+            selected
+          else
+            0
+          end
+        end
+        def self.apply(x)
+          choose(x > 0, x)
+        end
+      end
+    RUBY
+    branched = K.new.check(branch_helper, target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', branched[:status], branched.inspect
+    assert branched.dig(:obligations, 0, :evidence, :lean_valid)
+
+    zero_argument_helper = <<~RUBY
+      class Rule
+        def self.base()
+          40
+        end
+        def self.answer()
+          base() + 2
+        end
+      end
+    RUBY
+    zero_arg = K.new.check(zero_argument_helper, target: 'Rule.answer')
+    assert_equal 'CONDITIONAL', zero_arg[:status], zero_arg.inspect
+    assert zero_arg.dig(:obligations, 0, :evidence, :lean_valid)
+  end
+
   def test_pair_record_fields_and_declared_exception_exit_replay
     record = <<~RUBY
       class Rule
@@ -191,6 +333,33 @@ class T35KCorrespondenceTest < Minitest::Test
     record_result = K.new.check(record, target: 'Rule.project', record_declarations: declarations)
     assert_equal 'CONDITIONAL', record_result[:status], record_result.inspect
     assert record_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    local_record = <<~RUBY
+      class Rule
+        def self.project_local(x)
+          point = Point.new(x, x + 1, x + 2)
+          alias_point = point
+          alias_point.right
+        end
+      end
+    RUBY
+    local_result = K.new.check(local_record, target: 'Rule.project_local', record_declarations: declarations)
+    assert_equal 'CONDITIONAL', local_result[:status], local_result.inspect
+    assert local_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    helper_record = <<~RUBY
+      class Rule
+        def self.make_point(x)
+          Point.new(x, x + 1, x + 2)
+        end
+        def self.project_helper(x)
+          make_point(x).right
+        end
+      end
+    RUBY
+    helper_result = K.new.check(helper_record, target: 'Rule.project_helper', record_declarations: declarations)
+    assert_equal 'CONDITIONAL', helper_result[:status], helper_result.inspect
+    assert helper_result.dig(:obligations, 0, :evidence, :lean_valid)
     record_mutant = K.new.check(record, target: 'Rule.project', record_declarations: declarations, ir_override: 'Point.new(x, x + 1, x + 2).left')
     assert_equal 'UNKNOWN', record_mutant[:status], record_mutant.inspect
     refute record_mutant.dig(:obligations, 0, :evidence, :lean_valid)
@@ -219,6 +388,10 @@ class T35KCorrespondenceTest < Minitest::Test
     undeclared = K.new.check(exception, target: 'Rule.fail_now')
     assert_equal 'UNKNOWN', undeclared[:status]
     assert_includes undeclared[:reason_codes], 'K_UNSUPPORTED'
+
+    exception_message = K.new.check(exception.sub('raise TypeError', 'raise TypeError, "detail"'), target: 'Rule.fail_now', declared_exceptions: ['TypeError'])
+    assert_equal 'UNKNOWN', exception_message[:status]
+    assert_includes exception_message[:reason_codes], 'K_UNSUPPORTED'
   end
 
   def test_frontend_bound_record_and_exception_declarations_drive_k_lowering
@@ -276,5 +449,72 @@ class T35KCorrespondenceTest < Minitest::Test
     rejected_field = K.new.check_frontend(unknown_field, target: 'Rule.project')
     assert_equal 'UNKNOWN', rejected_field[:status]
     assert_includes rejected_field[:reason_codes], 'K_UNSUPPORTED'
+
+    wrong_record_field_type = source.sub('Point.new(x, x + 1, bump(x) + 1)', 'Point.new(x, true, bump(x) + 1)')
+    rejected_record_type = K.new.check_frontend(wrong_record_field_type, target: 'Rule.project')
+    assert_equal 'UNKNOWN', rejected_record_type[:status]
+    assert_includes rejected_record_type[:reason_codes], 'K_UNSUPPORTED'
+  end
+
+  def test_short_circuit_exception_outcomes_match_and_rescue_is_explicitly_outside_k
+    source = <<~RUBY
+      class Rule
+        def self.safe_and(flag)
+          flag && raise(RejectionError)
+        end
+        def self.safe_or(flag)
+          flag || raise(RejectionError)
+        end
+      end
+    RUBY
+    and_result = K.new.check(source, target: 'Rule.safe_and', parameter_types: { 'flag' => 'Bool' }, declared_exceptions: ['RejectionError'])
+    assert_equal 'CONDITIONAL', and_result[:status], and_result.inspect
+    assert and_result.dig(:obligations, 0, :evidence, :lean_valid)
+    or_result = K.new.check(source, target: 'Rule.safe_or', parameter_types: { 'flag' => 'Bool' }, declared_exceptions: ['RejectionError'])
+    assert_equal 'CONDITIONAL', or_result[:status], or_result.inspect
+    assert or_result.dig(:obligations, 0, :evidence, :lean_valid)
+
+    rescue_source = <<~RUBY
+      class Rule
+        def self.swallow
+          begin
+            raise RejectionError
+          rescue RejectionError
+            0
+          end
+        end
+      end
+    RUBY
+    rescue_result = K.new.check(rescue_source, target: 'Rule.swallow', declared_exceptions: ['RejectionError'])
+    assert_equal 'UNKNOWN', rescue_result[:status], rescue_result.inspect
+    assert_includes rescue_result[:reason_codes], 'K_UNSUPPORTED'
+
+    value_short_circuit = "class Rule\n def self.value\n nil || 5\n end\nend"
+    value_result = K.new.check(value_short_circuit, target: 'Rule.value')
+    assert_equal 'CONDITIONAL', value_result[:status], value_result.inspect
+    assert value_result.dig(:obligations, 0, :evidence, :lean_valid)
+  end
+
+  def test_core_report_carries_k_correspondence_for_the_verified_target
+    source = <<~RBV
+      class Rule
+        verified def self.apply(x: Integer) -> Integer
+          ensures result == x + 1
+          x + 1
+        end
+      end
+    RBV
+    Dir.mktmpdir('rubyvow-t35') do |directory|
+      path = File.join(directory, 'policy.rbv')
+      File.write(path, source)
+      report = RubyVow::Core.check(path)
+      assert_equal ['Rule.apply'], report[:target]
+      assert_equal ['CONDITIONAL'], report[:translation_checks].map { |item| item[:status] }
+      assert_equal true, report[:translation_complete]
+      correspondence = report.dig(:translation_checks, 0, :obligations, 0)
+      assert_equal 'CONDITIONAL', correspondence[:status]
+      assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
+      assert_equal true, report[:obligations].all? { |item| item[:claim].start_with?('requires ->') }
+    end
   end
 end

@@ -36,6 +36,7 @@ class NamedSynthesisTest < Minitest::Test
       source: source, old_expression: old_expression, examples: examples
     )
     assert_equal "PROPOSED_REPAIR", repair.fetch(:status)
+    refute_equal "same_tenant && (admin || owner)", repair.fetch(:candidate_expression)
     assert_equal 8, repair.fetch(:replayed_rows)
     refute repair.fetch(:approved)
     assert_equal "NOT_PROVED", repair.fetch(:proof_status)

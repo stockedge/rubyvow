@@ -134,6 +134,32 @@ module RubyVow
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
+      # For RubyVow files, attach source-to-generated-Ruby correspondence
+      # evidence for every target in the supported K subset. A target outside
+      # K is recorded explicitly and never receives a translation proof.
+      translation_checks = []
+      if File.extname(path) == '.rbv' && !invalid_type_graph
+        input.methods.each do |method|
+          next unless method[:mode] == 'verified' || method[:mode] == 'total'
+          translated = Verification::KCorrespondence.new.check_frontend(source, target: method[:target], path: path)
+          if translated[:obligations].empty?
+            outside_k = Array(translated[:reason_codes]).include?('K_UNSUPPORTED') ||
+              Array(translated.dig(:errors)).any? { |error| error[:code] == 'K_UNSUPPORTED' || error[:code].to_s.start_with?('FRONTEND_UNSUPPORTED_BODY') }
+            translation_checks << {
+              target: method[:target], status: outside_k ? 'OUTSIDE_K' : 'UNKNOWN',
+              reason_codes: translated[:reason_codes] || ['K_TRANSLATION_UNKNOWN'],
+              errors: translated[:errors] || []
+            }
+          else
+            translation_checks << {
+              target: method[:target], status: translated[:status],
+              obligation_ids: translated[:obligations].map { |obligation| obligation[:id] },
+              emitted_ruby_digests: translated[:obligations].map { |obligation| obligation.dig(:evidence, :emitted_ruby_digest) }.compact,
+              obligations: translated[:obligations]
+            }
+          end
+        end
+      end
       if !state_result && !loop_result && input.methods.none? { |m| %w[verified total].include?(m[:mode]) }
         errors << error('NO_VERIFIED_TARGET', 'No verified or total method was found', nil, nil)
       end
@@ -154,6 +180,9 @@ module RubyVow
                else
                  'UNKNOWN'
                end
+      if status == 'PROVED' && translation_checks.any? { |item| item[:status] != 'PROVED' }
+        status = 'CONDITIONAL'
+      end
       goal_material = {
         'targets' => obligations.map { |o| o[:id].to_s.sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '') }.uniq.sort,
         'goals' => obligations.map { |o| { 'id' => o[:id], 'claim' => o[:claim] } }.sort_by { |o| o['id'].to_s }
@@ -167,8 +196,9 @@ module RubyVow
         goal_digest: Digest::SHA256.hexdigest(JSON.generate(goal_material)),
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },
         obligations: obligations, status: status, errors: errors,
+        translation_checks: translation_checks, translation_complete: !translation_checks.empty? && translation_checks.all? { |item| item[:status] == 'CONDITIONAL' },
         independent_checker: false, complete: false,
-        reason_codes: errors.map { |e| e[:code] }.uniq,
+        reason_codes: (errors.map { |e| e[:code] } + (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : [])).uniq,
         environment_digest: environment_digest,
         checker_digest: checker_digest, tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'],
         replay_result: 'not_applicable'

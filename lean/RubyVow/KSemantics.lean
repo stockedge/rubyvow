@@ -9,6 +9,11 @@ inductive Value where
   | pair : Value → Value → Value
 deriving Repr, DecidableEq
 
+def rubyTruthy : Value → Bool
+  | .boolean false => false
+  | .nil => false
+  | _ => true
+
 inductive Outcome where
   | normal : Value → Outcome
   | raised : String → Outcome
@@ -225,22 +230,19 @@ mutual
       | _, .raised name => .raised name
       | _, _ => .invalid
     | .not value => match evalK functions environment value with
-      | .normal (.boolean result) => .normal (.boolean (!result))
+      | .normal result => .normal (.boolean (!(rubyTruthy result)))
       | .raised name => .raised name
       | _ => .invalid
     | .andThen left right => match evalK functions environment left with
-      | .normal (.boolean false) => .normal (.boolean false)
-      | .normal (.boolean true) => evalK functions environment right
+      | .normal value => if rubyTruthy value then evalK functions environment right else .normal value
       | .raised name => .raised name
       | _ => .invalid
     | .orElse left right => match evalK functions environment left with
-      | .normal (.boolean true) => .normal (.boolean true)
-      | .normal (.boolean false) => evalK functions environment right
+      | .normal value => if rubyTruthy value then .normal value else evalK functions environment right
       | .raised name => .raised name
       | _ => .invalid
     | .branch condition yes no => match evalK functions environment condition with
-      | .normal (.boolean true) => evalK functions environment yes
-      | .normal (.boolean false) => evalK functions environment no
+      | .normal value => if rubyTruthy value then evalK functions environment yes else evalK functions environment no
       | .raised name => .raised name
       | _ => .invalid
     | .first value => match evalK functions environment value with
@@ -325,22 +327,19 @@ mutual
       | _, .raised name => .raised name
       | _, _ => .invalid
     | .not value => match evalIR functions environment value with
-      | .normal (.boolean result) => .normal (.boolean (!result))
+      | .normal result => .normal (.boolean (!(rubyTruthy result)))
       | .raised name => .raised name
       | _ => .invalid
     | .andThen left right => match evalIR functions environment left with
-      | .normal (.boolean false) => .normal (.boolean false)
-      | .normal (.boolean true) => evalIR functions environment right
+      | .normal value => if rubyTruthy value then evalIR functions environment right else .normal value
       | .raised name => .raised name
       | _ => .invalid
     | .orElse left right => match evalIR functions environment left with
-      | .normal (.boolean true) => .normal (.boolean true)
-      | .normal (.boolean false) => evalIR functions environment right
+      | .normal value => if rubyTruthy value then .normal value else evalIR functions environment right
       | .raised name => .raised name
       | _ => .invalid
     | .branch condition yes no => match evalIR functions environment condition with
-      | .normal (.boolean true) => evalIR functions environment yes
-      | .normal (.boolean false) => evalIR functions environment no
+      | .normal value => if rubyTruthy value then evalIR functions environment yes else evalIR functions environment no
       | .raised name => .raised name
       | _ => .invalid
     | .first value => match evalIR functions environment value with
@@ -425,22 +424,19 @@ mutual
       | _, .raised name => .raised name
       | _, _ => .invalid
     | .not value => match evalRuby functions environment value with
-      | .normal (.boolean result) => .normal (.boolean (!result))
+      | .normal result => .normal (.boolean (!(rubyTruthy result)))
       | .raised name => .raised name
       | _ => .invalid
     | .andThen left right => match evalRuby functions environment left with
-      | .normal (.boolean false) => .normal (.boolean false)
-      | .normal (.boolean true) => evalRuby functions environment right
+      | .normal value => if rubyTruthy value then evalRuby functions environment right else .normal value
       | .raised name => .raised name
       | _ => .invalid
     | .orElse left right => match evalRuby functions environment left with
-      | .normal (.boolean true) => .normal (.boolean true)
-      | .normal (.boolean false) => evalRuby functions environment right
+      | .normal value => if rubyTruthy value then .normal value else evalRuby functions environment right
       | .raised name => .raised name
       | _ => .invalid
     | .branch condition yes no => match evalRuby functions environment condition with
-      | .normal (.boolean true) => evalRuby functions environment yes
-      | .normal (.boolean false) => evalRuby functions environment no
+      | .normal value => if rubyTruthy value then evalRuby functions environment yes else evalRuby functions environment no
       | .raised name => .raised name
       | _ => .invalid
     | .first value => match evalRuby functions environment value with

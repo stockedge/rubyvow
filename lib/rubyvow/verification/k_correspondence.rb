@@ -28,25 +28,36 @@ module RubyVow
           return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'FRONTEND_UNDECLARED_EXCEPTION', message: "Exception #{missing_exceptions.first} needs a top-level declaration" }], reason_codes: ['K_UNSUPPORTED'] }
         end
         records = frontend.records.to_h { |name, fields| [name, fields.map { |field| field[:name] }] }
+        record_field_types = frontend.records.to_h do |name, fields|
+          [name, fields.to_h { |field| [field[:name], field[:type]] }]
+        end
         parameter_types = method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
         result = check(ruby, target: target, parameter_types: parameter_types, ir_override: ir_override,
-                       declared_exceptions: exceptions, record_declarations: records)
+                       declared_exceptions: exceptions, record_declarations: records, record_field_types: record_field_types)
         result[:frontend_declarations] = { records: frontend.records, exceptions: frontend.exceptions.keys.sort }
         result
       rescue StandardError => error
         { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_FRONTEND_LOWERING_FAILED', message: error.message }], reason_codes: ['K_UNSUPPORTED'] }
       end
 
-      def check(source, target:, parameter_types: {}, ir_override: nil, declared_exceptions: [], record_declarations: {})
+      def check(source, target:, parameter_types: {}, ir_override: nil, declared_exceptions: [], record_declarations: {}, record_field_types: {})
         flow = begin
           IR::RubyFlow.from_source(source, target)
         rescue IR::ParseError
           nil
         end
         parsed = Prism.parse(source)
+        raise ArgumentError, 'source Ruby does not parse' unless parsed.success?
         method = find_method(parsed.value, target.to_s.split(/[.#]/).last)
         @target_name = method.name.to_s
+        @target_class_name = target.to_s.split(/[.#]/).first
+        validate_k_class_structure!(parsed.value, @target_class_name)
+        parameters = method.parameters
+        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
+          raise ArgumentError, 'target method must use required positional parameters only'
+        end
         @static_methods = collect_static_methods(parsed.value, target.to_s.split(/[.#]/).first)
+        @active_method_name = @target_name
         @declared_exceptions = Array(declared_exceptions).map(&:to_s)
         @record_declarations = record_declarations.to_h { |name, fields| [name.to_s, Array(fields).map(&:to_s)] }
         @record_declarations.each do |name, fields|
@@ -54,12 +65,34 @@ module RubyVow
           raise ArgumentError, "record #{name} has duplicate fields" unless fields.uniq.length == fields.length
           raise ArgumentError, "record #{name} has invalid field names" unless fields.all? { |field| field.match?(/\A[a-z_]\w*\z/) }
         end
+        @record_field_types = record_field_types.to_h do |name, fields|
+          [name.to_s, fields.to_h { |field, type| [field.to_s, type] }]
+        end
+        @record_local_types = collect_record_local_types
         @static_stack = []
+        @inline_name_counter = 0
+        @used_local_names = []
+        walk = lambda do |node|
+          if node.is_a?(Prism::LocalVariableReadNode) || node.is_a?(Prism::LocalVariableWriteNode)
+            @used_local_names << node.name.to_s
+          end
+          node.child_nodes.compact.each { |child| walk.call(child) } if node.respond_to?(:child_nodes)
+        end
+        walk.call(parsed.value)
+        @used_local_names.uniq!
+        @base_local_names = @used_local_names.dup
+        reset_inline_names
         source_tree = compile_sequence(method.body, nil)
+        reset_inline_names
         ir_tree = compile_ir_sequence(method.body, nil)
-        params = method.parameters ? method.parameters.requireds.map { |p| p.name.to_s } + method.parameters.keywords.map { |p| p.name.to_s } : []
+        params = method.parameters ? method.parameters.requireds.map { |p| p.name.to_s } : []
         source_term = emit_source(source_tree)
+        reset_inline_names if ir_override
         target_ir_tree = ir_override ? [:expr, ir_override_tree(ir_override, params: params)] : ir_tree
+        environment_types = params.to_h { |name| [name, k_type(parameter_types.fetch(name, 'Integer'))] }
+        source_type = infer_source_type(source_tree, environment_types)
+        artifact_type = infer_ir_type(target_ir_tree, environment_types)
+        raise ArgumentError, 'source and emitted Ruby artifact have incompatible K types' unless compatible_k_types?(source_type, artifact_type)
         target_term = emit_ir_ast(target_ir_tree)
         emitted_ruby = "def __rubyvow_emitted(#{params.join(', ')})\n#{emit_ruby_ast(target_ir_tree)}\nend"
         reparsed_ruby = Prism.parse(emitted_ruby)
@@ -75,15 +108,25 @@ module RubyVow
         # This binds the theorem input to the generated bytes that were parsed.
         lean_source = source_semantics_proof(source_tree, reparsed_ir_tree)
         lean = Lean.new.check(lean_source)
+        if !lean[:valid] && ir_override && params.length <= 8 && types.values.all? { |type| type == 'Bool' }
+          finite_source = boolean_equivalence_proof(source_tree, reparsed_ir_tree, params)
+          finite_lean = Lean.new.check(finite_source)
+          if finite_lean[:valid]
+            lean_source = finite_source
+            lean = finite_lean
+          end
+        end
         if lean[:valid]
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
-                         assumptions: ['Prism-to-K and K-to-Lean encoders preserve source semantics'],
+                         assumptions: ['Prism-to-K and K-to-Lean encoders preserve source semantics', 'method inputs inhabit the declared K types'],
                          evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], source_term: source_term, ir_term: target_term,
                                      reparsed_ir_term: emit_ir_ast(reparsed_ir_tree), reparsed_ir_tree: reparsed_ir_tree,
                                      reparsed_ir_digest: Digest::SHA256.hexdigest(JSON.generate(reparsed_ir_tree)),
                                      emitted_ruby: emitted_ruby, emitted_ruby_digest: Digest::SHA256.hexdigest(emitted_ruby), reparsed_artifact_digest: Digest::SHA256.hexdigest(emitted_ruby), emitted_ruby_reparsed: true,
-                                     record_declarations: @record_declarations, declared_exceptions: @declared_exceptions },
+                                     record_declarations: @record_declarations, record_field_types: @record_field_types,
+                                     environment_types: environment_types.transform_values(&:to_s), source_k_type: source_type.to_s, artifact_k_type: artifact_type.to_s,
+                                     declared_exceptions: @declared_exceptions },
                          counterexample: nil, reason_codes: ['K_TRANSLATION_TCB'] }
           return { status: 'CONDITIONAL', obligations: [obligation], errors: [] }
         end
@@ -99,6 +142,164 @@ module RubyVow
       end
 
       private
+
+      def k_type(type)
+        name = type.to_s
+        return :integer if name == 'Integer'
+        return :boolean if name == 'Bool'
+        return :nullable_integer if %w[NilableInteger Integer?].include?(name)
+        return [:record, name] if @record_declarations&.key?(name)
+        raise ArgumentError, "type #{name} is outside the K primitive type set"
+      end
+
+      def compatible_k_types?(left, right)
+        return true if left == right || left == :never || right == :never || left == :unknown || right == :unknown
+        left == :nullable_integer && %i[integer nil].include?(right) || right == :nullable_integer && %i[integer nil].include?(left)
+      end
+
+      def join_k_types(left, right)
+        return right if left == :never
+        return left if right == :never
+        return left if left == right
+        :unknown
+      end
+
+      def infer_source_type(node, environment)
+        infer_k_type(node, environment, :source)
+      end
+
+      def infer_ir_type(node, environment)
+        infer_k_type(node, environment, :ir)
+      end
+
+      def infer_k_type(node, environment, mode)
+        tag = node[0]
+        if tag == :expr
+          return infer_k_type(node[1], environment, mode)
+        elsif tag == :let || tag == :inline
+          value_type = infer_k_type(node[2], environment, mode)
+          nested = environment.merge(node[1] => value_type)
+          return infer_k_type(node[3], nested, mode)
+        elsif tag == :ite || tag == :branch
+          condition_type = infer_k_type(node[1], environment, mode)
+          raise ArgumentError, "branch condition has unsupported K type #{condition_type}" if condition_type == :unknown
+          yes_environment = refine_k_environment(node[1], environment, true)
+          no_environment = refine_k_environment(node[1], environment, false)
+          yes_type = infer_k_type(node[2], yes_environment, mode)
+          no_type = infer_k_type(node[3], no_environment, mode)
+          return join_k_types(yes_type, no_type)
+        end
+
+        case tag
+        when :int, :integer then :integer
+        when :bool, :boolean then :boolean
+        when :nil then :nil
+        when :var, :variable
+          environment.fetch(node[1]) { raise ArgumentError, "K variable #{node[1]} has no declared input or local type" }
+        when :raise then :never
+        when :record
+          name, fields, values = node[1], node[2], node[3]
+          declaration = @record_field_types[name.to_s] || {}
+          fields.each_with_index do |field, index|
+            expected = declaration.key?(field.to_s) ? k_type(declaration.fetch(field.to_s)) : :unknown
+            actual = infer_k_type(values[index], environment, mode)
+            unless compatible_k_types?(expected, actual)
+              raise ArgumentError, "record #{name}.#{field} expects #{expected}, got #{actual}"
+            end
+          end
+          [:record, name.to_s]
+        when :field
+          record_type = infer_k_type(node[3], environment, mode)
+          return :unknown unless record_type.is_a?(Array) && record_type.first == :record
+          field_name = node[1].to_s
+          declared = @record_field_types.dig(record_type.last, field_name)
+          declared ? k_type(declared) : :unknown
+        when :pair
+          [:pair, infer_k_type(node[1], environment, mode), infer_k_type(node[2], environment, mode)]
+        when :first
+          pair = infer_k_type(node[1], environment, mode)
+          pair.is_a?(Array) && pair.first == :pair ? pair[1] : :unknown
+        when :second
+          pair = infer_k_type(node[1], environment, mode)
+          pair.is_a?(Array) && pair.first == :pair ? pair[2] : :unknown
+        when :unary
+          value_type = infer_k_type(node[2], environment, mode)
+          if node[1] == '!'
+            :boolean
+          elsif node[1] == '-'
+            raise ArgumentError, "unary minus requires Integer, got #{value_type}" unless value_type == :integer
+            :integer
+          else
+            raise ArgumentError, "unsupported K unary operator #{node[1]}"
+          end
+        when :binary
+          operator = node[1]
+          left = infer_k_type(node[2], environment, mode)
+          right_environment = if operator == '&&'
+                                refine_k_environment(node[2], environment, true)
+                              elsif operator == '||'
+                                refine_k_environment(node[2], environment, false)
+                              else
+                                environment
+                              end
+          right = infer_k_type(node[3], right_environment, mode)
+          if %w[+ - *].include?(operator)
+            raise ArgumentError, "operator #{operator} requires Integer operands, got #{left} and #{right}" unless left == :integer && right == :integer
+            :integer
+          elsif %w[< <= > >=].include?(operator)
+            raise ArgumentError, "comparison #{operator} requires Integer operands, got #{left} and #{right}" unless left == :integer && right == :integer
+            :boolean
+          elsif %w[== !=].include?(operator)
+            :boolean
+          elsif %w[&& ||].include?(operator)
+            join_k_types(left, right)
+          else
+            raise ArgumentError, "unsupported K binary operator #{operator}"
+          end
+        when :andThen
+          left = infer_k_type(node[1], environment, mode)
+          right = infer_k_type(node[2], refine_k_environment(node[1], environment, true), mode)
+          join_k_types(left, right)
+        when :orElse
+          left = infer_k_type(node[1], environment, mode)
+          right = infer_k_type(node[2], refine_k_environment(node[1], environment, false), mode)
+          join_k_types(left, right)
+        when :call
+          :unknown
+        else
+          raise ArgumentError, "K type inference unsupported for #{tag}"
+        end
+      end
+
+      def refine_k_environment(expression, environment, truthy)
+        tag = expression[0]
+        if %i[var variable].include?(tag)
+          name = expression[1]
+          type = environment[name]
+          if type == :nullable_integer
+            return environment.merge(name => (truthy ? :integer : :nil))
+          end
+          return environment
+        end
+        if tag == :binary && %w[== !=].include?(expression[1])
+          left, right = expression[2], expression[3]
+          variable = if %i[var variable].include?(left[0]) && right[0] == :nil
+                       left
+                     elsif %i[var variable].include?(right[0]) && left[0] == :nil
+                       right
+                     end
+          if variable
+            non_nil = expression[1] == '!=' ? truthy : !truthy
+            return environment.merge(variable[1] => (non_nil ? :integer : :nil)) if environment[variable[1]] == :nullable_integer
+          end
+        end
+        if tag == :andThen || tag == :binary && expression[1] == '&&'
+          return refine_k_environment(expression[2], refine_k_environment(expression[1], environment, true), true) if truthy
+        elsif tag == :orElse || tag == :binary && expression[1] == '||'
+          return refine_k_environment(expression[2], refine_k_environment(expression[1], environment, false), false) unless truthy
+        end
+        environment
+      end
 
       def erase_frontend_syntax(source, methods)
         by_line = methods.to_h { |method| [method[:header_line], method] }
@@ -134,6 +335,20 @@ module RubyVow
         found.first
       end
 
+      def validate_k_class_structure!(root, class_name)
+        top_level = root.statements&.body || []
+        classes = top_level.select { |node| node.is_a?(Prism::ClassNode) }
+        raise ArgumentError, 'K source must contain only one top-level target class' unless top_level.length == 1 && classes.length == 1
+        klass = classes.first
+        unless klass.constant_path.is_a?(Prism::ConstantReadNode) && klass.constant_path.name.to_s == class_name && klass.superclass.nil?
+          raise ArgumentError, 'K source target class must be a plain, unmodified class declaration'
+        end
+        definitions = klass.body&.body || []
+        unless definitions.all? { |node| node.is_a?(Prism::DefNode) && node.receiver.is_a?(Prism::SelfNode) }
+          raise ArgumentError, 'K target class may contain only static method definitions'
+        end
+      end
+
       def collect_static_methods(root, target_class)
         found = {}
         walk = lambda do |node, current_class|
@@ -160,110 +375,249 @@ module RubyVow
         ir_expr(expressions.first)
       end
 
-      def inline_static_call(name, argument_node, mode)
+      def fresh_inline_name(name)
+        loop do
+          @inline_name_counter += 1
+          candidate = "__rubyvow_inline_#{@inline_name_counter}_#{name}"
+          next if @used_local_names.include?(candidate)
+          @used_local_names << candidate
+          return candidate
+        end
+      end
+
+      def same_class_static_receiver?(receiver)
+        receiver.nil? || receiver.is_a?(Prism::SelfNode) ||
+          (receiver.is_a?(Prism::ConstantReadNode) && receiver.name.to_s == @target_class_name)
+      end
+
+      def collect_record_local_types
+        @static_methods.each_with_object({}) do |(method_name, method), result|
+          facts = Hash.new { |hash, name| hash[name] = [] }
+          walk = lambda do |node|
+            if node.is_a?(Prism::LocalVariableWriteNode)
+              value = unwrap_parentheses(node.value)
+              fact = if value.is_a?(Prism::CallNode) && value.name == :new && value.receiver.is_a?(Prism::ConstantReadNode)
+                       [:record, value.receiver.name.to_s]
+                     elsif value.is_a?(Prism::LocalVariableReadNode)
+                       [:alias, value.name.to_s]
+                     else
+                       :unknown
+                     end
+              facts[node.name.to_s] << fact
+            end
+            node.child_nodes.compact.each { |child| walk.call(child) } if node.respond_to?(:child_nodes)
+          end
+          walk.call(method.body)
+          resolve = lambda do |local, seen|
+            next nil if seen.include?(local)
+            candidates = facts[local]
+            next nil if candidates.empty? || candidates.include?(:unknown)
+            resolved = candidates.map do |candidate|
+              if candidate.is_a?(Array) && candidate.first == :record
+                candidate.last
+              elsif candidate.is_a?(Array) && candidate.first == :alias
+                resolve.call(candidate.last, seen + [local])
+              end
+            end
+            next nil if resolved.any?(&:nil?) || resolved.uniq.length != 1
+            resolved.first
+          end
+          facts.each do |name, candidates|
+            next if candidates.empty?
+            record_name = resolve.call(name, [])
+            next unless record_name && @record_declarations.key?(record_name)
+            result[[method_name, name]] = record_name
+          end
+        end
+      end
+
+      def static_method_return_record(name, seen = [])
+        return nil if seen.include?(name)
+        method = @static_methods[name]
+        return nil unless method
+        body = method.body
+        body = body.body.last if body.is_a?(Prism::StatementsNode)
+        body = body.arguments&.arguments&.first if body.is_a?(Prism::ReturnNode)
+        return nil unless body
+        record_result_type(body, name, seen + [name])
+      end
+
+      def record_result_type(node, method_name, seen)
+        value = unwrap_parentheses(node)
+        if value.is_a?(Prism::ReturnNode)
+          argument = value.arguments&.arguments&.first
+          return argument && record_result_type(argument, method_name, seen)
+        elsif value.is_a?(Prism::CallNode) && value.name == :new && value.receiver.is_a?(Prism::ConstantReadNode)
+          name = value.receiver.name.to_s
+          return name if @record_declarations.key?(name)
+        elsif value.is_a?(Prism::LocalVariableReadNode)
+          return @record_local_types[[method_name, value.name.to_s]]
+        elsif value.is_a?(Prism::IfNode)
+          yes = value.statements&.body&.last
+          following = value.subsequent
+          no = if following.is_a?(Prism::ElseNode)
+                 following.statements&.body&.last
+               elsif following.is_a?(Prism::IfNode)
+                 following
+               end
+          return nil unless yes && no
+          yes_type = record_result_type(yes, method_name, seen)
+          no_type = record_result_type(no, method_name, seen)
+          return yes_type if yes_type && yes_type == no_type
+        elsif value.is_a?(Prism::CallNode) && same_class_static_receiver?(value.receiver)
+          return static_method_return_record(value.name.to_s, seen)
+        elsif value.is_a?(Prism::StatementsNode)
+          last = value.body.last
+          return last && record_result_type(last, method_name, seen)
+        elsif value.is_a?(Prism::BeginNode)
+          return record_result_type(value.statements, method_name, seen)
+        end
+        nil
+      end
+
+      def reset_inline_names
+        @inline_name_counter = 0
+        @used_local_names = @base_local_names.dup
+      end
+
+      def inline_static_call(name, argument_nodes, mode, renames = {})
         method = @static_methods[name]
         raise ArgumentError, "call #{name} is not a same-class static method" unless method
         raise ArgumentError, "recursive static call #{name} is unsupported" if @static_stack.include?(name)
         parameters = method.parameters
-        raise ArgumentError, "static helper #{name} must have one required positional parameter" unless parameters && parameters.requireds.length == 1 && parameters.keywords.empty?
-        body_nodes = method.body.is_a?(Prism::StatementsNode) ? method.body.body : [method.body].compact
-        raise ArgumentError, "static helper #{name} must have one expression" unless body_nodes.length == 1
+        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
+          raise ArgumentError, "static helper #{name} must use required positional parameters only"
+        end
+        requireds = parameters ? parameters.requireds : []
+        raise ArgumentError, "static helper #{name} arity mismatch" unless argument_nodes.length == requireds.length
+        raise ArgumentError, "static helper #{name} must have a body" unless method.body
         @static_stack << name
+        previous_scope = @active_method_name
         begin
-          argument = mode == :source ? source_expr(argument_node) : ir_expr(argument_node)
-          body = mode == :source ? source_expr(body_nodes.first) : ir_expr(body_nodes.first)
-          [:inline, parameters.requireds.first.name.to_s, argument, body]
+          # Ruby evaluates every call argument in the caller environment before
+          # entering the helper. Fresh alpha names prevent a helper formal from
+          # capturing a same-named caller variable in a later argument.
+          arguments = argument_nodes.map { |argument_node| mode == :source ? source_expr(argument_node, renames) : ir_expr(argument_node, renames) }
+          helper_locals = []
+          collect = lambda do |node|
+            if node.is_a?(Prism::LocalVariableReadNode) || node.is_a?(Prism::LocalVariableWriteNode)
+              helper_locals << node.name.to_s
+            end
+            node.child_nodes.compact.each { |child| collect.call(child) } if node.respond_to?(:child_nodes)
+          end
+          collect.call(method.body)
+          alpha = helper_locals.uniq.to_h { |local| [local, fresh_inline_name(local)] }
+          requireds.each { |parameter| alpha[parameter.name.to_s] ||= fresh_inline_name(parameter.name.to_s) }
+          alpha.each do |local, renamed|
+            record_name = @record_local_types[[name, local]]
+            @record_local_types[[@target_name, renamed]] = record_name if record_name
+          end
+          helper_renames = renames.merge(alpha)
+          @active_method_name = name
+          body = if mode == :source
+                   control_as_expr(compile_sequence(method.body, nil, helper_renames))
+                 else
+                   control_as_expr(compile_ir_sequence(method.body, nil, helper_renames))
+                 end
+          requireds.each_with_index.to_a.reverse_each do |(parameter, index)|
+            body = [:inline, alpha.fetch(parameter.name.to_s), arguments.fetch(index), body]
+          end
+          body
         ensure
+          @active_method_name = previous_scope
           @static_stack.pop
         end
       end
 
-      def compile_sequence(node, continuation)
+      def compile_sequence(node, continuation, renames = {})
         nodes = node.is_a?(Prism::StatementsNode) ? node.body : [node].compact
+        return continuation || [:expr, [:nil]] if nodes.empty?
         result = continuation
         nodes.reverse_each do |statement|
           result = case statement
                    when Prism::ReturnNode
                      args = statement.arguments&.arguments || []
-                     raise ArgumentError, 'bare return is outside the K subset' unless args.length == 1
-                     [:expr, source_expr(args.first)]
+                     raise ArgumentError, 'multi-value return is outside the K subset' if args.length > 1
+                     [:expr, args.empty? ? [:nil] : source_expr(args.first, renames)]
                    when Prism::IfNode
-                     yes = compile_sequence(statement.statements, result)
+                     yes = compile_sequence(statement.statements, result, renames)
                      following = statement.subsequent
                      no = if following.is_a?(Prism::ElseNode)
-                            compile_sequence(following.statements, result)
+                            compile_sequence(following.statements, result, renames)
                           elsif following.is_a?(Prism::IfNode)
-                            compile_sequence(following, result)
+                            compile_sequence(following, result, renames)
                           else
-                            result
+                            result || [:expr, [:nil]]
                           end
-                     raise ArgumentError, 'if without else or continuation is unsupported' unless no
-                     [:ite, source_expr(statement.predicate), yes, no]
+                     [:ite, source_expr(statement.predicate, renames), yes, no]
                    when Prism::LocalVariableWriteNode
-                     value = source_expr(statement.value)
-                     result ? [:let, statement.name.to_s, value, result] : [:expr, value]
+                     value = source_expr(statement.value, renames)
+                     name = renames.fetch(statement.name.to_s, statement.name.to_s)
+                     result ? [:let, name, value, result] : [:expr, value]
                    else
                      raise ArgumentError, "discarded K statement unsupported: #{statement.class}" if result
-                     [:expr, source_expr(statement)]
+                     [:expr, source_expr(statement, renames)]
                    end
         end
         result
       end
 
-      def compile_ir_sequence(node, continuation)
+      def compile_ir_sequence(node, continuation, renames = {})
         nodes = node.is_a?(Prism::StatementsNode) ? node.body : [node].compact
+        return continuation || [:expr, [:nil]] if nodes.empty?
         result = continuation
         nodes.reverse_each do |statement|
           result = case statement
                    when Prism::ReturnNode
                      args = statement.arguments&.arguments || []
-                     raise ArgumentError, 'bare return is outside the K subset' unless args.length == 1
-                     [:expr, ir_expr(args.first)]
+                     raise ArgumentError, 'multi-value return is outside the K subset' if args.length > 1
+                     [:expr, args.empty? ? [:nil] : ir_expr(args.first, renames)]
                    when Prism::IfNode
                      following = statement.subsequent
                      no = if following.is_a?(Prism::ElseNode)
-                            compile_ir_sequence(following.statements, result)
+                            compile_ir_sequence(following.statements, result, renames)
                           elsif following.is_a?(Prism::IfNode)
-                            compile_ir_sequence(following, result)
+                            compile_ir_sequence(following, result, renames)
                           else
-                            result
+                            result || [:expr, [:nil]]
                           end
-                     raise ArgumentError, 'if without else or continuation is unsupported' unless no
-                     [:ite, ir_expr(statement.predicate), compile_ir_sequence(statement.statements, result), no]
+                     [:ite, ir_expr(statement.predicate, renames), compile_ir_sequence(statement.statements, result, renames), no]
                    when Prism::LocalVariableWriteNode
-                     value = ir_expr(statement.value)
-                     result ? [:let, statement.name.to_s, value, result] : [:expr, value]
+                     value = ir_expr(statement.value, renames)
+                     name = renames.fetch(statement.name.to_s, statement.name.to_s)
+                     result ? [:let, name, value, result] : [:expr, value]
                    when Prism::BeginNode
-                     compile_ir_sequence(statement.statements, result)
+                     compile_ir_sequence(statement.statements, result, renames)
                    else
                      raise ArgumentError, "discarded K statement unsupported: #{statement.class}" if result
-                     [:expr, ir_expr(statement)]
+                     [:expr, ir_expr(statement, renames)]
                    end
         end
         result
       end
 
-      def source_expr(node)
+      def source_expr(node, renames = {})
         case node
         when Prism::ParenthesesNode
           body = node.body
           expressions = body.is_a?(Prism::StatementsNode) ? body.body : [body].compact
           raise ArgumentError, 'parentheses must contain one expression' unless expressions.length == 1
-          source_expr(expressions.first)
+          source_expr(expressions.first, renames)
         when Prism::IntegerNode then [:int, node.value]
         when Prism::TrueNode then [:bool, true]
         when Prism::FalseNode then [:bool, false]
         when Prism::NilNode then [:nil]
-        when Prism::LocalVariableReadNode then [:var, node.name.to_s]
-        when Prism::AndNode then [:binary, '&&', source_expr(node.left), source_expr(node.right)]
-        when Prism::OrNode then [:binary, '||', source_expr(node.left), source_expr(node.right)]
+        when Prism::LocalVariableReadNode then [:var, renames.fetch(node.name.to_s, node.name.to_s)]
+        when Prism::AndNode then [:binary, '&&', source_expr(node.left, renames), source_expr(node.right, renames)]
+        when Prism::OrNode then [:binary, '||', source_expr(node.left, renames), source_expr(node.right, renames)]
+        when Prism::IfNode then control_as_expr(compile_sequence(node, nil, renames))
         when Prism::CallNode
           name = node.name.to_s
           if node.receiver.nil? && name == 'raise'
-            exception = node.arguments&.arguments&.first
+            raise ArgumentError, 'raise requires exactly one declared exception constant' unless node.arguments&.arguments&.length == 1
+            exception = node.arguments.arguments.first
             exception_name = exception&.respond_to?(:name) ? exception.name.to_s : exception&.location&.slice
             raise ArgumentError, 'raise requires a declared exception constant' unless exception_name&.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
-            raise ArgumentError, "undeclared exception #{exception_name}" unless @declared_exceptions.include?(exception_name)
             raise ArgumentError, "undeclared exception #{exception_name}" unless @declared_exceptions.include?(exception_name)
             return [:raise, exception_name]
           end
@@ -274,24 +628,25 @@ module RubyVow
             raise ArgumentError, "record #{record_name} is not declared" unless fields
             raise ArgumentError, "record #{record_name} must declare at least one field" if fields.empty?
             raise ArgumentError, "record #{record_name} constructor arity mismatch" unless args.length == fields.length
-            return [:record, record_name, fields, args.map { |arg| source_expr(arg) }]
+            return [:record, record_name, fields, args.map { |arg| source_expr(arg, renames) }]
           end
           if node.receiver && node.arguments.nil?
             record_value = unwrap_parentheses(node.receiver)
             record_name = record_value.is_a?(Prism::CallNode) && record_value.name == :new ? record_value.receiver&.name&.to_s : nil
+            record_name ||= @record_local_types[[@active_method_name, record_value.name.to_s]] if record_value.is_a?(Prism::LocalVariableReadNode)
+            record_name ||= static_method_return_record(record_value.name.to_s) if record_value.is_a?(Prism::CallNode) && same_class_static_receiver?(record_value.receiver)
+            record_name ||= record_result_type(record_value, @active_method_name, []) if record_value.is_a?(Prism::BeginNode)
             fields = @record_declarations[record_name] if record_name
             index = fields&.index(name)
-            return field_projection(source_expr(node.receiver), name, index) if index
+            return field_projection(source_expr(node.receiver, renames), name, index) if index
           end
-          if (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) && node.arguments&.arguments&.length == 1 && name.match?(/\A[a-z_]\w*\z/)
-            return inline_static_call(name, node.arguments.arguments.first, :source)
+          if same_class_static_receiver?(node.receiver) && @static_methods.key?(name)
+            return inline_static_call(name, node.arguments&.arguments || [], :source, renames)
           end
           if node.receiver && node.arguments.nil? && %w[! - -@].include?(name)
-            [:unary, name == '-@' ? '-' : name, source_expr(node.receiver)]
-          elsif node.receiver && node.arguments&.arguments&.length == 1 && %w[+ - * == != < <= > >= && ||].include?(name)
-            [:binary, name, source_expr(node.receiver), source_expr(node.arguments.arguments.first)]
-          elsif node.receiver.nil? && node.name == :nil? && node.arguments.nil?
-            [:nil]
+            [:unary, name == '-@' ? '-' : name, source_expr(node.receiver, renames)]
+          elsif node.receiver && node.arguments&.arguments&.length == 1 && %w[+ - * == != < <= > >=].include?(name)
+            [:binary, name, source_expr(node.receiver, renames), source_expr(node.arguments.arguments.first, renames)]
           else
             raise ArgumentError, "method call #{name} is outside the K primitive slice"
           end
@@ -300,30 +655,32 @@ module RubyVow
         end
       end
 
-      def ir_expr(node)
+      def ir_expr(node, renames = {})
         case node
         when Prism::ParenthesesNode
           body = node.body
           expressions = body.is_a?(Prism::StatementsNode) ? body.body : [body].compact
           raise ArgumentError, 'parentheses must contain one expression' unless expressions.length == 1
-          ir_expr(expressions.first)
+          ir_expr(expressions.first, renames)
         when Prism::IntegerNode then [:integer, node.value]
         when Prism::TrueNode then [:boolean, true]
         when Prism::FalseNode then [:boolean, false]
         when Prism::NilNode then [:nil]
-        when Prism::LocalVariableReadNode then [:variable, node.name.to_s]
-        when Prism::AndNode then [:andThen, ir_expr(node.left), ir_expr(node.right)]
-        when Prism::OrNode then [:orElse, ir_expr(node.left), ir_expr(node.right)]
+        when Prism::LocalVariableReadNode then [:variable, renames.fetch(node.name.to_s, node.name.to_s)]
+        when Prism::AndNode then [:andThen, ir_expr(node.left, renames), ir_expr(node.right, renames)]
+        when Prism::OrNode then [:orElse, ir_expr(node.left, renames), ir_expr(node.right, renames)]
         when Prism::BeginNode
-          body = compile_ir_sequence(node.statements, nil)
+          body = compile_ir_sequence(node.statements, nil, renames)
           control_as_expr(body)
+        when Prism::IfNode
+          control_as_expr(compile_ir_sequence(node, nil, renames))
         when Prism::CallNode
           name = node.name.to_s
           if node.receiver.nil? && name == 'raise'
-            exception = node.arguments&.arguments&.first
+            raise ArgumentError, 'raise requires exactly one declared exception constant' unless node.arguments&.arguments&.length == 1
+            exception = node.arguments.arguments.first
             exception_name = exception&.respond_to?(:name) ? exception.name.to_s : exception&.location&.slice
             raise ArgumentError, 'raise requires a declared exception constant' unless exception_name&.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
-            raise ArgumentError, "undeclared exception #{exception_name}" unless @declared_exceptions.include?(exception_name)
             raise ArgumentError, "undeclared exception #{exception_name}" unless @declared_exceptions.include?(exception_name)
             [:raise, exception_name]
           elsif node.receiver.is_a?(Prism::ConstantReadNode) && name == 'new'
@@ -333,19 +690,34 @@ module RubyVow
             raise ArgumentError, "record #{record_name} is not declared" unless fields
             raise ArgumentError, "record #{record_name} must declare at least one field" if fields.empty?
             raise ArgumentError, "record #{record_name} constructor arity mismatch" unless args.length == fields.length
-            [:record, record_name, fields, args.map { |arg| ir_expr(arg) }]
+            [:record, record_name, fields, args.map { |arg| ir_expr(arg, renames) }]
           elsif node.receiver && node.arguments.nil? && unwrap_parentheses(node.receiver).is_a?(Prism::CallNode) && unwrap_parentheses(node.receiver).name == :new
             record_value = unwrap_parentheses(node.receiver)
             record_name = record_value.receiver&.name&.to_s
             fields = @record_declarations[record_name] if record_name
             index = fields&.index(name)
-            index ? field_projection(ir_expr(node.receiver), name, index) : (raise ArgumentError, "record field #{name} is undeclared")
-          elsif (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) && node.arguments&.arguments&.length == 1 && name.match?(/\A[a-z_]\w*\z/)
-            inline_static_call(name, node.arguments.arguments.first, :ir)
+            index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} is undeclared")
+          elsif node.receiver && node.arguments.nil? && !%w[! - -@].include?(name) && unwrap_parentheses(node.receiver).is_a?(Prism::LocalVariableReadNode)
+            record_name = @record_local_types[[@active_method_name, unwrap_parentheses(node.receiver).name.to_s]]
+            fields = @record_declarations[record_name] if record_name
+            index = fields&.index(name)
+            index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} has no unambiguous local record declaration")
+          elsif node.receiver && node.arguments.nil? && !%w[! - -@].include?(name) && unwrap_parentheses(node.receiver).is_a?(Prism::CallNode) && same_class_static_receiver?(unwrap_parentheses(node.receiver).receiver)
+            record_name = static_method_return_record(unwrap_parentheses(node.receiver).name.to_s)
+            fields = @record_declarations[record_name] if record_name
+            index = fields&.index(name)
+            index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} has no static record result")
+          elsif node.receiver && node.arguments.nil? && unwrap_parentheses(node.receiver).is_a?(Prism::BeginNode)
+            record_name = record_result_type(unwrap_parentheses(node.receiver), @active_method_name, [])
+            fields = @record_declarations[record_name] if record_name
+            index = fields&.index(name)
+            index ? field_projection(ir_expr(node.receiver, renames), name, index) : (raise ArgumentError, "record field #{name} has no emitted record result")
+          elsif same_class_static_receiver?(node.receiver) && @static_methods.key?(name)
+            inline_static_call(name, node.arguments&.arguments || [], :ir, renames)
           elsif node.receiver && node.arguments&.arguments&.length == 1 && %w[+ - * == != < <= > >=].include?(name)
-            [:binary, name, ir_expr(node.receiver), ir_expr(node.arguments.arguments.first)]
+            [:binary, name, ir_expr(node.receiver, renames), ir_expr(node.arguments.arguments.first, renames)]
           elsif node.receiver && node.arguments.nil? && %w[! - -@].include?(name)
-            [:unary, name == '-@' ? '-' : name, ir_expr(node.receiver)]
+            [:unary, name == '-@' ? '-' : name, ir_expr(node.receiver, renames)]
           else
             raise ArgumentError, "IR source call #{name} is unsupported"
           end
@@ -407,7 +779,7 @@ module RubyVow
         when :second then "#{emit_source(tree[1])}.second"
         when :field then "#{emit_source(tree[3])}.#{tree[1]}"
         when :call then "#{tree[1]}(#{emit_source(tree[2])})"
-        when :raise then "raise #{tree[1]}"
+        when :raise then "raise(#{tree[1]})"
         when :unary then tree[1] == '!' ? "(!#{emit_source(tree[2])})" : "(-#{emit_source(tree[2])})"
         when :binary
           if %w[== != < <= > >=].include?(tree[1])
@@ -439,7 +811,7 @@ module RubyVow
         when :first, :second then "(#{emit_ruby_expr(tree[1])}).#{tree[0]}"
         when :field then "(#{emit_ruby_expr(tree[3])}).#{tree[1]}"
         when :inline then "(begin\n#{tree[1]} = #{emit_ruby_expr(tree[2])}\n#{emit_ruby_expr(tree[3])}\nend)"
-        when :raise then "raise #{tree[1]}"
+        when :raise then "raise(#{tree[1]})"
         when :unary then "(#{tree[1]}#{emit_ruby_expr(tree[2])})"
         when :binary then "(#{emit_ruby_expr(tree[2])} #{tree[1]} #{emit_ruby_expr(tree[3])})"
         when :branch then "(if #{emit_ruby_expr(tree[1])}; #{emit_ruby_expr(tree[2])}; else; #{emit_ruby_expr(tree[3])}; end)"
@@ -474,7 +846,7 @@ module RubyVow
       end
 
       def lean_type(type)
-        { 'Integer' => 'Int', 'Bool' => 'Bool', 'NilableInteger' => 'Option Int' }.fetch(type) { raise ArgumentError, "unsupported K parameter type #{type}" }
+        { 'Integer' => 'Int', 'Bool' => 'Bool', 'NilableInteger' => 'Option Int', 'Integer?' => 'Option Int' }.fetch(type) { raise ArgumentError, "unsupported K parameter type #{type}" }
       end
 
       def replay_difference(flow, target_term, types)
@@ -514,6 +886,27 @@ module RubyVow
             · rw [eval_preserved]
               rfl
             · exact erased_preserved functions environment (#{ir_expr})
+        LEAN
+        semantics + instance
+      end
+
+      def boolean_equivalence_proof(source_tree, ir_tree, params)
+        semantics_path = File.expand_path('../../../lean/RubyVow/KSemantics.lean', __dir__)
+        semantics = File.binread(semantics_path).force_encoding(Encoding::UTF_8)
+        raise ArgumentError, 'K semantics declaration file has invalid UTF-8' unless semantics.valid_encoding?
+        bool_names = params.each_index.map { |index| "rubyvow_bool_#{index}" }
+        binders = bool_names.map { |name| "(#{name} : Bool)" }.join(' ')
+        environment = params.each_with_index.map { |name, index| "(#{name.to_s.dump}, Value.boolean #{bool_names[index]})" }.join(', ')
+        cases = bool_names.map { |name| "cases #{name} <;> " }.join
+        tactic = "#{cases}decide"
+        source_expr = emit_k_ast(source_tree)
+        ir_expr = emit_ir_ast(ir_tree)
+        instance = <<~LEAN
+
+          theorem rubyvow_k_boolean_equivalence #{binders} :
+              evalK (fun _ _ => Outcome.invalid) [#{environment}] (#{source_expr}) =
+              evalIR (fun _ _ => Outcome.invalid) [#{environment}] (#{ir_expr}) := by
+            #{tactic}
         LEAN
         semantics + instance
       end

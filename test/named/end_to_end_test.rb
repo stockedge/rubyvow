@@ -15,9 +15,12 @@ class EndToEndInstalledGemTest < Minitest::Test
   include InstalledRubyVow
 
   def test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims
-    with_installed_rubyvow do |invoke, gem_root|
+    with_installed_rubyvow do |invoke, gem_root, initial_install_receipt|
       Dir.mktmpdir("rubyvow-final-e2e") do |root|
         initial_gem_tree_digest = installed_gem_tree_digest(gem_root)
+        assert_match(/\A[0-9a-f]{64}\z/, initial_install_receipt.fetch("package_digest"))
+        assert_match(/\A[0-9a-f]{64}\z/, initial_gem_tree_digest)
+        assert_equal File.realpath(gem_root), initial_install_receipt.fetch("installed_gem_root")
         # A: the fixture producer's eight-case policy table is fixed, while
         # synthesis only sees a subset and cannot auto-approve its proposal.
         fixture_path = File.expand_path("../fixtures/document_policy_conformance.json", __dir__)
@@ -84,6 +87,18 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal "REFUTED", repair_child.dig("k_comparison", "existing_vs_synthesized", "status")
         assert_equal "CONDITIONAL", repair_child.dig("k_comparison", "synthesized_correspondence", "status")
         assert_equal true, repair_child.dig("k_comparison", "synthesized_correspondence", "lean_valid")
+        finite_equivalence = repair_child.dig("k_comparison", "finite_domain_lean_equivalence")
+        assert_equal "PROVED", finite_equivalence.fetch("status"), finite_equivalence.fetch("lean_output")
+        assert_equal 8, finite_equivalence.fetch("assignments")
+        assert_equal true, finite_equivalence.fetch("lean_valid")
+        assert_match(/\A[0-9a-f]{64}\z/, finite_equivalence.fetch("lean_source_digest"))
+        assert_includes finite_equivalence.fetch("theorems"), "repairedPolicy_equivalent"
+        assert_includes finite_equivalence.fetch("theorems"), "adminFirstPolicy_counterexample"
+        precedence_mutation = repair_child.dig("k_comparison", "admin_precedence_mutation")
+        assert_equal "REFUTED", precedence_mutation.fetch("status"), precedence_mutation.inspect
+        assert_equal({ "same_tenant" => false, "admin" => true, "owner" => false,
+          "source_result" => true, "ir_result" => false },
+          precedence_mutation.fetch("counterexample"))
         assert repair_child.dig("k_comparison", "existing_vs_synthesized", "counterexample")
         assert_includes repair_child.dig("k_comparison", "synthesized_correspondence", "assumptions"),
           "Prism-to-K and K-to-Lean encoders preserve source semantics"
@@ -99,17 +114,37 @@ class EndToEndInstalledGemTest < Minitest::Test
 
         # A fresh process on a force-installed revised gem payload must reject
         # the real Core.check report from the earlier payload by checker digest.
-        update_invalidation = run_gem_update_invalidation(gem_root, root)
+        update_invalidation = run_gem_update_invalidation(gem_root, root, initial_install_receipt)
         assert_equal "INVALIDATED", update_invalidation.fetch("status"), update_invalidation.inspect
         assert update_invalidation.fetch("gem_manager_update_performed")
+        assert update_invalidation.fetch("second_gem_built")
+        assert update_invalidation.dig("build_receipt", "built")
+        assert update_invalidation.dig("install_receipt", "installed")
+        assert_equal "Gem::Installer#install", update_invalidation.dig("install_receipt", "installer")
+        staged_core_digest = update_invalidation.dig("build_receipt", "staged_core_digest")
+        installed_core_digest = update_invalidation.dig("install_receipt", "installed_core_digest")
+        assert_match(/\A[0-9a-f]{64}\z/, staged_core_digest.to_s)
+        assert_match(/\A[0-9a-f]{64}\z/, installed_core_digest.to_s)
+        assert_equal staged_core_digest, installed_core_digest
+        prior_tree_digest = update_invalidation.fetch("prior_gem_tree_digest")
+        updated_tree_digest = update_invalidation.fetch("updated_gem_tree_digest")
+        assert_match(/\A[0-9a-f]{64}\z/, prior_tree_digest)
+        assert_match(/\A[0-9a-f]{64}\z/, updated_tree_digest)
+        refute_equal prior_tree_digest, updated_tree_digest
+        prior_core_digest = update_invalidation.fetch("prior_core_digest")
+        updated_core_digest = update_invalidation.fetch("updated_core_digest")
+        assert_match(/\A[0-9a-f]{64}\z/, prior_core_digest)
+        assert_match(/\A[0-9a-f]{64}\z/, updated_core_digest)
+        refute_equal prior_core_digest, updated_core_digest
+        assert_equal update_invalidation.fetch("installed_gem_root"), update_invalidation.dig("install_receipt", "installed_gem_root")
         assert_operator update_invalidation.fetch("prior_loaded_feature_count"), :>, 0
         assert_operator update_invalidation.fetch("updated_loaded_feature_count"), :>, 0
         if ENV["RUBYVOW_Z3"] && File.file?(ENV["RUBYVOW_Z3"])
           assert_equal "SMT_VALID", update_invalidation.dig("prior_report", "status")
-          assert update_invalidation.dig("prior_report", "obligations").all? do |item|
+          assert(update_invalidation.dig("prior_report", "obligations").all? { |item|
             item.fetch("status") == "SMT_VALID" && item.dig("evidence", "lean_valid") == true &&
               item.dig("evidence", "z3").to_s.match?(/unsat/i)
-          end
+          })
         end
         refute_equal update_invalidation.fetch("prior_checker_digest"), update_invalidation.fetch("updated_checker_digest")
         assert_includes update_invalidation.fetch("updated_errors"), "CHECKER_DIGEST_MISMATCH"
@@ -213,7 +248,8 @@ class EndToEndInstalledGemTest < Minitest::Test
         concurrency = run_configured_suite("test/integration/rv22_concurrency_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_PG_URL], gem_root)
         write_t40_evidence({ "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence",
           "overall_status" => "INCOMPLETE", "complete" => false,
-          "installed_gem" => { "root" => gem_root, "initial_tree_digest" => initial_gem_tree_digest,
+          "installed_gem" => { "root" => gem_root, "initial_install_receipt" => initial_install_receipt,
+            "initial_tree_digest" => initial_gem_tree_digest,
             "tree_digest" => installed_gem_tree_digest(gem_root) },
           "semantic_repair" => { "proposal" => repair, "child" => repair_child },
           "contract_only" => { "report" => contract_only, "output" => contract_output,
@@ -249,7 +285,9 @@ class EndToEndInstalledGemTest < Minitest::Test
         t40 = {
           "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence", "overall_status" => "INCOMPLETE",
           "complete" => false, "run_id" => "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}",
-          "installed_gem" => { "name" => "rubyvow", "version" => "0", "root" => gem_root,
+          "installed_gem" => { "name" => "rubyvow", "internal_package_version" => initial_install_receipt.fetch("package_version"),
+            "version_is_public_product_version" => false, "root" => gem_root,
+            "initial_install_receipt" => initial_install_receipt,
             "core_source_digest" => Digest::SHA256.file(File.join(gem_root, "lib", "rubyvow", "core.rb")).hexdigest,
             "initial_tree_digest" => initial_gem_tree_digest,
             "installed_tree_digest" => installed_gem_tree_digest(gem_root) },
@@ -282,7 +320,6 @@ class EndToEndInstalledGemTest < Minitest::Test
               "approval_rejection_error" => diff_error, "approval_rejection_exit" => diff_process.exitstatus)
           },
           "gaps" => ["permission repair is finite-table proposal evidence, not formal proof or approval",
-            "gem manager update/install lifecycle was not performed; invalidation was checked across an isolated installed-payload revision",
             ("RV20 Quint/Rails unavailable: #{orders.fetch('missing').join(', ')}" unless orders.fetch("executed")),
             ("RV22 PostgreSQL concurrency unavailable: #{concurrency.fetch('missing').join(', ')}" unless concurrency.fetch("executed")),
             "protected independent release proof is unavailable"].compact,
@@ -493,6 +530,8 @@ class EndToEndInstalledGemTest < Minitest::Test
       abort "K child feature escaped installed gem: #{features.inspect}" if
         features.empty? || features.any? { |path| !path.start_with?(expected + File::SEPARATOR) }
       candidate_expression = ARGV.fetch(1)
+      frozen_fixture = JSON.parse(File.read(ARGV.fetch(2)))
+      frozen_expression = frozen_fixture.fetch("policy_ir")
       parameter_types = { "same_tenant" => "Bool", "admin" => "Bool", "owner" => "Bool" }
       existing = <<~RULE_SOURCE
         class Rule
@@ -512,6 +551,26 @@ class EndToEndInstalledGemTest < Minitest::Test
       existing_comparison = correspondence.check(existing, target: "Rule.allow", parameter_types: parameter_types,
         ir_override: candidate_expression)
       synthesized_comparison = correspondence.check(synthesized, target: "Rule.allow", parameter_types: parameter_types)
+      admin_first_mutant = "admin || (same_tenant && owner)"
+      boolean_names = %w[same_tenant admin owner]
+      unless candidate_expression.match?(/\A[\w\s!&|()]+\z/) && frozen_expression.match?(/\A[\w\s!&|()]+\z/)
+        abort "permission expression is outside the supported Boolean Lean translation"
+      end
+      lean_equivalence_source = <<~LEAN
+        def frozenPolicy (same_tenant admin owner : Bool) : Bool := #{frozen_expression}
+        def repairedPolicy (same_tenant admin owner : Bool) : Bool := #{candidate_expression}
+        def adminFirstPolicy (same_tenant admin owner : Bool) : Bool := #{admin_first_mutant}
+
+        theorem repairedPolicy_equivalent : forall (same_tenant admin owner : Bool),
+            repairedPolicy same_tenant admin owner = frozenPolicy same_tenant admin owner := by
+          intro same_tenant admin owner
+          cases same_tenant <;> cases admin <;> cases owner <;> rfl
+
+        theorem adminFirstPolicy_counterexample :
+            Not (adminFirstPolicy false true false = frozenPolicy false true false) := by
+          decide
+      LEAN
+      boolean_lean = RubyVow::Verification::Lean.new.check(lean_equivalence_source)
       existing_obligation = Array(existing_comparison[:obligations]).first || {}
       synthesized_obligation = Array(synthesized_comparison[:obligations]).first || {}
       k_comparison = { "existing_vs_synthesized" => {
@@ -522,11 +581,20 @@ class EndToEndInstalledGemTest < Minitest::Test
           "status" => synthesized_comparison[:status], "reason_codes" => synthesized_obligation[:reason_codes],
           "lean_valid" => synthesized_obligation.dig(:evidence, :lean_valid),
           "assumptions" => synthesized_obligation[:assumptions],
-          "lean_source_digest" => synthesized_obligation.dig(:evidence, :lean_source)&.then { |text| Digest::SHA256.hexdigest(text) } } }
+          "lean_source_digest" => synthesized_obligation.dig(:evidence, :lean_source)&.then { |text| Digest::SHA256.hexdigest(text) } },
+        "admin_precedence_mutation" => { "status" => existing_comparison[:status],
+          "reason_codes" => existing_obligation[:reason_codes], "counterexample" => existing_obligation[:counterexample],
+          "assurance" => existing_obligation[:assurance] },
+        "finite_domain_lean_equivalence" => { "status" => boolean_lean[:valid] ? "PROVED" : "UNKNOWN",
+          "scope" => "complete Boolean domain: 2^#{boolean_names.length} assignments",
+          "assignments" => 2**boolean_names.length, "lean_valid" => boolean_lean[:valid],
+          "lean_source_digest" => Digest::SHA256.hexdigest(lean_equivalence_source),
+          "theorems" => %w[repairedPolicy_equivalent adminFirstPolicy_counterexample],
+          "used_axioms" => boolean_lean[:used_axioms], "lean_output" => boolean_lean[:output] } }
       puts JSON.generate({ "gem_core" => core, "loaded_feature_count" => features.length, "k_comparison" => k_comparison })
     RUBY
     k_stdout, k_stderr, k_process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e",
-      k_script, gem_root, candidate_expression)
+      k_script, gem_root, candidate_expression, fixture_path)
     k_result = JSON.parse(k_stdout)
     result = policy_result.merge("k_comparison" => k_result.fetch("k_comparison"),
       "gem_core" => k_result.fetch("gem_core"), "installed_gem_feature_count" => k_result.fetch("loaded_feature_count"),
@@ -543,7 +611,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       "k_child_exit_code" => k_process&.exitstatus }
   end
 
-  def run_gem_update_invalidation(gem_root, root)
+  def run_gem_update_invalidation(gem_root, root, initial_install_receipt)
     source_path = File.join(root, "stale-evidence.rbv")
     File.write(source_path, <<~RBV)
       class Identity
@@ -605,15 +673,28 @@ class EndToEndInstalledGemTest < Minitest::Test
       updated.fetch("source").start_with?(File.realpath(updated_root) + File::SEPARATOR) &&
       prior.fetch("installed_gem_root") == updated.fetch("installed_gem_root") &&
       prior.fetch("installed_gem_version") == updated.fetch("installed_gem_version")
-    invalidated = prior_status.success? && updated_status.success? && valid_paths &&
+    receipts_valid = update_package.dig("build_receipt", "built") == true &&
+      update_package.dig("install_receipt", "installed") == true &&
+      update_package.dig("install_receipt", "installed_core_digest") == update_package.dig("build_receipt", "staged_core_digest") &&
+      update_package.dig("prior_core_digest").to_s.match?(/\A[0-9a-f]{64}\z/) &&
+      update_package.dig("updated_core_digest").to_s.match?(/\A[0-9a-f]{64}\z/) &&
+      update_package.dig("prior_tree_digest") != update_package.dig("updated_tree_digest") &&
+      update_package.dig("prior_core_digest") != update_package.dig("updated_core_digest")
+    invalidated = prior_status.success? && updated_status.success? && valid_paths && receipts_valid &&
       prior.fetch("checker_digest") != updated.fetch("checker_digest") && errors.include?("CHECKER_DIGEST_MISMATCH")
     { "status" => invalidated ? "INVALIDATED" : "REFUTED", "update_kind" => "built and force-installed a revised local gem payload",
-      "gem_manager_update_performed" => true, "second_gem_built" => true,
+      "gem_manager_update_performed" => update_package.fetch("install_receipt").fetch("installed"),
+      "second_gem_built" => update_package.fetch("build_receipt").fetch("built"),
+      "initial_install_receipt" => initial_install_receipt,
+      "build_receipt" => update_package.fetch("build_receipt"),
+      "install_receipt" => update_package.fetch("install_receipt"),
       "updated_package_digest" => update_package.fetch("package_digest"),
       "updated_package_bytes" => update_package.fetch("package_bytes"),
       "updated_package_version" => update_package.fetch("package_version"),
       "prior_gem_tree_digest" => update_package.fetch("prior_tree_digest"),
       "updated_gem_tree_digest" => update_package.fetch("updated_tree_digest"),
+      "prior_core_digest" => update_package.fetch("prior_core_digest"),
+      "updated_core_digest" => update_package.fetch("updated_core_digest"),
       "install_output" => update_package.fetch("install_output"),
       "installed_gem_root" => prior.fetch("installed_gem_root"), "installed_gem_version" => prior.fetch("installed_gem_version"),
       "prior_checker_digest" => prior.fetch("checker_digest"),
@@ -633,6 +714,7 @@ class EndToEndInstalledGemTest < Minitest::Test
 
   def build_and_install_updated_payload(gem_root, root)
     prior_tree_digest = installed_gem_tree_digest(gem_root)
+    prior_core_digest = Digest::SHA256.file(File.join(gem_root, "lib", "rubyvow", "core.rb")).hexdigest
     install_root = File.dirname(File.dirname(gem_root))
     gemspec_path = Dir.glob(File.join(install_root, "specifications", "rubyvow-*.gemspec")).fetch(0)
     specification = Gem::Specification.load(gemspec_path)
@@ -662,14 +744,35 @@ class EndToEndInstalledGemTest < Minitest::Test
       $stdout = prior_stdout
     end
     package_digest = Digest::SHA256.file(package_path).hexdigest
+    package = Gem::Package.new(package_path)
+    packaged_spec = package.spec
+    raise "built update package identity differs from installed gem" unless
+      packaged_spec.name == specification.name && packaged_spec.version == specification.version
+    raise "built update package omitted RubyVow core" unless packaged_spec.files.include?("lib/rubyvow/core.rb")
+    staged_core_digest = Digest::SHA256.file(core_path).hexdigest
+    build_receipt = { "built" => File.file?(package_path), "package_digest" => package_digest,
+      "package_bytes" => File.size(package_path), "package_file_count" => packaged_spec.files.length,
+      "package_name" => packaged_spec.name, "package_version" => packaged_spec.version.to_s,
+      "staged_core_digest" => staged_core_digest, "build_output" => output.string,
+      "package_path" => package_path, "origin" => "installed gem tree copied locally and one checker-source revision appended" }
     installer = Gem::Installer.at(package_path,
       install_dir: install_root, ignore_dependencies: true, force: true, wrappers: false, env_shebang: true)
-    installer.install
+    installer_result = installer.install
     actual_root = File.realpath(installer.gem_dir)
     raise "updated gem installed to unexpected tree: #{actual_root}" unless actual_root == File.realpath(gem_root)
+    updated_tree_digest = installed_gem_tree_digest(actual_root)
+    updated_core_digest = Digest::SHA256.file(File.join(actual_root, "lib", "rubyvow", "core.rb")).hexdigest
+    installed_spec_path = File.join(install_root, "specifications", "#{specification.full_name}.gemspec")
+    install_receipt = { "installed" => File.directory?(actual_root), "installer" => "Gem::Installer#install",
+      "installer_result" => installer_result.to_s, "install_root" => File.realpath(install_root),
+      "installed_gem_root" => actual_root, "installed_core_digest" => updated_core_digest,
+      "installed_tree_digest" => updated_tree_digest, "gem_spec_path" => installed_spec_path,
+      "gem_spec_digest" => File.file?(installed_spec_path) ? Digest::SHA256.file(installed_spec_path).hexdigest : nil }
     { "gem_root" => actual_root, "package_digest" => package_digest,
       "package_bytes" => File.size(package_path), "package_version" => specification.version.to_s,
-      "prior_tree_digest" => prior_tree_digest, "updated_tree_digest" => installed_gem_tree_digest(actual_root),
+      "prior_tree_digest" => prior_tree_digest, "updated_tree_digest" => updated_tree_digest,
+      "prior_core_digest" => prior_core_digest, "updated_core_digest" => updated_core_digest,
+      "build_receipt" => build_receipt, "install_receipt" => install_receipt,
       "install_output" => output.string }
   end
 
