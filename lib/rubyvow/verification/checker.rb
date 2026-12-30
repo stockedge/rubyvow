@@ -8,6 +8,7 @@ module RubyVow
       end
 
       def run
+        termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
           return error_result('NO_NORMAL_EXIT', 'Normal postconditions cannot be proved when every path raises')
@@ -48,13 +49,15 @@ module RubyVow
             basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
-            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], z3: checked[:detail], witness: witness },
+            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], z3: checked[:detail], witness: witness },
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ? ['SOLVER_OR_PROOF_UNKNOWN'] : []
           }
         end
-        { obligations: obligations, errors: [] }
+        { obligations: termination_obligations + obligations, errors: [] }
       rescue IR::ParseError => e
-        unknown_result('UNSUPPORTED_EXPRESSION', e.message)
+        result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
+        result[:obligations] = (termination_obligations || []) + result[:obligations]
+        result
       end
 
       # Checks the call precondition independently of the implementation body.

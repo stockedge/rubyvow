@@ -580,21 +580,14 @@
       "id": "T01",
       "title": "Conformance test T01",
       "kind": "test",
-      "state": "REVIEW",
+      "state": "VERIFYING",
       "priority": 101,
       "depends_on": [
         "V01"
       ],
       "command": "bin/acceptance --suite t01 --target 2.0",
       "independent_check": "Independent oracle and reason-specific negative result for T01",
-      "evidence": {
-        "path": "artifacts/T01.json",
-        "sha256": "a2bb80191a43be38b782090cf206418cabb75113d3937419fcb03a23cf3d94a2",
-        "command": "bin/acceptance --suite t01 --target 2.0 --output artifacts/T01.json",
-        "exit_code": 0,
-        "expected_obligations": 1,
-        "observed_obligations": 1
-      }
+      "evidence": null
     },
     {
       "id": "T02",

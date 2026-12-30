@@ -12,6 +12,7 @@ require_relative 'verification/z3'
 require_relative 'verification/process_runner'
 require_relative 'verification/lean'
 require_relative 'verification/checker'
+require_relative 'verification/termination'
 
 module RubyVow
   # The first independently replayable checker. It deliberately reports only
@@ -25,7 +26,7 @@ module RubyVow
       input = Frontend::Source.new(path, source, source_path: source_path).parse
       digest = Digest::SHA256.hexdigest(source)
       obligations = []
-      errors = input.errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]) }
+      errors = input.errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
       input.methods.each do |method|
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         result = Verification::Checker.new(method, digest, path).run

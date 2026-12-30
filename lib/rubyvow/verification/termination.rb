@@ -1,0 +1,143 @@
+# frozen_string_literal: true
+
+module RubyVow
+  module Verification
+    class Termination
+      def initialize(method, source_digest)
+        @method, @source_digest = method, source_digest
+      end
+
+      def run
+        measure = @method[:clauses].find { |c| c[:kind] == 'decreases' }&.dig(:text)&.strip
+        return [] unless measure
+        unless @method[:params].any? { |p| p[:name] == measure && p[:type] == 'Integer' }
+          return [unknown('MEASURE_NOT_INTEGER_PARAMETER', 'decreases must name an Integer parameter')]
+        end
+        n = Regexp.escape(measure)
+        name = Regexp.escape(@method[:name])
+        pattern = /\A\s*#{n}\s*>\s*0\s*\?\s*(?:self\.)?#{name}\s*\(\s*#{n}\s*(?:-\s*(\d+))?\s*\)\s*:\s*(-?\d+)\s*\z/
+        match = @method[:body].match(pattern)
+        return [unknown('RECURSION_UNSUPPORTED', 'Expected a direct recursive conditional with a positive-measure guard') ] unless match
+        delta = match[1] ? Integer(match[1], 10) : 0
+        pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| c[:text] }
+        pre = IR::Expression.new(pre_texts.empty? ? 'true' : pre_texts.map { |t| "(#{t})" }.join(' && '))
+        guard = IR::Expression.new("#{measure} > 0")
+        next_measure = IR::Expression.new(delta.zero? ? measure : "#{measure} - #{delta}")
+        params = @method[:params].map { |p| p[:name] }
+        return [unknown('ENUMERATION_LIMIT', 'Local witness replay is capped at four integer parameters') ] if params.length > 4
+        decl = params.map { |p| "(declare-const #{p} Int)" }.join("\n")
+        z3 = Z3.new
+        domain = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})")
+        if domain[:status] == :unsat
+          return [unknown('CONTRADICTORY_PRECONDITION', 'No admissible input for the total method')]
+        end
+        return [unknown('DOMAIN_UNKNOWN', domain[:detail])] unless domain[:status] == :sat
+        domain_witness = find_witness(params, pre)
+        return [unknown('DOMAIN_WITNESS_NOT_FOUND', 'Could not replay an admissible input')] unless domain_witness
+
+        recursive_domain = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})")
+        return [unknown('RECURSIVE_PATH_UNKNOWN', recursive_domain[:detail])] if recursive_domain[:status] == :unknown
+        if recursive_domain[:status] == :unsat
+          return [unknown('NO_RECURSIVE_PATH', 'The recognized recursive branch is unreachable; finite-body totality is outside this slice')]
+        end
+        recursive_witness = find_pair_witness(params, pre, guard)
+        return [unknown('RECURSIVE_WITNESS_NOT_FOUND', 'Could not replay an input entering the recursive branch')] unless recursive_witness
+
+        next_measure_text = delta.zero? ? measure : "#{measure} - #{delta}"
+        callee_pre = IR::Expression.new(pre_texts.empty? ? 'true' : pre_texts.map { |t| "(#{t.gsub(/\b#{Regexp.escape(measure)}\b/, "(#{next_measure_text})")})" }.join(' && '))
+        bad_callee = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})\n(assert (not #{callee_pre.smt}))")
+        callee_witness = find_bad_callee(params, pre, guard, callee_pre)
+        if callee_witness
+          return [refuted('RECURSIVE_PRECONDITION_REFUTED', 'Recursive argument does not satisfy the callee precondition', callee_witness)]
+        end
+        return [unknown('CALLEE_PRECONDITION_UNKNOWN', bad_callee[:detail])] unless bad_callee[:status] == :unsat
+
+        sat_bad = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})\n(assert (or (< #{next_measure.smt} 0) (not (< #{next_measure.smt} #{measure}))))")
+        bad = find_bad(params, pre, guard, next_measure, measure)
+        status = bad ? 'REFUTED' : sat_bad[:status] == :unsat ? 'SMT_VALID' : 'UNKNOWN'
+        lean_src = sat_bad[:status] == :unsat ? lean_measure(params, pre, guard, next_measure, measure, callee_pre, domain_witness) : nil
+        lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: 'Lean skipped because Z3 did not prove measure obligations' }
+        status = 'UNKNOWN' if status == 'SMT_VALID' && !lean[:valid]
+        [{ id: "#{@method[:target]}:termination", claim: "#{measure} remains a natural number and strictly decreases at every recursive call",
+           status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
+           assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+           basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: ['Lean standard foundations (full dependency audit pending)'], assumptions: [],
+           trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3'], dependency_ids: [], source_digest: @source_digest,
+           spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + measure + @method[:body]), artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src),
+           evidence: { lean_source: lean_src, lean_output: lean[:output], z3: sat_bad[:detail] }, counterexample: bad,
+           reason_codes: status == 'UNKNOWN' ? ['TERMINATION_UNKNOWN'] : [] }]
+      rescue IR::ParseError => e
+        [unknown('TERMINATION_UNSUPPORTED', e.message)]
+      end
+
+      private
+
+      def find_bad(params, pre, guard, next_measure, measure)
+        recurse = lambda do |index, env|
+          if index == params.length
+            return env.merge('next_measure' => next_measure.evaluate(env)) if pre.evaluate(env) == true && guard.evaluate(env) == true && (next_measure.evaluate(env) < 0 || next_measure.evaluate(env) >= env.fetch(measure))
+            return nil
+          end
+          (-10..10).each do |value|
+            result = recurse.call(index + 1, env.merge(params[index] => value))
+            return result if result
+          end
+          nil
+        end
+        recurse.call(0, {})
+      end
+
+      def find_witness(params, pre)
+        each_env(params) { |env| return env if pre.evaluate(env) == true }
+        nil
+      end
+
+      def find_pair_witness(params, pre, guard)
+        each_env(params) { |env| return env if pre.evaluate(env) == true && guard.evaluate(env) == true }
+        nil
+      end
+
+      def find_bad_callee(params, pre, guard, callee_pre)
+        each_env(params) do |env|
+          next unless pre.evaluate(env) == true && guard.evaluate(env) == true
+          measure = @method[:clauses].find { |c| c[:kind] == 'decreases' }[:text].strip
+          delta = (@method[:body].match(/#{Regexp.escape(measure)}\s*-\s*(\d+)/)&.[](1) || '0').to_i
+          next_value = env.fetch(measure) - delta
+          return env.merge('callee_measure' => next_value) unless callee_pre.evaluate(env) == true
+        end
+        nil
+      end
+
+      def each_env(params)
+        values = (-10..10).to_a
+        recurse = lambda do |i, env|
+          return yield(env) if i == params.length
+          values.each do |v|
+            found = recurse.call(i + 1, env.merge(params[i] => v))
+            return found if found
+          end
+          nil
+        end
+        recurse.call(0, {})
+      end
+
+      def lean_measure(params, pre, guard, next_measure, measure, callee_pre, witness)
+        vars = params.map { |p| "(#{p} : Int)" }.join(' ')
+        [
+          'import Std', 'set_option autoImplicit false',
+          "theorem rubyvow_measure #{vars} (hpre : #{pre.lean}) (hguard : #{guard.lean}) : 0 ≤ #{next_measure.lean} ∧ #{next_measure.lean} < #{measure} := by omega",
+          "theorem rubyvow_callee_pre #{vars} (hpre : #{pre.lean}) (hguard : #{guard.lean}) : #{callee_pre.lean} := by omega",
+          "theorem rubyvow_admissible : ∃ #{params.join(' ')} : Int, #{pre.lean} := by exact ⟨#{params.map { |p| witness.fetch(p) }.join(', ')}, by omega⟩"
+        ].join("\n")
+      end
+
+      def unknown(code, message)
+        { id: "#{@method[:target]}:termination", claim: 'recursive measure decreases and is bounded below', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code], message: message }
+      end
+
+      def refuted(code, message, counterexample)
+        { id: "#{@method[:target]}:termination", claim: 'recursive call satisfies its precondition and strict decreasing measure', status: 'REFUTED', scope: 'ir', requested_scope: 'ir', backend: 'z3', assurance: 'independently_replayed_counterexample', basis: nil, axioms: [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Z3'], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: counterexample, reason_codes: [code], message: message }
+      end
+    end
+  end
+end

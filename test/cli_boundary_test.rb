@@ -158,6 +158,28 @@ class RubyVowCliBoundaryTest < Minitest::Test
     end
   end
 
+  def test_acceptance_does_not_count_skipped_tests_as_tested
+    require_relative "../lib/rubyvow/acceptance"
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(0)
+    stdout = "1 runs, 2 assertions, 0 failures, 0 errors, 1 skips"
+    result = RubyVow::Acceptance.summarize_outputs("cli", ["test/cli_boundary_test.rb"], [[stdout, "", status]])
+    assert_equal "REFUTED", result[:status]
+    assert_equal 1, result[:expected]
+    assert_equal 0, result[:executed]
+    assert_equal 1, result[:unexecuted_tests]
+    assert_equal 1, result[:skipped]
+  end
+
+  def test_acceptance_does_not_count_crashed_process_as_tested
+    require_relative "../lib/rubyvow/acceptance"
+    status = Struct.new(:exitstatus) { def success? = exitstatus.zero? }.new(2)
+    result = RubyVow::Acceptance.summarize_outputs("cli", ["test/cli_boundary_test.rb"], [["boot error", "", status]])
+    assert_equal "REFUTED", result[:status]
+    assert_equal 0, result[:expected]
+    assert_equal 0, result[:executed]
+    assert_equal 1, result[:failed]
+  end
+
   def plan_items
     (0..42).map { |n| { "id" => format("V%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } } +
       (1..54).map { |n| { "id" => format("T%02d", n), "state" => "TODO", "command" => "run", "independent_check" => "review", "depends_on" => [], "evidence" => nil } }

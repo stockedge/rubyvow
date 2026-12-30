@@ -38,7 +38,10 @@ module RubyVow
           i += 1
         end
         duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
-        duplicates.each { |target| errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: nil, column: nil } }
+        duplicates.each do |target|
+          line_no = methods.select { |m| m[:target] == target }.last[:header_line]
+          errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
+        end
         Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
       end
 
@@ -169,7 +172,10 @@ module RubyVow
           }
         end
         duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
-        duplicates.each { |target| errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: nil, column: nil } }
+        duplicates.each do |target|
+          line_no = methods.select { |m| m[:target] == target }.last[:header_line]
+          errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
+        end
         Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
       end
 

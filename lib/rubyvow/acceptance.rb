@@ -74,22 +74,42 @@ module RubyVow
                 ["test/conformance/#{name.upcase}_test.rb"]
               end
       outputs = tests.map do |rel|
-        z3 = Dir[File.expand_path("../../../../work/z3_solver/*/data/bin/z3.exe", __dir__)].first
-        env = z3 ? { "RUBYVOW_Z3" => z3 } : {}
-        Open3.capture3(env, RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), File.expand_path("../../#{rel}", __dir__))
+        Open3.capture3({}, RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), File.expand_path("../../#{rel}", __dir__))
       end
+      summarize_outputs(name, tests, outputs)
+    end
+
+    def self.summarize_outputs(name, tests, outputs)
       stdout = outputs.map(&:first).join("\n")
-      stderr = outputs.map(&:last).join("\n")
-      status = outputs.map(&:last).find { |s| !s.success? } || outputs.last.last
-      code = status.success? ? 0 : 1
+      stderr = outputs.map { |output| output[1] }.join("\n")
+      statuses = outputs.map { |output| output[2] }
+      process_ok = outputs.length == tests.length && !statuses.empty? && statuses.all? { |s| s && s.success? }
+      code = process_ok ? 0 : 1
       run_counts = stdout.scan(/([0-9]+) runs?, ([0-9]+) assertions?, ([0-9]+) failures?, ([0-9]+) errors?, ([0-9]+) skips?/)
       runs = run_counts.sum { |row| row[0].to_i }
       assertions = run_counts.sum { |row| row[1].to_i }
-      failures = run_counts.sum { |row| row[2].to_i + row[3].to_i }
-      manifest_digest = Digest::SHA256.hexdigest(tests.map { |rel| "#{rel}:#{Digest::SHA256.file(File.expand_path("../../#{rel}", __dir__)).hexdigest}" }.join("\n"))
-      { name: name, status: code.zero? && runs.positive? && failures.zero? ? "TESTED" : "REFUTED", expected: runs, executed: runs,
-        unexecuted_suites: 0, unexecuted_tests: 0, assertions: assertions, failed: failures,
-        skipped: run_counts.sum { |row| row[4].to_i }, output: stdout, error: stderr,
+      reported_failures = run_counts.sum { |row| row[2].to_i + row[3].to_i }
+      skipped = run_counts.sum { |row| row[4].to_i }
+      process_failures = process_ok ? 0 : [outputs.length - statuses.count { |s| s && s.success? }, 1].max
+      failures = reported_failures + process_failures
+      manifest_files = tests.dup
+      if name.match?(/\At\d{2}\z/)
+        fixture_prefix = File.expand_path("../../test/conformance/fixtures/#{name.upcase}", __dir__)
+        manifest_files.concat(Dir["#{fixture_prefix}*"].map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) })
+        manifest_files << "upstream.lock.json"
+      end
+      source_root = File.expand_path("../../lib/rubyvow", __dir__)
+      shared_sources = case name
+                       when "cli" then %w[cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb]
+                       when "core" then %w[core.rb frontend/source.rb ir/expression.rb verification/checker.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
+                       when "integration" then Dir[File.join(source_root, "runtime/**/*.rb"), File.join(source_root, "rails/**/*.rb"), File.join(source_root, "analysis/**/*.rb")].map { |path| path.delete_prefix(source_root + File::SEPARATOR) }
+                       else Dir[File.join(source_root, "**/*.rb")].map { |path| path.delete_prefix(source_root + File::SEPARATOR) }
+                       end
+      manifest_files.concat(shared_sources.map { |rel| "lib/rubyvow/#{rel}" })
+      manifest_digest = Digest::SHA256.hexdigest(manifest_files.sort.map { |rel| "#{rel}:#{Digest::SHA256.file(File.expand_path("../../#{rel}", __dir__)).hexdigest}" }.join("\n"))
+      { name: name, status: code.zero? && runs.positive? && failures.zero? && skipped.zero? ? "TESTED" : "REFUTED", expected: runs, executed: [runs - skipped, 0].max,
+        unexecuted_suites: 0, unexecuted_tests: skipped, assertions: assertions, failed: failures,
+        skipped: skipped, output: stdout, error: stderr,
         evidence_digest: Digest::SHA256.hexdigest(stdout + stderr), test_manifest_digest: manifest_digest,
         command: tests.map { |t| "ruby -I lib #{t}" }.join(" && "), exit_code: code }
     end

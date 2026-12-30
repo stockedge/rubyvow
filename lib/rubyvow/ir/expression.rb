@@ -62,6 +62,7 @@ module RubyVow
         t = @tokens[@index] or raise ParseError, 'expected expression'
         @index += 1
         return [:integer, Integer(t.value, 10)] if t.kind == :integer
+        return [:nil] if t.kind == :identifier && t.value == 'nil'
         return [:var, t.value] if t.kind == :identifier && %w[true false].include?(t.value)
         return [:var, t.value] if t.kind == :identifier
         if t.value == '!' || t.value == '-'
@@ -78,6 +79,9 @@ module RubyVow
       def emit(node, language)
         case node[0]
         when :integer then node[1].to_s
+        when :nil
+          raise ParseError, 'nil is outside the Integer/Bool SMT kernel' if language == :smt
+          'none'
         when :var then language == :smt ? node[1] : (node[1] == 'true' ? 'True' : node[1] == 'false' ? 'False' : node[1])
         when :unary
           op, a = node[1], emit(node[2], language)
@@ -96,6 +100,7 @@ module RubyVow
       def ev(n, env)
         case n[0]
         when :integer then n[1]
+        when :nil then nil
         when :var then n[1] == 'true' ? true : n[1] == 'false' ? false : env.fetch(n[1])
         when :unary then n[1] == '!' ? !ev(n[2], env) : -ev(n[2], env)
         when :binary

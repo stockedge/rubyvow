@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "digest"
+require "prism"
 require_relative "../../lib/rubyvow/frontend/source"
 require_relative "../../lib/rubyvow/verification/checker"
 require_relative "../../lib/rubyvow/runtime/boundary"
@@ -43,7 +44,11 @@ class T04Test < Minitest::Test
       end
     end
     assert_equal 0, executions
-    assert_equal 70, @monitor.call(balance: 100, amount: 30) { |env| env.fetch("balance") - env.fetch("amount") }
+    valid = @monitor.call(balance: 100, amount: 30) do |env|
+      executions += 1
+      env.fetch("balance") - env.fetch("amount")
+    end
+    assert_equal 70, valid
     assert_equal 1, executions
   end
 

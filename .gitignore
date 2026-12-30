@@ -1,4 +1,5 @@
 /artifacts/
 /*.gem
 /work/gem-home*/
+/test/conformance/*.evidence.json
 *.tmp
