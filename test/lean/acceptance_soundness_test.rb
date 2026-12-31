@@ -1,0 +1,44 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "fileutils"
+require "open3"
+require "tmpdir"
+
+class AcceptanceSoundnessTest < Minitest::Test
+  ROOT = File.expand_path("../..", __dir__)
+  LEAN_FILE = File.join(ROOT, "lean", "RubyVow", "AcceptanceSoundness.lean")
+
+  def test_typed_acceptance_obligations_are_kernel_derived
+    lean = ENV["RUBYVOW_LEAN"] || "lean"
+    output = +""
+    Dir.mktmpdir("rubyvow-acceptance-lean") do |build|
+      module_dir = File.join(build, "RubyVow")
+      FileUtils.mkdir_p(module_dir)
+      k_module = File.join(ROOT, "lean", "RubyVow", "KSemantics.lean")
+      k_olean = File.join(module_dir, "KSemantics.olean")
+      stdout, stderr, status = Open3.capture3(lean, "-o", k_olean, k_module, chdir: ROOT)
+      output << stdout << stderr
+      assert status.success?, output
+
+      env = { "LEAN_PATH" => build }
+      stdout, stderr, status = Open3.capture3(env, lean, LEAN_FILE, chdir: ROOT)
+      output << stdout << stderr
+      assert status.success?, output
+    end
+
+    %w[typed_accept_sound typed_accept_sound_no_extra_axioms
+      typed_accept_positive_example_is_accepted typed_accept_positive_example_is_sound].each do |theorem|
+      assert_match(/RubyVow\.Soundness\.#{theorem}.*(?:does not depend on any axioms|depends on axioms: \[[^\]]*\])/i,
+        output)
+    end
+    refute_match(/sorryAx/, output)
+    axioms = output.scan(/depends on axioms: \[([^\]]*)\]/).flatten.flat_map { |list| list.split(", ") }.uniq
+    assert_empty axioms - %w[propext Classical.choice Quot.sound]
+
+    source = File.read(LEAN_FILE)
+    refute_match(/contractAllowed|nonVacuous|totality\s*:/, source)
+    assert_includes source, "typed_call_or_raise_evaluation_total_unique"
+    assert_includes source, "typed_k_ir_outcome_correspond"
+  end
+end
