@@ -2,7 +2,7 @@
 
 RubyVow is an early, fail closed Ruby contract checker. It currently exposes a gem and command line shell, schema 3 evidence validation, and a resumable milestone ledger. The gem uses an internal `0` packaging placeholder.
 
-The gem requires Ruby 3.3 or later, where Prism is available as a default gem.
+The gem requires Ruby 3.3 or later, where Prism is available as a default gem. There is no assigned public gem or product release version; gem metadata uses the internal placeholder `0`.
 
 ## Install locally
 
@@ -27,6 +27,7 @@ bin/rubyvow build --verified --evidence work/verified-withdraw-proof.json --mani
 bin/agent-status --format json
 bin/agent-next --target full-spec
 bin/plan-check --format json
+ruby tools/verify_v01_capture.rb --capture
 bin/acceptance --all --target full-spec --output artifacts/final.json
 bin/replay-evidence --input artifacts/final.json --clean
 ```
@@ -35,7 +36,7 @@ bin/replay-evidence --input artifacts/final.json --clean
 
 `pbt`, `counterexample`, `model-check`, `synthesize`, `repair`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis and repair never approve or edit source; repair requires a complete Boolean table and returns a finite replay proposal marked `NOT_PROVED`. `build --verified` remains a separate protected T48 gate.
 
-`proof-report` writes a separate schema-3 source proof report for the supported integer-expression and Bool-expression contract subsets. It reports `PROVED` only when the Lean kernel checks the full-K contract proof and the exact generated Ruby bridge; the report itself has `promotion_eligible: false`. `build --verified` validates that report, a trusted source manifest, and a separately pinned external approval before staging a source copy. An acceptance aggregate such as `artifacts/final.json` is not a source proof report. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
+`proof-report` writes a separate schema-3 source proof report for the supported integer-expression and Bool-expression contract subsets. The generated Lean theorem is checked by Lean and bound to the selected source shape, contract, generated Ruby, and typed K proof domain. This does not establish RV37’s specification-wide soundness theorem: supported expressions, value types, control flow, and source-bridge shapes are restricted. A proof result does not imply that every Ruby program or every contract form is covered. The report itself has `promotion_eligible: false`. `build --verified` validates that report, a trusted source manifest, and a separately pinned external approval before staging a source copy. An acceptance aggregate such as `artifacts/final.json` is not a source proof report. Incomplete evidence exits 3; inconsistent evidence exits 4. The requested output directory must not already exist.
 
 For a slow local Lean run, `RUBYVOW_LEAN_TIMEOUT_SECONDS` can raise the per-check timeout from its default 90 seconds up to 600 seconds. The selected duration and whether it came from the default, environment, or an explicit API option are recorded in the proof report. A timeout remains `UNKNOWN`; a longer timeout does not change the proof boundary.
 
@@ -49,7 +50,7 @@ The `effects` command reads a JSON manifest with `target`, `declared_effects`, a
 
 ## Current scope
 
-The Ruby source parser and soundness kernel are incomplete. Acceptance suites that have not been implemented report `UNSUPPORTED`, exit 3, and are not counted as successful. `cli`, `core`, `integration`, and any landed `TNN` conformance suite run concrete Ruby tests and report `TESTED`; these results never become proof status. T48 and T54 acceptance additionally require an externally pinned signed T54 protected receipt whose source, candidate, toolchain, and complete suite inventory match the checkout; the tool reruns the selected suite after verification. T40 requires a separate signed installed-gem receipt binding its named tests and A-D scenario evidence. Local candidate reports and test-only keys do not satisfy these gates. A clean replay reruns supported suites before checking completeness. Final proof replay also requires an independent source inventory, exact source/report digests, an independently checked proof report for every source, and complete suite evidence. The implemented boundary checks cover empty obligations, missing evidence, SMT-only claims, producer promotion, counterexamples, omitted/duplicated targets and claims, and incomplete ledger evidence.
+The Ruby source parser and soundness kernel are incomplete. Acceptance suites that have not been implemented report `UNSUPPORTED`, exit 3, and are not counted as successful. `cli`, `core`, `integration`, and any landed `TNN` conformance suite run concrete Ruby tests and report `TESTED`; these results never become proof status. T14 and T15 provide selected typed-input parity and V01 evidence-tool checks, but do not complete RV03 or V01 acceptance. V14 and V15 have focused finite-collection and loop/lemma tests; these do not establish arbitrary source-level collection or loop semantics. T40 source proof helpers check a restricted structural bridge and bounded fixture scenarios; T40 acceptance still requires a separate signed installed-gem receipt binding named tests and A-D scenario evidence. T48 and T54 acceptance additionally require an externally pinned signed T54 protected receipt whose source, candidate, toolchain, and complete suite inventory match the checkout; the tool reruns the selected suite after verification. Local candidate reports and test-only keys do not satisfy these gates. A clean replay reruns supported suites before checking completeness. Final proof replay also requires an independent source inventory, exact source/report digests, an independently checked proof report for every source, and complete suite evidence. The implemented boundary checks cover empty obligations, missing evidence, SMT-only claims, producer promotion, counterexamples, omitted/duplicated targets and claims, and incomplete ledger evidence.
 
 Acceptance totals separate observed test cases from unexecuted gates. Each registered T gate counts as one planned gate; supported suites report actual runs, while unsupported suites report an unexecuted gate. Named suites without an implemented test harness have unknown test counts, which are not invented. A passing conformance suite is `TESTED` evidence and does not by itself complete its specification gate.
 
