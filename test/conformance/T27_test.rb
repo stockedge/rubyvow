@@ -10,6 +10,9 @@ class T27LoopInvariantTest < Minitest::Test
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
     assert_includes result[:obligations].first.dig(:evidence, :lean_source), 'theorem rubyvow_loop_sum'
+    assert_equal %w[sum:loop_invariant_init sum:loop_invariant_step sum:loop_exit_post sum:loop_index_safety sum:loop_total_decrease],
+      result[:obligations].map { |obligation| obligation[:id] }
+    assert result[:obligations].all? { |obligation| obligation[:evidence][:theorem_name] && obligation[:status] == 'CONDITIONAL' }
     refute_includes result[:obligations].first.dig(:evidence, :used_axioms), 'sorryAx'
   end
 
@@ -24,6 +27,17 @@ class T27LoopInvariantTest < Minitest::Test
     end
   end
 
+  def test_core_routes_missing_loop_decreases_to_the_specific_diagnostic
+    Dir.mktmpdir('rubyvow-t27-missing-decreases') do |dir|
+      path = File.join(dir, 'sum.rbv')
+      source = loop_source.lines.reject { |line| line.strip.start_with?('decreases ') }.join
+      File.write(path, source)
+      report = RubyVow::Core.check(path)
+      assert_equal 'ERROR', report[:status], report.inspect
+      assert_includes report[:errors].map { |error| error[:code] }, 'MISSING_DECREASES'
+    end
+  end
+
   def test_initial_accumulator_shift_has_a_replayed_counterexample
     mutant = loop_source.sub('acc = 0', 'acc = 1')
     result = RubyVow::Verification::LoopChecker.new.check(mutant)
@@ -32,7 +46,9 @@ class T27LoopInvariantTest < Minitest::Test
   end
 
   def test_each_with_index_lowering_proves_the_same_arbitrary_length_sum
-    source = loop_source.sub("        i = 0\n", '').sub("        while i < xs.size\n", "        xs.each_with_index do |x, i|\n").sub("          invariant 0 <= i && i <= original.size\n", "          invariant 0 <= i && i < original.size\n").sub('          acc = acc + xs[i]', '          acc = acc + x').sub("          i = i + 1\n", '')
+    source = loop_source.sub(/^  i = 0\n/, '').sub(/^  while i < xs.size\n/, "  xs.each_with_index do |x, i|\n")
+      .sub('invariant 0 <= i && i <= original.size', 'invariant 0 <= i && i < original.size')
+      .sub('acc = acc + xs[i]', 'acc = acc + x').sub("i = i + 1\n", '')
     result = RubyVow::Verification::LoopChecker.new.check(source)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
@@ -43,6 +59,70 @@ class T27LoopInvariantTest < Minitest::Test
     result = RubyVow::Verification::LoopChecker.new.check(renamed)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
+  end
+
+  def test_loop_parser_accepts_equivalent_assignment_forms_and_initialization_order
+    source = loop_source
+      .sub('total def sum(xs: Seq[Integer]) -> Integer', 'total   def sum( xs : Seq[ Integer ] ) -> Integer')
+      .gsub(/\bi\b/, 'position')
+      .gsub(/\bacc\b/, 'total')
+      .sub("  position = 0\n  total = 0", "  total = 0\n  position = 0")
+      .sub('total = total + xs[position]', 'total += xs[position]')
+      .sub('position = position + 1', 'position += 1')
+    result = RubyVow::Verification::LoopChecker.new.check(source)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal 'position', result.dig(:obligations, 0, :evidence, :parsed_source, :index)
+    assert_equal 'total', result.dig(:obligations, 0, :evidence, :parsed_source, :accumulator)
+  end
+
+  def test_source_binding_requires_the_loop_input_and_ghost_not_to_escape
+    wrong_parameter = loop_source.sub('sum(xs: Seq[Integer])', 'sum(values: Seq[Integer])')
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(wrong_parameter)[:status]
+
+    ghost_in_guard = loop_source.sub('while i < xs.size', 'while i < original.size')
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(ghost_in_guard)[:status]
+
+    ghost_in_io = loop_source.sub("  acc\nend", "  puts original\n  acc\nend")
+    rejected = RubyVow::Verification::LoopChecker.new.check(ghost_in_io)
+    assert_equal 'ERROR', rejected[:status]
+    assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'GHOST_ESCAPE'
+  end
+
+  def test_additional_method_heredoc_decoy_and_empty_fragment_fail_closed
+    with_helper = "def helper\n  0\nend\n#{loop_source}"
+    result = RubyVow::Verification::LoopChecker.new.check(with_helper)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'DUPLICATE_OR_TRAILING_CODE'
+
+    heredoc = <<~'RBV'
+      # rubyvow: 1
+      decoy = <<~TEXT
+        total def sum(xs: Seq[Integer]) -> Integer
+          pure
+          ensures result == xs.sum
+          ghost original = xs
+          i = 0
+          acc = 0
+          while i < xs.size
+            invariant 0 <= i && i <= original.size
+            invariant acc == original.take(i).sum
+            decreases original.size - i
+            acc = acc + xs[i]
+            i = i + 1
+          end
+          acc
+        end
+      TEXT
+      decoy
+    RBV
+    assert Prism.parse(heredoc).success?
+    decoy_result = RubyVow::Verification::LoopChecker.new.check(heredoc)
+    assert_equal 'ERROR', decoy_result[:status]
+
+    fragment = "# rubyvow: 1\ntotal def sum(xs: Seq[Integer]) -> Integer\n  pure\n"
+    fragment_result = RubyVow::Verification::LoopChecker.new.check(fragment)
+    assert_equal 'ERROR', fragment_result[:status]
+    assert_includes fragment_result.dig(:errors).map { |error| error[:code] }, 'UNCLOSED_METHOD'
   end
 
   def test_missing_decrease_bad_invariant_and_out_of_bounds_mutants_are_rejected

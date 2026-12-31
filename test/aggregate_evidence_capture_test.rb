@@ -14,8 +14,10 @@ class AggregateEvidenceCaptureTest < Minitest::Test
     Dir.mktmpdir("aggregate-evidence-capture", File.join(ROOT, "work")) do |dir|
       report_path = File.join(dir, "current-report.json")
       output_dir = File.join(dir, "evidence")
-      File.write(report_path, JSON.generate(valid_report))
-      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], root: ROOT,
+      report = valid_report
+      write_report_and_replay(report_path, report)
+      replay_path = replay_path_for(report_path)
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], replay_paths: { report_path => replay_path }, root: ROOT,
         output_dir: output_dir)
 
       assert_equal 1, result.fetch("items_captured"), result.inspect
@@ -23,6 +25,9 @@ class AggregateEvidenceCaptureTest < Minitest::Test
       assert_equal 54, result.fetch("direct_T_item_count")
       assert_includes result.fetch("captured_direct_T_ids"), "T32"
       assert_equal "INCOMPLETE_CAPTURE", result.fetch("coverage_status")
+      assert_equal %w[T03 T05], RubyVowAggregateEvidenceCapture::MILESTONE_TESTS.fetch("V04")
+      assert_equal %w[T48], RubyVowAggregateEvidenceCapture::MILESTONE_TESTS.fetch("V36")
+      assert_equal 43, result.fetch("milestone_candidate_count")
       item = result.fetch("reports").first.fetch("items").first
       assert_equal "T32", item.fetch("item_id")
       assert_equal "NOT_REVIEWED", item.fetch("independent_review_status")
@@ -34,6 +39,14 @@ class AggregateEvidenceCaptureTest < Minitest::Test
       assert_equal({ "expected_runs" => 1, "observed_runs" => 1, "missing_runs" => 0 },
         evidence.fetch("test_execution_counts"))
       assert_equal "NOT_ASSESSED", evidence.dig("plan_acceptance", "assessment_status")
+      assert_equal Digest::SHA256.file(replay_path).hexdigest, evidence.fetch("clean_replay_sha256")
+      assert_equal evidence.fetch("aggregate_report_sha256"), evidence.fetch("clean_replay_input_sha256")
+      v20 = JSON.parse(File.read(File.join(output_dir, "V20.json")))
+      assert_equal %w[T32], v20.fetch("required_test_ids")
+      assert_equal "CAPTURED_UNREVIEWED_WITH_GAPS", v20.fetch("status")
+      assert_equal false, v20.fetch("complete")
+      assert_equal "NOT_ASSESSED", v20.dig("plan_acceptance", "assessment_status")
+      refute_empty v20.fetch("missing_milestone_specific_evidence")
       binding = evidence.fetch("source_bindings").find { |entry| entry.fetch("source_path") == "test/conformance/T32_test.rb" }
       assert_equal Digest::SHA256.file(File.join(ROOT, binding.fetch("source_path"))).hexdigest, binding.fetch("digest")
       assert_equal before_plan, Digest::SHA256.file(File.join(ROOT, "work", "plan.json")).hexdigest
@@ -44,8 +57,7 @@ class AggregateEvidenceCaptureTest < Minitest::Test
   def test_rejects_failed_incomplete_stale_and_tampered_aggregate_inputs
     Dir.mktmpdir("aggregate-evidence-rejections", File.join(ROOT, "work")) do |dir|
       [
-        ["incomplete", ->(report) { report["complete"] = false }, "aggregate_incomplete_or_failed"],
-        ["failed", ->(report) { report["status"] = "REFUTED" }, "aggregate_incomplete_or_failed"],
+        ["failed-suite", ->(report) { report["suites"].first["status"] = "REFUTED"; report["totals"]["suites_failed"] = 1 }, "suite_failed_incomplete_or_skipped"],
         ["stale-plan", ->(report) { report["plan_digest"] = "0" * 64 }, "plan_digest_stale"],
         ["stale-source", ->(report) { report["repository_manifest"][0]["digest"] = "0" * 64 }, "repository_source_inventory_stale"],
         ["bad-counts", ->(report) { report["suites"][0]["executed"] = 0; report["totals"]["tests_executed"] = 0 }, "suite_failed_incomplete_or_skipped"]
@@ -53,8 +65,8 @@ class AggregateEvidenceCaptureTest < Minitest::Test
         report = valid_report
         mutate.call(report)
         path = File.join(dir, "#{name}.json")
-        File.write(path, JSON.generate(report))
-        result = RubyVowAggregateEvidenceCapture.capture(report_paths: [path], root: ROOT,
+        write_report_and_replay(path, report)
+        result = RubyVowAggregateEvidenceCapture.capture(report_paths: [path], replay_paths: { path => replay_path_for(path) }, root: ROOT,
           output_dir: File.join(dir, "out-#{name}"))
         rejected = result.fetch("reports").first
         assert_equal "REJECTED", rejected.fetch("status"), name
@@ -64,14 +76,34 @@ class AggregateEvidenceCaptureTest < Minitest::Test
     end
   end
 
+  def test_incomplete_aggregate_keeps_direct_suite_candidate_and_marks_aggregate_gap
+    Dir.mktmpdir("aggregate-evidence-incomplete", File.join(ROOT, "work")) do |directory|
+      report_path = File.join(directory, "incomplete.json")
+      report = valid_report
+      report["status"] = "UNKNOWN"
+      report["complete"] = false
+      write_report_and_replay(report_path, report)
+      output_dir = File.join(directory, "out")
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
+        replay_paths: { report_path => replay_path_for(report_path) }, root: ROOT, output_dir: output_dir)
+      evidence = JSON.parse(File.read(File.join(output_dir, "T32.json")))
+      assert_equal 1, result.fetch("items_captured")
+      assert_equal "UNKNOWN", evidence.fetch("aggregate_status")
+      assert_equal false, evidence.fetch("aggregate_complete")
+      refute evidence.fetch("approved")
+      assert_equal "INCOMPLETE_CAPTURE", result.fetch("coverage_status")
+    end
+  end
+
   def test_rejects_duplicate_item_evidence_across_reports
     Dir.mktmpdir("aggregate-evidence-duplicate", File.join(ROOT, "work")) do |dir|
       paths = 2.times.map do |n|
         path = File.join(dir, "#{n}.json")
-        File.write(path, JSON.generate(valid_report))
+        write_report_and_replay(path, valid_report)
         path
       end
-      result = RubyVowAggregateEvidenceCapture.capture(report_paths: paths, root: ROOT,
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: paths,
+        replay_paths: paths.to_h { |path| [path, replay_path_for(path)] }, root: ROOT,
         output_dir: File.join(dir, "out"))
       assert_equal 0, result.fetch("items_captured", -1), result.inspect
       assert result.fetch("reports").all? { |report| report.fetch("status") == "REJECTED" }
@@ -91,14 +123,43 @@ class AggregateEvidenceCaptureTest < Minitest::Test
 
     Dir.mktmpdir("aggregate-t35-capture", File.join(ROOT, "work")) do |directory|
       report_path = File.join(directory, "report.json")
-      File.write(report_path, JSON.generate(valid_report("t35")))
-      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], root: ROOT,
+      write_report_and_replay(report_path, valid_report("t35"))
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
+        replay_paths: { report_path => replay_path_for(report_path) }, root: ROOT,
         output_dir: File.join(directory, "evidence"))
       assert_equal "CAPTURED_UNREVIEWED", result.dig("reports", 0, "status"), result.inspect
       evidence = JSON.parse(File.read(File.join(directory, "evidence", "T35.json")))
       assert_equal command, evidence.fetch("observed_command")
       assert_equal RubyVow::Acceptance::T35_LEAN_SOURCES.sort,
         evidence.fetch("source_bindings").map { |entry| entry.fetch("source_path") }.grep(/\Alean\//).sort
+    end
+  end
+
+  def test_rejects_missing_stale_or_mismatched_clean_replay
+    Dir.mktmpdir("aggregate-evidence-replay-gap", File.join(ROOT, "work")) do |directory|
+      report_path = File.join(directory, "report.json")
+      write_report_and_replay(report_path, valid_report)
+      missing = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path], root: ROOT,
+        output_dir: File.join(directory, "missing"))
+      assert_equal "clean_replay_missing", missing.dig("reports", 0, "reason")
+
+      replay_path = replay_path_for(report_path)
+      replay = JSON.parse(File.read(replay_path))
+      replay["input_digest"] = "0" * 64
+      File.write(replay_path, JSON.generate(replay))
+      stale = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
+        replay_paths: { report_path => replay_path }, root: ROOT, output_dir: File.join(directory, "stale"))
+      assert_equal "clean_replay_invalid", stale.dig("reports", 0, "reason")
+
+      write_report_and_replay(report_path, valid_report)
+      replay_path = replay_path_for(report_path)
+      replay = JSON.parse(File.read(replay_path))
+      replay.fetch("replayed_suites").first["rerun_executed"] = 0
+      File.write(replay_path, JSON.generate(replay))
+      mismatch = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
+        replay_paths: { report_path => replay_path }, root: ROOT, output_dir: File.join(directory, "mismatch"))
+      assert_equal "clean_replay_mismatch", mismatch.dig("reports", 0, "reason")
+      refute File.exist?(File.join(directory, "mismatch", "T32.json"))
     end
   end
 
@@ -131,5 +192,26 @@ class AggregateEvidenceCaptureTest < Minitest::Test
         "suites_failed" => 0, "tests_expected_known" => 1, "tests_executed" => 1,
         "tests_unexecuted_known" => 0, "tests_failed" => 0, "unknown_test_count_suites" => 0 }
     }
+  end
+
+  def replay_path_for(report_path)
+    "#{report_path}.replay.json"
+  end
+
+  def write_report_and_replay(report_path, report)
+    bytes = JSON.generate(report)
+    File.write(report_path, bytes)
+    suites = report.fetch("suites").map do |suite|
+      { "name" => suite.fetch("name"), "saved_status" => suite.fetch("status"), "rerun_status" => suite.fetch("status"),
+        "saved_expected" => suite.fetch("expected"), "rerun_expected" => suite.fetch("expected"),
+        "saved_executed" => suite.fetch("executed"), "rerun_executed" => suite.fetch("executed"),
+        "saved_failed" => suite.fetch("failed"), "rerun_failed" => suite.fetch("failed"),
+        "saved_skipped" => suite.fetch("skipped"), "rerun_skipped" => suite.fetch("skipped"),
+        "saved_test_manifest_digest" => suite.fetch("test_manifest_digest"),
+        "rerun_test_manifest_digest" => suite.fetch("test_manifest_digest") }
+    end
+    replay = { "schema" => 1, "status" => "REPLAY_INCOMPLETE", "input_digest" => Digest::SHA256.hexdigest(bytes),
+      "run_id" => report.fetch("run_id"), "clean" => true, "replayed_suites" => suites }
+    File.write(replay_path_for(report_path), JSON.generate(replay))
   end
 end

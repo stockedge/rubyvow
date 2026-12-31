@@ -119,7 +119,8 @@ module RubyVow
       { resolved: nil, sha256: nil }
     end
 
-    def check(path, source_path: nil, replay_candidate: false, candidate_root: nil)
+    def check(path, source_path: nil, replay_candidate: false, candidate_root: nil,
+              transaction_model: nil, transaction_input: nil)
       candidate_root = File.realpath(candidate_root) if candidate_root
       source = File.binread(path)
       if candidate_root
@@ -130,7 +131,9 @@ module RubyVow
       end
       input = Frontend::Source.new(path, source, source_path: source_path).parse
       state_class_source = File.extname(path) == '.rbv' && source.match?(/^\s*verified\s+class\s+/)
-      loop_source = File.extname(path) == '.rbv' && source.include?('total def sum(xs: Seq[Integer]) -> Integer')
+      loop_source = File.extname(path) == '.rbv' &&
+        source.match?(/^\s*total\s+def\s+sum\b/m) &&
+        source.match?(/^\s*(?:while\b|[a-z_]\w*\.each_with_index\s+do\b)/m)
       source_parts = [[File.expand_path(path), source]]
       if File.extname(path) == '.rbvs'
         implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
@@ -141,6 +144,15 @@ module RubyVow
                else
                  Digest::SHA256.hexdigest(source_parts.map { |name, bytes| "#{name}\0#{Digest::SHA256.hexdigest(bytes)}" }.join("\n"))
                end
+      transaction_manifest = []
+      transaction_identity = ''
+      if transaction_model || transaction_input
+        model_digest = transaction_model.respond_to?(:schema_digest) ? transaction_model.schema_digest : nil
+        transaction_input_digest = Digest::SHA256.hexdigest(JSON.generate(transaction_input))
+        transaction_manifest << { path: 'rubyvow:transaction-model', digest: model_digest } if model_digest
+        transaction_manifest << { path: 'rubyvow:transaction-input', digest: transaction_input_digest }
+        transaction_identity = "#{model_digest}\0#{transaction_input_digest}"
+      end
       obligations = []
       source_errors = if state_class_source
                         input.errors.reject { |e| e[:code] == 'UNSUPPORTED_BODY' }
@@ -173,8 +185,10 @@ module RubyVow
         # state adapter above. Running the ordinary expression checker on the
         # annotated state body duplicates the target and loses state clauses.
         next if state_class_source
+        next if loop_source
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
-        result = Verification::Checker.new(method, digest, path).run
+        result = Verification::Checker.new(method, digest, path, transaction_model: transaction_model,
+                                           transaction_input: transaction_input).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
@@ -242,10 +256,10 @@ module RubyVow
         'goals' => obligations.map { |o| { 'id' => o[:id], 'claim' => o[:claim] } }.sort_by { |o| o['id'].to_s }
       }
       report = {
-        schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}")[0, 24],
+        schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}\0#{transaction_identity}")[0, 24],
         target: (state_class_source ? [] : input.methods.map { |m| m[:target] }) + (state_result&.dig(:target) || []) + (loop_result ? ['sum'] : []), policy_digest: digest,
         enum_declarations: (input.enums || {}).transform_values { |declaration| { variants: declaration.variants, digest: declaration.digest } },
-        input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } },
+        input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } } + transaction_manifest,
         expected_keys: obligations.map { |o| o[:id] }, checked_keys: obligations.select { |o| o[:status] != 'UNKNOWN' }.map { |o| o[:id] },
         goal_digest: Digest::SHA256.hexdigest(JSON.generate(goal_material)),
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },

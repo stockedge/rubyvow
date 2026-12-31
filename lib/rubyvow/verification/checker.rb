@@ -3,14 +3,17 @@
 module RubyVow
   module Verification
     class Checker
-      def initialize(method, source_digest, path)
+      def initialize(method, source_digest, path, transaction_model: nil, transaction_input: nil)
         @method, @source_digest, @path = method, source_digest, path
+        @transaction_model, @transaction_input = transaction_model, transaction_input
       end
 
       def run
         termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
         @termination_obligations = termination_obligations
-        @transaction_obligations = TransactionContract.new(@method, @source_digest).run
+        @transaction_obligations = TransactionContract.new(@method, @source_digest).run(
+          database_model: @transaction_model, input: @transaction_input
+        )
         params = @method[:params].map { |p| p[:name] }
         if @method[:body].to_s.strip.match?(/\A(?:raise|fail)\b/)
           return error_result('NO_RAISE_VIOLATION', 'no_raise method has an explicit exception exit') if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
