@@ -79,7 +79,7 @@ class T35BridgeMatrixTest < Minitest::Test
 
       result = replay(evidence, record_declarations: record_declarations == :declared_exception ? {} : record_declarations,
         declared_exceptions: record_declarations == :declared_exception ? ['DeclaredError'] : [],
-        parameter_types: parameter_types)
+        parameter_types: evidence.fetch(:parameter_types))
       assert_equal 'KERNEL_CHECKED', result[:status], "#{label}: #{result.inspect}"
     end
   end
@@ -99,6 +99,7 @@ class T35BridgeMatrixTest < Minitest::Test
     evidence = checked.fetch(:evidence)
     result = Bridge.check_artifacts(source_ruby: evidence.fetch(:translation_source_ruby), emitted_ruby: emitted_ruby,
       emitted_target: evidence.fetch(:emitted_target), translation_node_certificate: evidence.fetch(:translation_node_certificate),
+      coverage_certificate: evidence.fetch(:translation_coverage_certificate), source_rubyv: evidence[:source_rubyv],
       source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree),
       record_declarations: evidence['record_declarations'] || {}, declared_exceptions: declared_exceptions,
       parameter_types: parameter_types)
@@ -109,6 +110,7 @@ class T35BridgeMatrixTest < Minitest::Test
   def replay(evidence, record_declarations:, declared_exceptions:, parameter_types:)
     Bridge.check_artifacts(source_ruby: evidence.fetch(:translation_source_ruby), emitted_ruby: evidence.fetch(:emitted_ruby),
       emitted_target: evidence.fetch(:emitted_target), translation_node_certificate: evidence.fetch(:translation_node_certificate),
+      coverage_certificate: evidence.fetch(:translation_coverage_certificate), source_rubyv: evidence[:source_rubyv],
       source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree),
       record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
   end

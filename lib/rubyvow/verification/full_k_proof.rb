@@ -18,7 +18,11 @@ module RubyVow
     module FullKProof
       module_function
 
-      def prove(path)
+      DEFAULT_LEAN_TIMEOUT_SECONDS = 90
+      MAX_LOCAL_LEAN_TIMEOUT_SECONDS = 600
+
+      def prove(path, lean_timeout_seconds: nil)
+        timeout = resolve_lean_timeout(lean_timeout_seconds)
         source_stat = File.lstat(path)
         return rejected('SOURCE_FILE_INVALID', 'source must be a non-symlink regular file') unless source_stat.file? && !source_stat.symlink?
         source_bytes = File.binread(path)
@@ -42,20 +46,42 @@ module RubyVow
         end
         return rejected('PRISM_SPEC_MISMATCH', 'raw Prism target, receiver, signature, clauses, or body differs from the frontend-derived proof input') unless
           prism_inventory == expected_inventory
-        results = methods.map { |method| prove_method(source, path, method) }
+        results = methods.map { |method| prove_method(source, path, method, lean_timeout_seconds: timeout.fetch(:seconds)) }
+        results.each { |result| result[:proof_environment] = timeout }
         return rejected('SOURCE_CHANGED_DURING_PROOF', 'source bytes changed while proof was being produced') unless Digest::SHA256.file(path).hexdigest == Digest::SHA256.hexdigest(source_bytes)
         failed = results.reject { |item| item[:status] == 'PROVED' }
-        return { status: 'REJECTED', complete: false, independent_checker: true,
+        return { status: failed.any? { |item| item[:status] == 'UNKNOWN' } ? 'UNKNOWN' : 'REJECTED', complete: false, independent_checker: true,
           promotion_eligible: false, targets: targets, methods: results,
+          proof_environment: timeout,
           errors: failed.flat_map { |item| item[:errors] } } unless failed.empty?
 
         { status: 'PROVED', complete: true, independent_checker: true,
           replay_result: 'PROVED', promotion_eligible: false, targets: targets,
           source_digest: Digest::SHA256.hexdigest(source_bytes), methods: results,
+          proof_environment: timeout,
           proof_digest: Digest::SHA256.hexdigest(results.map { |item| item[:proof_digest] }.join("\n")),
-          tcb: %w[Prism RubyVow.KCorrespondence RubyVow.PrismBridge Lean.kernel CRuby.parser_model], errors: [] }
+          tcb: %w[Prism RubyVow.FullKProof.contract_encoder RubyVow.KCorrespondence RubyVow.PrismBridge Lean.kernel CRuby.parser_model], errors: [] }
       rescue StandardError => error
-        rejected('FULL_K_PROOF_FAILED', "#{error.class}: #{error.message}")
+        rejected(error.message.start_with?('LEAN_TIMEOUT_INVALID:') ? 'LEAN_TIMEOUT_INVALID' : 'FULL_K_PROOF_FAILED', error.message)
+      end
+
+      def resolve_lean_timeout(explicit, environment: ENV)
+        value = explicit
+        source = 'explicit'
+        if value.nil?
+          value = environment['RUBYVOW_LEAN_TIMEOUT_SECONDS']
+          source = 'environment' if value && !value.empty?
+        end
+        return { seconds: DEFAULT_LEAN_TIMEOUT_SECONDS, source: 'default' } if value.nil? || value == ''
+
+        seconds = value.is_a?(Integer) ? value : Integer(value, 10)
+        unless seconds.between?(DEFAULT_LEAN_TIMEOUT_SECONDS, MAX_LOCAL_LEAN_TIMEOUT_SECONDS)
+          raise ArgumentError, "LEAN_TIMEOUT_INVALID: expected #{DEFAULT_LEAN_TIMEOUT_SECONDS}..#{MAX_LOCAL_LEAN_TIMEOUT_SECONDS} seconds"
+        end
+        { seconds: seconds, source: source }
+      rescue ArgumentError => error
+        raise if error.message.start_with?('LEAN_TIMEOUT_INVALID:')
+        raise ArgumentError, "LEAN_TIMEOUT_INVALID: timeout must be an integer (#{error.message})"
       end
 
       # Assemble a separate schema-3 proof report from the trusted proof path
@@ -191,13 +217,16 @@ module RubyVow
         end
       end
 
-      def prove_method(source, path, method)
+      def prove_method(source, path, method, lean_timeout_seconds: DEFAULT_LEAN_TIMEOUT_SECONDS)
         unsupported = validate_method(method)
         return method_result(method, 'OUTSIDE_K', nil, [unsupported]) if unsupported
 
-        translated = KCorrespondence.new.check_frontend(source, target: method[:target], path: path)
+        translated = KCorrespondence.new.check_frontend(source, target: method[:target], path: path,
+          lean_timeout_seconds: lean_timeout_seconds)
         unless translated[:status] == 'CONDITIONAL' && translated[:obligations].length == 1
-          return method_result(method, 'REJECTED', nil, Array(translated[:errors]).map { |item| item[:code] || item[:message] })
+          codes, diagnostics = translation_failure_details(translated)
+          status = codes.include?('LEAN_TIMEOUT') || codes.include?('LEAN_UNAVAILABLE') ? 'UNKNOWN' : 'REJECTED'
+          return method_result(method, status, nil, codes, diagnostics: diagnostics)
         end
         translation = translated[:obligations].first.fetch(:evidence)
         source_tree = translation.fetch(:source_k_tree)
@@ -212,21 +241,32 @@ module RubyVow
           emitted_target: translation.fetch(:emitted_target),
           translation_node_certificate: translation.fetch(:translation_node_certificate),
           source_k_tree: source_tree, reparsed_ir_tree: ir_tree,
+          coverage_certificate: translation.fetch(:translation_coverage_certificate),
+          source_rubyv: translation[:source_rubyv],
           record_declarations: translation.fetch(:record_declarations),
           declared_exceptions: translation.fetch(:declared_exceptions),
-          parameter_types: translation.fetch(:parameter_types))
+          parameter_types: translation.fetch(:parameter_types), timeout_seconds: lean_timeout_seconds)
         unless bridge[:status] == 'KERNEL_CHECKED' && bridge[:valid] == true && bridge[:promotion_eligible] == false
-          return method_result(method, 'REJECTED', nil,
-            Array(bridge[:errors]).map { |item| item[:code] || item['code'] || item[:message] || item['message'] })
+          errors = Array(bridge[:errors])
+          codes = errors.map { |item| item[:code] || item['code'] || item[:message] || item['message'] }.compact
+          diagnostics = errors.filter_map do |item|
+            code = item[:code] || item['code']
+            next unless %w[LEAN_BRIDGE_REJECTED LEAN_UNAVAILABLE].include?(code)
+            sanitized_lean_diagnostic(item[:message] || item['message'])
+          end
+          status = diagnostics.include?('LEAN_TIMEOUT') || diagnostics.include?('LEAN_UNAVAILABLE') ? 'UNKNOWN' : 'REJECTED'
+          return method_result(method, status, nil, codes.empty? ? ['K_BRIDGE_REJECTED'] : codes, diagnostics: diagnostics)
         end
 
         return method_result(method, 'NOT_PROVED', nil, ['NONVACUOUS_DOMAIN_NOT_ESTABLISHED']) unless
-          find_witness(method[:params].map { |item| item[:name] }, method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] })
+          find_witness(method[:params], method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] })
 
-        proof = emit_proof(method, source_tree, ir_tree, emitted)
-        checked = Lean.new.check(proof, timeout_seconds: 90)
+        proof = method[:return_type] == 'Bool' ? emit_boolean_proof(method, source_tree, ir_tree) : emit_proof(method, source_tree, ir_tree, emitted)
+        checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
-          return method_result(method, 'NOT_PROVED', nil, ['LEAN_KERNEL_REJECTED'])
+          diagnostic = sanitized_lean_diagnostic(checked[:output])
+          status = diagnostic == 'LEAN_TIMEOUT' || diagnostic == 'LEAN_UNAVAILABLE' ? 'UNKNOWN' : 'NOT_PROVED'
+          return method_result(method, status, nil, [diagnostic == 'LEAN_TIMEOUT' ? 'LEAN_TIMEOUT' : 'LEAN_KERNEL_REJECTED'], diagnostics: [diagnostic].compact)
         end
         method_result(method, 'PROVED', proof, [],
           source_k_digest: Digest::SHA256.hexdigest(JSON.generate(source_tree)),
@@ -238,6 +278,7 @@ module RubyVow
 
       def validate_method(method)
         return 'STATIC_METHOD_REQUIRED' unless method[:class_name] && method[:singleton]
+        return validate_boolean_method(method) if method[:return_type] == 'Bool' && method[:params].all? { |item| item[:type] == 'Bool' }
         return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
         return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
         return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
@@ -260,6 +301,133 @@ module RubyVow
         nil
       rescue IR::ParseError
         'UNSUPPORTED_EXPRESSION'
+      end
+
+      def validate_boolean_method(method)
+        return 'BOOLEAN_PARAMETER_REQUIRED' if method[:params].empty?
+        return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
+        return 'PRECONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'requires' }
+        return 'UNSUPPORTED_CLAUSE' unless (method[:clauses].map { |item| item[:kind] } - %w[pure requires ensures]).empty?
+
+        names = method[:params].map { |item| item[:name] }
+        environment = names.to_h { |name| [name, :boolean] }
+        (method[:clauses].reject { |item| item[:kind] == 'pure' }).each do |clause|
+          expression = IR::Expression.new(clause[:text])
+          allowed = names + (clause[:kind] == 'ensures' ? ['result'] : [])
+          return 'CONTRACT_FREE_VARIABLE' unless (variables(expression.tree) - allowed).empty?
+          typed_environment = environment.dup
+          typed_environment['result'] = :boolean if clause[:kind] == 'ensures'
+          return 'CONTRACT_TYPE_UNSUPPORTED' unless expression.inferred_type(expression.tree, typed_environment) == :boolean
+          return 'CONTRACT_EXPRESSION_UNSUPPORTED' unless boolean_expression_supported?(expression.tree, typed_environment)
+        end
+        body = IR::Expression.new(method[:body])
+        return 'BODY_FREE_VARIABLE' unless (variables(body.tree) - names).empty?
+        return 'BOOLEAN_BODY_REQUIRED' unless body.inferred_type(body.tree, environment) == :boolean
+        return 'BODY_EXPRESSION_UNSUPPORTED' unless boolean_expression_supported?(body.tree, environment)
+        nil
+      rescue IR::ParseError
+        'UNSUPPORTED_EXPRESSION'
+      end
+
+      def boolean_expression_supported?(node, environment)
+        case node[0]
+        when :integer, :nil then false
+        when :var
+          %w[true false].include?(node[1]) || environment[node[1]] == :boolean
+        when :unary
+          node[1] == '!' && boolean_expression_supported?(node[2], environment)
+        when :binary
+          if %w[&& ||].include?(node[1])
+            boolean_expression_supported?(node[2], environment) && boolean_expression_supported?(node[3], environment)
+          elsif %w[== !=].include?(node[1])
+            boolean_value_expression_supported?(node[2], environment) && boolean_value_expression_supported?(node[3], environment)
+          else
+            false
+          end
+        else false
+        end
+      end
+
+      def boolean_value_expression_supported?(node, environment)
+        case node[0]
+        when :nil then true
+        when :var then %w[true false].include?(node[1]) || environment[node[1]] == :boolean
+        when :unary then node[1] == '!' && boolean_expression_supported?(node[2], environment)
+        when :binary
+          %w[&& ||].include?(node[1]) && boolean_expression_supported?(node[2], environment) && boolean_expression_supported?(node[3], environment) ||
+            %w[== !=].include?(node[1]) && boolean_value_expression_supported?(node[2], environment) && boolean_value_expression_supported?(node[3], environment)
+        else false
+        end
+      end
+
+      def emit_boolean_proof(method, source_tree, ir_tree)
+        root = File.expand_path('../../..', __dir__)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        params = method[:params].map { |item| item[:name] }
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
+        pre_prop = requires.map { |text| "((#{lean_boolean_contract(text, params)}) = true)" }.join(' ∧ ')
+        post_prop = ensures.map { |text| "((#{lean_boolean_contract(text, params, result_name: 'result')}) = true)" }.join(' ∧ ')
+        environment_bindings = params.map { |name| "(#{lean_string(name)}, .boolean #{name})" }.join(', ')
+        existential = params.map { |name| "(#{name} : Bool)" }.join(' ')
+        witness = find_witness(method[:params], requires)
+        raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
+        witness_pre = requires.map do |text|
+          rendered = text.dup
+          params.zip(witness).sort_by { |name, _value| -name.length }.each do |name, value|
+            rendered = rendered.gsub(/\b#{Regexp.escape(name)}\b/, value ? 'true' : 'false')
+          end
+          "(#{lean_boolean_contract(rendered, [])} = true)"
+        end.map { |term| "(#{term})" }.join(' ∧ ')
+        witness_pre = 'True' if witness_pre.empty?
+        witness_bindings = params.zip(witness).map { |name, value| "(#{lean_string(name)}, .boolean #{value ? 'true' : 'false'})" }.join(', ')
+        source_term = PrismBridge.lean_k_control(source_tree)
+        output_term = PrismBridge.lean_ir_control(ir_tree)
+        generated = <<~LEAN
+          set_option autoImplicit false
+          open RubyVow RubyVow.Soundness
+          def boolAt (environment : Environment) (name : String) : Bool :=
+            match lookup environment name with
+            | some (.boolean value) => value
+            | _ => false
+          def sourceTerm : KExpr := #{source_term}
+          def outputTerm : IRExpr := #{output_term}
+          def functions : StaticCall := fun _ _ => .invalid
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{environment_bindings}]
+          def precondition (environment : Environment) : Prop := #{pre_prop}
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
+            match outcome with
+            | .normal (.boolean result) => #{post_prop}
+            | _ => False
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
+          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
+            targetKeys := [#{lean_string(method[:target])}]
+            contractAllowed := by
+              intro environment hadmitted hpre outcome observed
+              rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
+              subst environment
+              simp [observationsIR] at observed
+              subst outcome
+              simp_all [contract, contractAllowed, precondition, boolAt, lookup, evalIR, outputTerm, rubyTruthy]
+            nonVacuous := by
+              refine ⟨[#{witness_bindings}], ?_, ?_⟩
+              · exact ⟨#{witness.map { |value| value ? 'true' : 'false' }.join(', ')}, rfl⟩
+              · change #{witness_pre}
+                simp
+            totality := by
+              intro environment _ _
+              exact ⟨evalIR functions environment outputTerm, rfl⟩
+          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem full_proof : fullKCovers policy certificate ∧
+              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
+              (∀ environment, policy.admitted environment → contract.pre environment →
+                observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+        LEAN
+        [semantics, generated].join("\n")
       end
 
       def emit_proof(method, source_tree, ir_tree, emitted)
@@ -346,10 +514,88 @@ module RubyVow
 
       def find_witness(params, requires)
         expressions = requires.map { |text| IR::Expression.new(text) }
-        values = (-8..8).to_a
-        values.repeated_permutation(params.length).find do |tuple|
-          environment = params.zip(tuple).to_h
+        names = params.map { |parameter| parameter.is_a?(Hash) ? parameter[:name] : parameter }
+        domains = params.map do |parameter|
+          type = parameter.is_a?(Hash) ? parameter[:type] : 'Integer'
+          case type
+          when 'Bool' then [false, true]
+          when 'Nil' then [nil]
+          else (-8..8).to_a
+          end
+        end
+        tuples = domains.reduce([[]]) { |prefixes, domain| prefixes.flat_map { |prefix| domain.map { |value| prefix + [value] } } }
+        tuples.find do |tuple|
+          environment = names.zip(tuple).to_h
           expressions.all? { |expression| expression.evaluate(environment) == true }
+        end
+      end
+
+      def lean_boolean_contract(text, params, result_name: nil)
+        tree = IR::Expression.new(text).tree
+        environment = params.to_h { |parameter| [parameter.is_a?(Hash) ? parameter[:name] : parameter, :boolean] }
+        environment[result_name] = :boolean if result_name
+        lean_boolean_term(tree, environment, result_name: result_name)
+      end
+
+      def lean_boolean_term(node, environment, result_name: nil)
+        case node[0]
+        when :var
+          if node[1] == 'true'
+            'true'
+          elsif node[1] == 'false'
+            'false'
+          elsif node[1] == result_name
+            'result'
+          elsif environment[node[1]] == :boolean
+            "boolAt environment #{lean_string(node[1])}"
+          else
+            raise ArgumentError, "unsupported Boolean contract variable #{node[1]}"
+          end
+        when :unary
+          raise ArgumentError, 'only Boolean negation is supported in Boolean contracts' unless node[1] == '!'
+          "(!#{lean_boolean_term(node[2], environment, result_name: result_name)})"
+        when :binary
+          case node[1]
+          when '&&'
+            left = lean_boolean_term(node[2], environment, result_name: result_name)
+            right = lean_boolean_term(node[3], environment, result_name: result_name)
+            "(#{left} && #{right})"
+          when '||'
+            left = lean_boolean_term(node[2], environment, result_name: result_name)
+            right = lean_boolean_term(node[3], environment, result_name: result_name)
+            "(#{left} || #{right})"
+          when '==' then "(decide (#{lean_boolean_value_term(node[2], environment, result_name: result_name)} = #{lean_boolean_value_term(node[3], environment, result_name: result_name)}))"
+          when '!=' then "(!(decide (#{lean_boolean_value_term(node[2], environment, result_name: result_name)} = #{lean_boolean_value_term(node[3], environment, result_name: result_name)})))"
+          else raise ArgumentError, "unsupported Boolean contract operator #{node[1]}"
+          end
+        else
+          raise ArgumentError, "unsupported Boolean contract expression #{node[0]}"
+        end
+      end
+
+      def lean_boolean_value_term(node, environment, result_name: nil)
+        case node[0]
+        when :nil then 'Value.nil'
+        when :var
+          if node[1] == 'true'
+            'Value.boolean true'
+          elsif node[1] == 'false'
+            'Value.boolean false'
+          elsif node[1] == result_name
+            'Value.boolean result'
+          elsif environment[node[1]] == :boolean
+            "Value.boolean (boolAt environment #{lean_string(node[1])})"
+          else
+            raise ArgumentError, "unsupported Boolean contract value #{node[1]}"
+          end
+        when :unary
+          raise ArgumentError, 'only Boolean negation is supported in Boolean contract values' unless node[1] == '!'
+          "Value.boolean (!#{lean_boolean_term(node[2], environment, result_name: result_name)})"
+        when :binary
+          term = lean_boolean_term(node, environment, result_name: result_name)
+          "Value.boolean #{term}"
+        else
+          raise ArgumentError, "unsupported Boolean contract value #{node[0]}"
         end
       end
 
@@ -376,6 +622,37 @@ module RubyVow
       def method_result(method, status, proof, errors, **details)
         { target: method[:target], status: status, proof: proof,
           proof_digest: proof && Digest::SHA256.hexdigest(proof), errors: errors }.merge(details)
+      end
+
+      def translation_failure_details(translated)
+        errors = Array(translated[:errors])
+        codes = errors.map { |item| item[:code] || item['code'] }.compact.map(&:to_s)
+        diagnostics = errors.filter_map do |item|
+          code = (item[:code] || item['code']).to_s
+          message = item[:message] || item['message']
+          next unless code.start_with?('LEAN_') || message.to_s.match?(/Lean timed out|Lean unavailable|process timed out/i)
+          sanitized_lean_diagnostic(message || code)
+        end
+        Array(translated[:obligations]).each do |obligation|
+          evidence = obligation[:evidence] || obligation['evidence'] || {}
+          output = evidence[:lean_output] || evidence['lean_output']
+          next unless output
+          diagnostic = sanitized_lean_diagnostic(output)
+          diagnostics << diagnostic if diagnostic
+          codes << diagnostic if %w[LEAN_TIMEOUT LEAN_UNAVAILABLE].include?(diagnostic)
+        end
+        codes << 'K_TRANSLATION_UNKNOWN' if codes.empty?
+        [codes.uniq, diagnostics.uniq]
+      end
+
+      def sanitized_lean_diagnostic(output)
+        text = output.to_s
+        return nil if text.empty?
+        return 'LEAN_TIMEOUT' if text.match?(/Lean timed out|process timed out/i)
+        return 'LEAN_UNAVAILABLE' if text.match?(/Lean unavailable|cannot execute Lean/i)
+        error_line = text.lines.find { |line| line.include?('error:') }
+        return "LEAN_ERROR: #{error_line[error_line.index('error:')..].strip[0, 200]}" if error_line
+        'LEAN_CHECK_FAILED'
       end
 
       def rejected(code, message)

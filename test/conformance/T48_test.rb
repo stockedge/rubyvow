@@ -159,6 +159,20 @@ class T48DependencyClosureTest < Minitest::Test
       'declared_exceptions' => ['RejectionError'], 'parameter_types' => { 'point' => 'Point' },
       'source_k_tree' => [:expr, [:nil]], 'reparsed_ir_tree' => [:expr, [:nil]]
     }
+    evidence['translation_coverage_certificate'] = {
+      'schema' => 1, 'rows' => evidence.fetch('translation_node_certificate'),
+      'source_paths_digest' => 'p' * 64, 'metadata_digest' => 'm' * 64
+    }
+    evidence['translation_coverage_certificate_digest'] = Digest::SHA256.hexdigest(JSON.generate(evidence.fetch('translation_coverage_certificate')))
+    missing_coverage = Marshal.load(Marshal.dump(evidence))
+    missing_coverage.delete('translation_coverage_certificate')
+    missing_coverage.delete('translation_coverage_certificate_digest')
+    missing_result = @checker.verify_translation_bridges([
+      { 'target' => 'Rule.apply', 'obligations' => [{ 'evidence' => missing_coverage }] }
+    ])
+    assert_equal 'K_BRIDGE_UNAVAILABLE', missing_result.first.dig('errors', 0, 'code')
+    assert_match(/coverage certificate/, missing_result.first.dig('errors', 0, 'message'))
+
     check = { 'target' => 'Rule.apply', 'obligations' => [{ 'evidence' => evidence }] }
     seen = nil
     fake_bridge = lambda do |**arguments|
@@ -179,6 +193,7 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal evidence['parameter_types'], seen[:parameter_types]
     assert_equal evidence['emitted_target'], seen[:emitted_target]
     assert_equal evidence['translation_node_certificate'], seen[:translation_node_certificate]
+    assert_equal evidence['translation_coverage_certificate'], seen[:coverage_certificate]
     assert_equal evidence['source_k_tree'], seen[:source_k_tree]
     assert_equal evidence['reparsed_ir_tree'], seen[:reparsed_ir_tree]
   end

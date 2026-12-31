@@ -17,11 +17,83 @@ class FullKProofTest < Minitest::Test
     assert_equal 'PROVED', proof[:replay_result]
     assert_equal false, proof[:promotion_eligible]
     assert_equal ['AccountMath.withdraw'], proof[:targets]
+    assert_includes proof[:tcb], 'RubyVow.FullKProof.contract_encoder'
     method = proof.fetch(:methods).fetch(0)
     assert_equal 'PROVED', method[:status]
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
     refute_includes method[:used_axioms], 'sorryAx'
+  end
+
+  def test_proves_nonvacuous_boolean_contract_with_nil_value_semantics
+    source = <<~RBV
+      # rubyvow: 1
+      class BooleanPolicy
+        verified def self.negate(flag: Bool) -> Bool
+          pure
+          requires flag == true
+          ensures result == false
+          ensures result != nil
+          !flag
+        end
+      end
+    RBV
+    proof = prove_changed_source(source)
+
+    assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+    assert_equal true, proof[:complete]
+    assert_equal false, proof[:promotion_eligible]
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'PROVED', method[:status]
+    assert_equal 'KERNEL_CHECKED', method[:bridge_status]
+    assert_match(/Value\.nil/, method[:proof])
+    refute_includes method[:used_axioms], 'sorryAx'
+  end
+
+  def test_rejects_false_boolean_postcondition
+    source = <<~RBV
+      # rubyvow: 1
+      class BooleanPolicy
+        verified def self.negate(flag: Bool) -> Bool
+          pure
+          requires flag == true
+          ensures result == true
+          !flag
+        end
+      end
+    RBV
+    proof = prove_changed_source(source)
+
+    refute_equal 'PROVED', proof[:status]
+    assert_equal 'NOT_PROVED', proof.dig(:methods, 0, :status)
+    assert_includes proof.dig(:methods, 0, :errors), 'LEAN_KERNEL_REJECTED'
+    assert_nil proof.dig(:methods, 0, :proof_digest)
+  end
+
+  def test_boolean_contract_translator_keeps_nil_as_a_distinct_value
+    translated = RubyVow::Verification::FullKProof.lean_boolean_contract(
+      'result != nil', [{ name: 'flag', type: 'Bool' }], result_name: 'result')
+
+    assert_equal '(!(decide (Value.boolean result = Value.nil)))', translated
+  end
+
+  def test_lean_timeout_override_is_bounded_and_default_is_unchanged
+    default = RubyVow::Verification::FullKProof.resolve_lean_timeout(nil, environment: {})
+    explicit = RubyVow::Verification::FullKProof.resolve_lean_timeout(180, environment: {})
+
+    assert_equal({ seconds: 90, source: 'default' }, default)
+    assert_equal({ seconds: 180, source: 'explicit' }, explicit)
+    assert_raises(ArgumentError) { RubyVow::Verification::FullKProof.resolve_lean_timeout(89, environment: {}) }
+    assert_raises(ArgumentError) { RubyVow::Verification::FullKProof.resolve_lean_timeout(601, environment: {}) }
+    assert_raises(ArgumentError) { RubyVow::Verification::FullKProof.resolve_lean_timeout('slow', environment: {}) }
+  end
+
+  def test_empty_translation_error_array_preserves_a_sanitized_lean_timeout_reason
+    codes, diagnostics = RubyVow::Verification::FullKProof.translation_failure_details(
+      status: 'UNKNOWN', errors: [], obligations: [{ evidence: { lean_output: 'RubyVow failure: Lean timed out' } }])
+
+    assert_includes codes, 'LEAN_TIMEOUT'
+    assert_equal ['LEAN_TIMEOUT'], diagnostics
   end
 
   def test_rejects_a_changed_postcondition_that_is_not_implied

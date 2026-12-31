@@ -4,6 +4,7 @@ require 'digest'
 require 'json'
 require 'prism'
 require_relative 'lean'
+require_relative '../frontend/source'
 
 module RubyVow
   module Verification
@@ -27,7 +28,7 @@ module RubyVow
       DIGEST = /\A[0-9a-f]{64}\z/.freeze
       module_function
 
-      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
+      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, coverage_certificate: nil, source_rubyv: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
@@ -52,6 +53,14 @@ module RubyVow
         end
         normalized = normalize_rows(rows)
         return rejected('PRISM_NODE_CERTIFICATE_MISMATCH', 'producer node certificate differs from independently reparsed Prism nodes') unless normalized == source_rows
+        return rejected('K_COVERAGE_CERTIFICATE_MISSING', 'selected source node, exit, and metadata coverage certificate is required') unless coverage_certificate.is_a?(Hash)
+        expected_coverage = coverage_certificate_for(source_ruby: source_ruby, emitted_ruby: generated_ruby, target: target,
+          rows: normalized, source_rubyv: source_rubyv, record_declarations: record_declarations,
+          declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        unless coverage_certificate.key?('rows') && normalize_rows(coverage_certificate.fetch('rows')) == normalized &&
+               canonical_json(stringify(coverage_certificate)) == canonical_json(expected_coverage)
+          return rejected('K_COVERAGE_CERTIFICATE_MISMATCH', 'coverage denominator or selected-source metadata differs from independently reparsed artifacts')
+        end
         check_trees(source_view, output_view, normalized, source_k_tree: source_k_tree, reparsed_ir_tree: reparsed_ir_tree,
           source_ruby: source_ruby, generated_ruby: generated_ruby, timeout_seconds: timeout_seconds)
       rescue ArgumentError, KeyError, TypeError => error
@@ -59,6 +68,46 @@ module RubyVow
       rescue StandardError => error
         { status: 'UNKNOWN', valid: false, promotion_eligible: false,
           errors: [{ code: 'PRISM_BRIDGE_INTERNAL', message: "#{error.class}: #{error.message}" }] }
+      end
+
+      def coverage_certificate_for(source_ruby:, emitted_ruby:, target:, rows:, source_rubyv: nil,
+                                   record_declarations: {}, declared_exceptions: [], parameter_types: {})
+        source_tree = selected_body(source_ruby, target)
+        output_tree = selected_body(emitted_ruby, target)
+        source_view = normalize_prism_body(source_tree[0], context: normalization_context(source_tree[2], source_ruby,
+          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
+        output_view = normalize_prism_body(output_tree[0], context: normalization_context(output_tree[2], emitted_ruby,
+          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
+        derived_source_rows = rows_for_view(source_view)
+        derived_output_rows = rows_for_view(output_view)
+        raise ArgumentError, 'coverage rows are not the exact selected source and output denominator' unless
+          rows == derived_source_rows && rows == derived_output_rows
+        source_contract = source_rubyv && contract_metadata_from_rubyv(source_rubyv, target,
+          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        metadata = {
+          'target' => canonical_target(target, source_tree[1]),
+          'record_declarations' => normalize_record_declarations(record_declarations),
+          'declared_exceptions' => Array(declared_exceptions).map(&:to_s),
+          'parameter_types' => parameter_types.to_h.transform_keys(&:to_s).transform_values(&:to_s).sort.to_h,
+          'source_contract' => source_contract
+        }
+        {
+          'schema' => 1,
+          'target' => canonical_target(target, source_tree[1]),
+          'source_parameters' => source_tree[1], 'emitted_parameters' => output_tree[1],
+          'source_prism_node_count' => prism_node_count(source_tree[0]),
+          'emitted_prism_node_count' => prism_node_count(output_tree[0]),
+          'k_node_count' => rows.length, 'emitted_semantic_node_count' => derived_output_rows.length,
+          'source_paths_digest' => Digest::SHA256.hexdigest(JSON.generate(rows.map { |row| row['path'] })),
+          'emitted_paths_digest' => Digest::SHA256.hexdigest(JSON.generate(derived_output_rows.map { |row| row['path'] })),
+          'source_exit_inventory' => syntax_exit_inventory(source_tree[0]),
+          'emitted_exit_inventory' => syntax_exit_inventory(output_tree[0]),
+          'semantic_exit_inventory' => semantic_exit_inventory(source_view),
+          'metadata' => metadata,
+          'metadata_digest' => Digest::SHA256.hexdigest(canonical_json(metadata)),
+          'source_rubyv_digest' => source_rubyv && Digest::SHA256.hexdigest(source_rubyv.to_s.b),
+          'rows' => rows
+        }
       end
 
       # Check rows without source bytes. This is useful for the Lean bridge's
@@ -632,6 +681,93 @@ module RubyVow
         end
         raise ArgumentError, 'target must be Class.method' unless parts.length == 2 && parts.all? { |part| part.match?(/\A[A-Z]\w*\z|\A[a-z_]\w*\z/) }
         [parts.first, parts.last]
+      end
+
+      def canonical_target(target, parameters)
+        class_name, method_name = target_parts(target)
+        { 'class_name' => class_name, 'method_name' => method_name, 'singleton' => true,
+          'parameters' => Array(parameters).map(&:to_s) }
+      end
+
+      def normalize_record_declarations(declarations)
+        stringify(declarations || {}).to_h do |name, fields|
+          [name.to_s, Array(fields).map(&:to_s)]
+        end.sort.to_h
+      end
+
+      def contract_metadata_from_rubyv(source, target, record_declarations:, declared_exceptions:, parameter_types:)
+        bytes = source.to_s.dup.force_encoding(Encoding::UTF_8)
+        raise ArgumentError, 'coverage source is not valid UTF-8' unless bytes.valid_encoding?
+        parsed = Frontend::Source.new('coverage.rbv', bytes).parse
+        raise ArgumentError, "coverage source parser rejected metadata: #{parsed.errors.map { |item| item[:code] }.join(',')}" unless parsed.errors.empty?
+        method = parsed.methods.find { |item| item[:target] == target_parts(target).join('.') }
+        raise ArgumentError, 'coverage source target is missing' unless method
+        source_parameters = method[:params].to_h { |item| [item[:name].to_s, item[:type].to_s] }.sort.to_h
+        supplied_parameters = parameter_types.to_h.transform_keys(&:to_s).transform_values(&:to_s).sort.to_h
+        raise ArgumentError, 'coverage parameter type metadata differs from selected source' unless source_parameters == supplied_parameters
+        source_records = parsed.records.to_h do |name, fields|
+          [name.to_s, fields.map { |field| field[:name].to_s }]
+        end
+        raise ArgumentError, 'coverage record metadata differs from selected source' unless source_records == normalize_record_declarations(record_declarations)
+        source_exceptions = method[:clauses].select { |item| item[:kind] == 'fails' }
+          .flat_map { |item| item[:text].split(',').map(&:strip) }
+        raise ArgumentError, 'coverage declared exception metadata differs from selected source' unless source_exceptions == Array(declared_exceptions).map(&:to_s)
+        {
+          'target' => method[:target], 'mode' => method[:mode], 'return_type' => method[:return_type].to_s,
+          'return_ownership' => method[:return_ownership], 'parameters' => source_parameters,
+          'clauses' => method[:clauses].reject { |item| item[:kind] == 'pure' }.map { |item| [item[:kind].to_s, item[:text].to_s] },
+          'records' => source_records, 'declared_exceptions' => source_exceptions
+        }
+      end
+
+      def prism_node_count(node)
+        return 0 unless node&.respond_to?(:child_nodes)
+        1 + node.child_nodes.compact.sum { |child| prism_node_count(child) }
+      end
+
+      def syntax_exit_inventory(node)
+        exits = { 'return' => 0, 'raise' => [] }
+        walk = lambda do |child|
+          return unless child&.respond_to?(:child_nodes)
+          exits['return'] += 1 if child.type == :return_node
+          if child.type == :call_node && child.name == :raise
+            exception = child.arguments&.arguments&.first
+            name = exception&.location&.slice
+            exits['raise'] << (name || 'dynamic')
+          end
+          child.child_nodes.compact.each { |nested| walk.call(nested) }
+        end
+        walk.call(node)
+        { 'return_count' => exits['return'], 'raise_names' => exits['raise'].sort }
+      end
+
+      def semantic_exit_inventory(view)
+        raises = []
+        walk = lambda do |node, path|
+          raises << { 'path' => path, 'exception' => node[:payload] } if node[:tag] == 'raise'
+          node[:children].each_with_index { |child, index| walk.call(child, path + [index]) }
+        end
+        walk.call(view, [])
+        { 'normal_result_present' => raises.length < count_semantic_paths(view), 'raise_paths' => raises }
+      end
+
+      def count_semantic_paths(view)
+        return 0 if view[:tag] == 'raise'
+        return count_semantic_paths(view[:children][1]) + count_semantic_paths(view[:children][2]) if view[:tag] == 'branch'
+        return view[:children].sum { |child| count_semantic_paths(child) } if view[:children].any?
+        1
+      end
+
+      def canonical_json(value)
+        JSON.generate(sort_json(value))
+      end
+
+      def sort_json(value)
+        case value
+        when Hash then value.to_h { |key, item| [key.to_s, sort_json(item)] }.sort.to_h
+        when Array then value.map { |item| sort_json(item) }
+        else value
+        end
       end
 
       def find_nodes(root)

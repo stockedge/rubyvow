@@ -21,6 +21,7 @@ module RubyVow
       test/conformance/T35_test.rb
       test/verification/prism_bridge_test.rb
       test/verification/t35_bridge_matrix_test.rb
+      test/named/full_k_proof_test.rb
     ].freeze
     T35_LEAN_SOURCES = %w[
       lean/RubyVow/KSemantics.lean

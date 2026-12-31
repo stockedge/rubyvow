@@ -305,12 +305,7 @@ module RubyVow
         rescue StandardError => error
           independent_result = { valid: false, errors: ["INDEPENDENT_CHECKER_ERROR:#{error.class}:#{error.message}"] }
         end
-        report[:candidate_replay] = {
-          status: independent_result[:valid] ? 'CANDIDATE_REPLAYED' : 'CANDIDATE_REJECTED',
-          valid: independent_result[:valid] == true,
-          checker_digest: Digest::SHA256.file(File.expand_path('evidence_checker.rb', __dir__)).hexdigest,
-          errors: Array(independent_result[:errors])
-        }
+        report[:candidate_replay] = candidate_replay_summary(independent_result)
       end
       report[:translation_certificate_replay] = replay_translation_certificates(path, report, candidate_root: candidate_root) if replay_candidate
       report
@@ -319,6 +314,25 @@ module RubyVow
     rescue StandardError => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('CHECKER_ERROR', "#{e.class}: #{e.message}", nil, nil)], reason_codes: ['CHECKER_ERROR'] }
     end
+
+    def candidate_replay_summary(independent_result)
+      summary = {
+        status: independent_result[:valid] == true ? 'CANDIDATE_REPLAYED' : 'CANDIDATE_REJECTED',
+        valid: independent_result[:valid] == true,
+        checker_digest: Digest::SHA256.file(File.expand_path('evidence_checker.rb', __dir__)).hexdigest,
+        errors: Array(independent_result[:errors])
+      }
+      timeout_budget = independent_result[:timeout_budget_seconds]
+      lean_budget = independent_result[:lean_timeout_seconds]
+      timeout_source = independent_result[:timeout_source]
+      summary[:timeout_budget_seconds] = timeout_budget if timeout_budget.is_a?(Integer) && timeout_budget.between?(1, 630)
+      summary[:lean_timeout_seconds] = lean_budget if lean_budget.is_a?(Integer) && lean_budget.between?(90, 600)
+      if %w[default explicit_lean_plus_grace explicit_outer].include?(timeout_source)
+        summary[:timeout_source] = timeout_source
+      end
+      summary
+    end
+    private_class_method :candidate_replay_summary
 
     # A K certificate is per-target, bound to the exact source body, Lean
     # source, and reparsed emitted Ruby bytes. It remains conditional and can

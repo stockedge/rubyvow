@@ -18,6 +18,8 @@ The certificate also requires a non-vacuity witness. It searches integer paramet
 
 A successful `proof-report` has `status: PROVED`, `complete: true`, and `promotion_eligible: false`. It contains the proof source, digests, target mapping, and emitted Ruby evidence needed for independent replay. It creates no approval, signing key, or release authority. Unsupported or invalid cases stay `NOT_PROVED`, `REJECTED`, or `UNKNOWN` and cannot pass `build --verified`.
 
+The local Lean check timeout defaults to 90 seconds. Set `RUBYVOW_LEAN_TIMEOUT_SECONDS` to an integer from 90 through 600 to allow longer local checks; reports record the selected timeout and its source. Timeout and unavailable-tool results remain `UNKNOWN`.
+
 ## Build manifest for the example
 
 The build manifest is a separate file. Its `source_manifest` must name the source file relative to the repository root, not an acceptance aggregate such as `artifacts/final.json`. For the example report above, the core shape is:

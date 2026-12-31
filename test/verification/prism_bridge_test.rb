@@ -6,6 +6,7 @@ require "rubyvow/core"
 require_relative "../../lib/rubyvow/verification/prism_bridge"
 
 class PrismBridgeTest < Minitest::Test
+  Bridge = RubyVow::Verification::PrismBridge
   SOURCE = <<~RUBY
     class Account
       def self.add(n)
@@ -23,7 +24,7 @@ class PrismBridgeTest < Minitest::Test
   IR_ADD = [:expr, [:binary, "+", [:variable, "n"], [:integer, 1]]].freeze
 
   def test_reparses_both_artifacts_and_kernel_checks_all_node_rows
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: ROWS,
       source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
@@ -33,7 +34,7 @@ class PrismBridgeTest < Minitest::Test
 
   def test_emitted_target_metadata_and_exact_artifact_bytes_are_bound
     target = { class_name: "Account", method_name: "add", singleton: true, parameters: ["n"] }
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: target,
       translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
@@ -41,7 +42,7 @@ class PrismBridgeTest < Minitest::Test
     assert_equal Digest::SHA256.hexdigest(SOURCE), result.fetch(:emitted_ruby_digest)
 
     wrong_signature = target.merge(parameters: ["other"])
-    rejected = RubyVow::Verification::PrismBridge.check_artifacts(
+    rejected = bridge_check(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: wrong_signature,
       translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", rejected.fetch(:status)
@@ -51,7 +52,7 @@ class PrismBridgeTest < Minitest::Test
   def test_changed_payload_or_output_tag_is_rejected_before_lean
     changed_payload = Marshal.load(Marshal.dump(ROWS))
     changed_payload[2][:payload] = "2"
-    payload_result = RubyVow::Verification::PrismBridge.check_artifacts(
+    payload_result = bridge_check(
       source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: changed_payload,
       source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", payload_result.fetch(:status)
@@ -59,7 +60,7 @@ class PrismBridgeTest < Minitest::Test
 
     wrong_tag = Marshal.load(Marshal.dump(ROWS))
     wrong_tag[0][:output_tag] = "subtract"
-    tag_result = RubyVow::Verification::PrismBridge.check_artifacts(
+    tag_result = bridge_check(
       source_ruby: SOURCE, generated_ruby: SOURCE, target: "Account.add", rows: wrong_tag,
       source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD)
     assert_equal "REJECTED", tag_result.fetch(:status)
@@ -67,7 +68,7 @@ class PrismBridgeTest < Minitest::Test
 
   def test_substituted_k_or_ir_tree_is_rejected_even_when_rows_match
     wrong_k = [:expr, [:binary, "-", [:var, "n"], [:int, 1]]]
-    k_result = RubyVow::Verification::PrismBridge.check_artifacts(
+    k_result = bridge_check(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: {
         class_name: "Account", method_name: "add", singleton: true, parameters: ["n"]
       }, translation_node_certificate: ROWS, source_k_tree: wrong_k, reparsed_ir_tree: IR_ADD)
@@ -75,7 +76,7 @@ class PrismBridgeTest < Minitest::Test
     assert_equal "LEAN_BRIDGE_REJECTED", k_result.dig(:errors, 0, :code)
 
     wrong_ir = [:expr, [:binary, "-", [:variable, "n"], [:integer, 1]]]
-    ir_result = RubyVow::Verification::PrismBridge.check_artifacts(
+    ir_result = bridge_check(
       source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: {
         class_name: "Account", method_name: "add", singleton: true, parameters: ["n"]
       }, translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: wrong_ir)
@@ -116,7 +117,7 @@ class PrismBridgeTest < Minitest::Test
     target = { class_name: "AssignCase", method_name: "run", singleton: true, parameters: ["x"] }
     rows = RubyVow::Verification::PrismBridge.rows_for(
       RubyVow::Verification::PrismBridge.selected_body(source, target))
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: source, emitted_ruby: output, emitted_target: target,
       translation_node_certificate: rows,
       source_k_tree: [:expr, [:binary, "+", [:var, "x"], [:int, 1]]],
@@ -138,7 +139,7 @@ class PrismBridgeTest < Minitest::Test
     evidence = report.dig(:obligations, 0, :evidence)
     rows = evidence.fetch(:translation_node_certificate)
     assert_includes rows.map { |row| row.fetch("k_tag") }, "bind"
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: evidence.fetch(:translation_source_ruby),
       emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: evidence.fetch(:emitted_target),
       translation_node_certificate: rows, source_k_tree: evidence.fetch(:source_k_tree),
@@ -171,7 +172,7 @@ class PrismBridgeTest < Minitest::Test
     target = { class_name: "ReturnCase", method_name: "run", singleton: true, parameters: ["x"] }
     rows = RubyVow::Verification::PrismBridge.rows_for(
       RubyVow::Verification::PrismBridge.selected_body(source, target))
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: source, emitted_ruby: output, emitted_target: target,
       translation_node_certificate: rows,
       source_k_tree: [:ite, [:binary, ">", [:var, "x"], [:int, 0]], [:expr, [:var, "x"]], [:expr, [:int, 0]]],
@@ -194,7 +195,7 @@ class PrismBridgeTest < Minitest::Test
     assert_equal "CONDITIONAL", report.fetch(:status), report.inspect
     evidence = report.dig(:obligations, 0, :evidence)
     target = evidence.fetch(:emitted_target)
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: evidence.fetch(:translation_source_ruby),
       emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
       translation_node_certificate: evidence.fetch(:translation_node_certificate),
@@ -213,7 +214,7 @@ class PrismBridgeTest < Minitest::Test
     target = { class_name: "RaiseCase", method_name: "run", singleton: true, parameters: ["x"] }
     rows = RubyVow::Verification::PrismBridge.rows_for(
       RubyVow::Verification::PrismBridge.selected_body(source, target), declared_exceptions: ["DeclaredError"])
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: source, emitted_ruby: source, emitted_target: target,
       translation_node_certificate: rows, declared_exceptions: ["DeclaredError"],
       source_k_tree: [:expr, [:raise, "DeclaredError"]],
@@ -237,7 +238,7 @@ class PrismBridgeTest < Minitest::Test
     evidence = report.dig(:obligations, 0, :evidence)
     selected = RubyVow::Verification::PrismBridge.selected_body(evidence.fetch(:translation_source_ruby), target)
     rows = RubyVow::Verification::PrismBridge.rows_for(selected, record_declarations: declarations)
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: evidence.fetch(:translation_source_ruby), emitted_ruby: evidence.fetch(:emitted_ruby), emitted_target: target,
       translation_node_certificate: rows, record_declarations: declarations,
       source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree))
@@ -258,12 +259,90 @@ class PrismBridgeTest < Minitest::Test
     rows = RubyVow::Verification::PrismBridge.rows_for(
       RubyVow::Verification::PrismBridge.selected_body(source, target),
       record_declarations: declarations, parameter_types: { "point" => "Point" })
-    result = RubyVow::Verification::PrismBridge.check_artifacts(
+    result = bridge_check(
       source_ruby: source, emitted_ruby: source, emitted_target: target,
       translation_node_certificate: rows, record_declarations: declarations,
       parameter_types: { "point" => "Point" },
       source_k_tree: [:expr, [:field, "right", 1, [:var, "point"]]],
       reparsed_ir_tree: [:expr, [:field, "right", 1, [:variable, "point"]]])
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_coverage_certificate_is_required_and_its_denominator_is_rederived
+    target = { class_name: "Account", method_name: "add", singleton: true, parameters: ["n"] }
+    raw = {
+      source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: target,
+      translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD
+    }
+    missing = Bridge.check_artifacts(**raw)
+    assert_equal "REJECTED", missing.fetch(:status)
+    assert_equal "K_COVERAGE_CERTIFICATE_MISSING", missing.dig(:errors, 0, :code)
+
+    coverage = Bridge.coverage_certificate_for(source_ruby: SOURCE, emitted_ruby: SOURCE,
+      target: target, rows: Bridge.normalize_rows(ROWS))
+    coverage.delete("rows")
+    missing_rows = Bridge.check_artifacts(**raw, coverage_certificate: coverage)
+    assert_equal "REJECTED", missing_rows.fetch(:status)
+    assert_equal "K_COVERAGE_CERTIFICATE_MISMATCH", missing_rows.dig(:errors, 0, :code)
+
+    coverage = Bridge.coverage_certificate_for(source_ruby: SOURCE, emitted_ruby: SOURCE,
+      target: target, rows: Bridge.normalize_rows(ROWS))
+    coverage["source_prism_node_count"] += 1
+    mutated = Bridge.check_artifacts(**raw, coverage_certificate: coverage)
+    assert_equal "REJECTED", mutated.fetch(:status)
+    assert_equal "K_COVERAGE_CERTIFICATE_MISMATCH", mutated.dig(:errors, 0, :code)
+  end
+
+  def test_source_rubyv_contract_metadata_is_bound_to_coverage_certificate
+    source_rubyv = <<~RBV
+      # rubyvow: 1
+      class Account
+        verified def self.add(n: Integer) -> Integer
+          pure
+          requires n >= 0
+          ensures result == n + 1
+          n + 1
+        end
+      end
+    RBV
+    target = { class_name: "Account", method_name: "add", singleton: true, parameters: ["n"] }
+    rows = Bridge.normalize_rows(ROWS)
+    coverage = Bridge.coverage_certificate_for(source_ruby: SOURCE, emitted_ruby: SOURCE, target: target,
+      rows: rows, source_rubyv: source_rubyv, parameter_types: { "n" => "Integer" })
+    raw = {
+      source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: target,
+      translation_node_certificate: ROWS, source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD,
+      source_rubyv: source_rubyv, parameter_types: { "n" => "Integer" }, coverage_certificate: coverage
+    }
+    accepted = Bridge.check_artifacts(**raw)
+    assert_equal "KERNEL_CHECKED", accepted.fetch(:status), accepted.inspect
+
+    wrong_contract = source_rubyv.sub("requires n >= 0", "requires n > 0")
+    mutated = Bridge.check_artifacts(**raw, source_rubyv: wrong_contract)
+    assert_equal "REJECTED", mutated.fetch(:status)
+    assert_equal "K_COVERAGE_CERTIFICATE_MISMATCH", mutated.dig(:errors, 0, :code)
+  end
+
+  private
+
+  def bridge_check(**options)
+    source = options.fetch(:source_ruby)
+    emitted = options[:emitted_ruby] || options[:generated_ruby] || source
+    target = options[:target] || options[:emitted_target]
+    parameter_types = options[:parameter_types] || {}
+    records = options[:record_declarations] || {}
+    exceptions = options[:declared_exceptions] || []
+    baseline_rows = Bridge.rows_for(Bridge.selected_body(source, target), record_declarations: records,
+      declared_exceptions: exceptions, parameter_types: parameter_types)
+    coverage = begin
+      Bridge.coverage_certificate_for(source_ruby: source, emitted_ruby: emitted, target: target,
+        rows: baseline_rows, source_rubyv: options[:source_rubyv], record_declarations: records,
+        declared_exceptions: exceptions, parameter_types: parameter_types)
+    rescue ArgumentError
+      Bridge.coverage_certificate_for(source_ruby: source, emitted_ruby: source, target: target,
+        rows: baseline_rows, source_rubyv: options[:source_rubyv], record_declarations: records,
+        declared_exceptions: exceptions, parameter_types: parameter_types)
+    end
+    Bridge.check_artifacts(**options, coverage_certificate: options[:coverage_certificate] || coverage)
   end
 end

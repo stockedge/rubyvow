@@ -12,7 +12,23 @@ module RubyVow
   module EvidenceChecker
     module_function
 
-    def verify_isolated(path, report, timeout_seconds: 30)
+    def verify_isolated(path, report, timeout_seconds: nil)
+      lean_timeout = configured_lean_timeout
+      return isolated_failure("invalid Lean timeout configuration", timeout_source: "invalid") if lean_timeout == :invalid
+      explicit_outer_timeout = !timeout_seconds.nil?
+      outer_timeout = if explicit_outer_timeout
+                        Integer(timeout_seconds)
+                      elsif lean_timeout
+                        lean_timeout + 30
+                      else
+                        30
+                      end
+      unless outer_timeout.between?(1, 630)
+        return isolated_failure("isolated checker timeout is outside the allowed range", timeout_source: "invalid")
+      end
+      timeout_source = explicit_outer_timeout ? "explicit_outer" : (lean_timeout ? "explicit_lean_plus_grace" : "default")
+      budget = { timeout_budget_seconds: outer_timeout,
+        lean_timeout_seconds: lean_timeout || 90, timeout_source: timeout_source }
       lib_root = File.expand_path("..", __dir__)
       script = <<~RUBY
         require "json"
@@ -20,20 +36,22 @@ module RubyVow
         input = JSON.parse(STDIN.read)
         STDOUT.write(JSON.generate(RubyVow::EvidenceChecker.verify(ARGV.fetch(0), input)))
       RUBY
+      child_env = { "RUBYOPT" => nil, "RUBYLIB" => nil }
+      child_env["RUBYVOW_LEAN_TIMEOUT_SECONDS"] = lean_timeout.to_s if lean_timeout
       result = RubyVow::Verification::ProcessRunner.run(
         [RbConfig.ruby, "-I", lib_root, "-e", script, File.expand_path(path)],
-        input: JSON.generate(stringify(report)), timeout_seconds: timeout_seconds,
-        env: { "RUBYOPT" => nil, "RUBYLIB" => nil }
+        input: JSON.generate(stringify(report)), timeout_seconds: outer_timeout,
+        env: child_env
       )
-      return isolated_failure("independent checker timed out") if result[:timeout]
-      return isolated_failure("independent checker exited unsuccessfully: #{result[:err]}") unless result[:status]&.success?
+      return isolated_failure("independent checker timed out", **budget) if result[:timeout]
+      return isolated_failure("independent checker exited unsuccessfully", **budget) unless result[:status]&.success?
       parsed = JSON.parse(result[:out])
       { valid: parsed["valid"] == true, expected_targets: parsed["expected_targets"],
-        expected_obligations: parsed["expected_obligations"], errors: Array(parsed["errors"]) }
-    rescue JSON::ParserError => error
-      isolated_failure("independent checker returned invalid JSON: #{error.message}")
+        expected_obligations: parsed["expected_obligations"], errors: Array(parsed["errors"]), **budget }
+    rescue JSON::ParserError
+      isolated_failure("independent checker returned invalid JSON", **(budget || {}))
     rescue StandardError => error
-      isolated_failure("independent checker failed: #{error.class}: #{error.message}")
+      isolated_failure("independent checker failed: #{error.class}", **(budget || {}))
     end
 
     def stringify(value)
@@ -44,8 +62,21 @@ module RubyVow
       end
     end
 
-    def isolated_failure(message)
-      { valid: false, expected_targets: [], expected_obligations: [], errors: ["ISOLATED_CHECKER_FAILURE:#{message}"] }
+    def configured_lean_timeout
+      raw = ENV["RUBYVOW_LEAN_TIMEOUT_SECONDS"]
+      return nil if raw.nil? || raw.empty?
+      seconds = Integer(raw, 10)
+      seconds.between?(90, 600) ? seconds : :invalid
+    rescue ArgumentError, TypeError
+      :invalid
+    end
+
+    def isolated_failure(message, timeout_budget_seconds: nil, lean_timeout_seconds: nil, timeout_source: nil)
+      result = { valid: false, expected_targets: [], expected_obligations: [], errors: ["ISOLATED_CHECKER_FAILURE:#{message}"] }
+      result[:timeout_budget_seconds] = timeout_budget_seconds if timeout_budget_seconds
+      result[:lean_timeout_seconds] = lean_timeout_seconds if lean_timeout_seconds
+      result[:timeout_source] = timeout_source if timeout_source
+      result
     end
 
     # This intentionally uses Prism's tree directly. It does not consume the
@@ -158,6 +189,8 @@ module RubyVow
     end
 
     def verify(path, report)
+      lean_timeout = configured_lean_timeout
+      raise ArgumentError, "invalid Lean timeout configuration" if lean_timeout == :invalid
       expected = expected_from_source(path)
       errors = []
       expected_ids = expected[:obligations].map { |o| o["id"] }
@@ -217,7 +250,7 @@ module RubyVow
               errors << "PROOF_CLAIM_MISMATCH:#{want['id']}"
               next
             end
-            proof_check = Verification::Lean.new.check(evidence["lean_source"])
+            proof_check = Verification::Lean.new.check(evidence["lean_source"], timeout_seconds: lean_timeout || 90)
             errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless proof_check[:valid]
             errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}" if strict_schema3 && o["axioms"] != proof_check[:used_axioms]
           rescue StandardError
