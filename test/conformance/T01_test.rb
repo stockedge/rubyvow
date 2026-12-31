@@ -21,11 +21,14 @@ class RubyVowT01PassThroughTest < Minitest::Test
       baseline = run_fixture(source_path, baseline_path, with_gem: false)
       loaded = run_fixture(source_path, loaded_path, with_gem: true)
       assert_equal before_digest, Digest::SHA256.file(source_path).hexdigest, 'gem loading must not edit user source'
+      assert_equal source, File.binread(source_path), 'the exact source bytes must remain unchanged'
       assert_equal baseline.fetch(:stdout), loaded.fetch(:stdout), 'stdout and caught exception must match'
       assert_equal baseline.fetch(:stderr), loaded.fetch(:stderr)
       assert_equal baseline.fetch(:status), loaded.fetch(:status)
       assert_equal File.binread(baseline_path), File.binread(loaded_path), 'observed side effects must match'
       assert_equal 0, baseline.fetch(:status).exitstatus
+      assert_equal "7:needs:8:2:RuntimeError\n", baseline.fetch(:stdout), 'ordinary needs method call and rescued exception remain observable'
+      assert_equal "7:needs:8:64", File.binread(baseline_path), 'ordinary needs call has the expected side effect'
     end
   end
 
