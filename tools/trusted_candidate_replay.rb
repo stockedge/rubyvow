@@ -6,6 +6,7 @@ require "pathname"
 require_relative "../lib/rubyvow/core"
 require_relative "../lib/rubyvow/evidence_checker"
 require_relative "../lib/rubyvow/soundness/protected_receipt"
+require_relative "../lib/rubyvow/soundness/protected_source_baseline"
 
 # Candidate source is parsed as data. Core regenerates proof text in the
 # trusted checkout; the receipt states exactly which replay stages completed.
@@ -14,13 +15,25 @@ module RubyVowTrustedCandidateReplay
 
   MAX_SOURCE_BYTES = 2 * 1024 * 1024
 
-  def replay(candidate_root:, source_relative_path:, trusted_commit:, candidate_commit:, candidate_inventory_digest:, expected_source_digest:)
+  def replay(candidate_root:, trusted_root:, source_relative_path:, trusted_commit:, candidate_commit:,
+             trusted_inventory:, trusted_inventory_digest:, candidate_inventory:, candidate_inventory_digest:,
+             expected_source_digest:)
     root = File.realpath(candidate_root)
+    protected_baseline = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+      trusted_root: trusted_root, candidate_root: root, trusted_commit: trusted_commit,
+      candidate_commit: candidate_commit, trusted_inventory: trusted_inventory,
+      trusted_inventory_digest: trusted_inventory_digest, candidate_inventory: candidate_inventory,
+      candidate_inventory_digest: candidate_inventory_digest)
+    unless protected_baseline.fetch("valid")
+      return failed("PROTECTED_BASELINE_MISMATCH", "REJECTED", source_relative_path, nil,
+        trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
+        protected_baseline.fetch("errors").join(","), protected_baseline)
+    end
     source_path = resolve_candidate_source(root, source_relative_path)
     before_digest = Digest::SHA256.file(source_path).hexdigest
     unless expected_source_digest && before_digest == expected_source_digest
       return failed("CANDIDATE_INVENTORY_SOURCE_MISMATCH", "REJECTED", source_relative_path, before_digest,
-        trusted_commit, candidate_commit, candidate_inventory_digest)
+        trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil, nil, protected_baseline)
     end
     report = RubyVow::EvidenceChecker.stringify(RubyVow::Core.check(source_path,
       replay_candidate: true, candidate_root: root))
@@ -28,14 +41,15 @@ module RubyVowTrustedCandidateReplay
         report.dig("candidate_replay", "valid") == true
       return failed("TRUSTED_REGENERATION_NOT_PROVED", "UNKNOWN", source_relative_path, before_digest,
         trusted_commit, candidate_commit, candidate_inventory_digest, report, nil,
-        report.dig("candidate_replay", "errors", 0).to_s.empty? ? report["status"].to_s : report.dig("candidate_replay", "errors", 0).to_s)
+        report.dig("candidate_replay", "errors", 0).to_s.empty? ? report["status"].to_s : report.dig("candidate_replay", "errors", 0).to_s,
+        protected_baseline)
     end
     manifest = generated_release_manifest(report)
     return failed("SOURCE_CHANGED_DURING_REPLAY", "REJECTED", source_relative_path, before_digest,
-      trusted_commit, candidate_commit, candidate_inventory_digest, report) unless Digest::SHA256.file(source_path).hexdigest == before_digest
+      trusted_commit, candidate_commit, candidate_inventory_digest, report, nil, nil, protected_baseline) unless Digest::SHA256.file(source_path).hexdigest == before_digest
 
     receipt(report, manifest, source_relative_path, before_digest, trusted_commit,
-      candidate_commit, candidate_inventory_digest)
+      candidate_commit, candidate_inventory_digest, protected_baseline)
   rescue Errno::ENOENT, ArgumentError => error
     failed("CANDIDATE_SOURCE_INVALID", "REJECTED", source_relative_path, nil, trusted_commit,
       candidate_commit, candidate_inventory_digest, nil, nil, error.class.name)
@@ -81,7 +95,8 @@ module RubyVowTrustedCandidateReplay
       "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES }
   end
 
-  def receipt(report, manifest, relative_path, source_digest, trusted_commit, candidate_commit, inventory_digest)
+  def receipt(report, manifest, relative_path, source_digest, trusted_commit, candidate_commit, inventory_digest,
+              protected_baseline = nil)
     input_manifest = [{ "path" => relative_path.to_s.tr("\\", "/"), "digest" => source_digest }]
     proof_ref = report.fetch("proof_ref")
     translation_status = report.dig("translation_certificate_replay", "status") || "NOT_REPLAYED"
@@ -89,7 +104,10 @@ module RubyVowTrustedCandidateReplay
     replay_digest = Digest::SHA256.hexdigest(JSON.generate({
       "source_digest" => source_digest, "checker_digest" => RubyVow::Core.checker_digest,
       "proof_ref" => proof_ref, "translation_status" => translation_status,
-      "generated_artifacts" => manifest.fetch("generated_artifacts")
+      "generated_artifacts" => manifest.fetch("generated_artifacts"),
+      "candidate_commit" => candidate_commit, "candidate_inventory_digest" => inventory_digest,
+      "protected_baseline_digest" => protected_baseline && protected_baseline["baseline_digest"],
+      "scope_policy_sha256" => protected_baseline && protected_baseline["scope_policy_sha256"]
     }))
     {
       "schema" => 3,
@@ -107,17 +125,18 @@ module RubyVowTrustedCandidateReplay
           "artifact_digest" => item.fetch("artifact_digest") }
       },
       "source_manifest_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(input_manifest)),
+      "protected_baseline" => protected_baseline,
       "trusted_checkout" => trusted_commit, "candidate_checkout" => candidate_commit,
       "candidate_inventory_digest" => inventory_digest, "candidate_replay_digest" => replay_digest,
       "generated_artifacts" => manifest.fetch("generated_artifacts"),
       "candidate_proof_replay" => true, "promotion_eligible" => false, "release_promotion" => false,
-      "scope" => (full_replay ? "one candidate .rbv source; target completeness and external approval not established" : "one candidate .rbv source; trusted IR proof replay completed; translation certificate replay incomplete; target completeness and external approval not established"),
+      "scope" => (full_replay ? "one candidate .rbv source; trusted pre-change target, contract, call-edge, and exit inventory preserved; full candidate target proof coverage and external approval not established" : "one candidate .rbv source; trusted IR proof replay completed; translation certificate replay incomplete; pre-change scope preserved; full candidate target proof coverage and external approval not established"),
       "status" => (full_replay ? "CANDIDATE_REPLAYED" : "CONDITIONAL"), "complete" => full_replay
     }
   end
 
   def failed(reason, status, source_path, source_digest, trusted_commit, candidate_commit,
-      inventory_digest, report = nil, replay = nil, detail = nil)
+      inventory_digest, report = nil, replay = nil, detail = nil, protected_baseline = nil)
     {
       "schema" => 3,
       "run_id" => Digest::SHA256.hexdigest([trusted_commit, candidate_commit, source_path, source_digest, reason].join("\0"))[0, 24],
@@ -130,6 +149,7 @@ module RubyVowTrustedCandidateReplay
       "reason_codes" => [reason], "error_class" => detail, "candidate_replay_digest" => replay && replay[:replay_digest],
       "trusted_checkout" => trusted_commit, "candidate_checkout" => candidate_commit,
       "candidate_inventory_digest" => inventory_digest, "candidate_proof_replay" => false,
+      "protected_baseline" => protected_baseline,
       "promotion_eligible" => false, "release_promotion" => false,
       "scope" => "candidate-only; no release approval", "status" => status, "complete" => false
     }

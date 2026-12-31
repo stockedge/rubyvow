@@ -124,6 +124,10 @@ class TrustedCheckerJobTest < Minitest::Test
       'mutation_ids' => RubyVow::Soundness::MutationCorpus::IDS,
       'required_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
       'observed_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
+      'mutation_groups' => {
+        'target_code' => { 'required_count' => 2, 'observed_count' => 2, 'complete' => true },
+        'checker' => { 'required_count' => 10, 'observed_count' => 10, 'complete' => true }
+      },
       'missing_ids' => [], 'unexpected_ids' => [], 'duplicate_ids' => false,
       'reason_mismatches' => [], 'case_checks' => RubyVow::Soundness::MutationCorpus::IDS,
       'general_soundness' => { 'status' => 'KERNEL_REPLAYED' } }

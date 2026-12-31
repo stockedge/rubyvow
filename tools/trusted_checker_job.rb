@@ -58,9 +58,10 @@ module RubyVowTrustedCheckerJob
     require 'rubyvow/dependency_closure'
     candidate_gate = options[:evidence] ? check_candidate_evidence(options, candidate_root) : nil
     candidate_replay = options[:replay_source] && RubyVowTrustedCandidateReplay.replay(
-      candidate_root: candidate_root, source_relative_path: options[:replay_source],
+      candidate_root: candidate_root, trusted_root: trusted_root, source_relative_path: options[:replay_source],
       trusted_commit: checkout_revision(trusted_root), candidate_commit: checkout_revision(candidate_root),
-      candidate_inventory_digest: canonical_inventory_digest(inventory),
+      trusted_inventory: trusted_inventory.fetch('files'), trusted_inventory_digest: trusted_inventory.fetch('sha256'),
+      candidate_inventory: inventory, candidate_inventory_digest: canonical_inventory_digest(inventory),
       expected_source_digest: inventory.find { |item| item.fetch('path') == options[:replay_source].tr('\\', '/') }&.fetch('sha256'))
     mutation_summary = nil
     tests = options[:suites].map do |suite|
@@ -355,6 +356,12 @@ module RubyVowTrustedCheckerJob
       summary['unexpected_ids'] == [] && summary['duplicate_ids'] == false &&
       summary['reason_mismatches'] == [] && summary['case_checks'].is_a?(Array) &&
       summary['case_checks'].length == ids.length && summary['general_soundness_theorem_replayed'] == true &&
+      summary.dig('mutation_groups', 'target_code', 'required_count') == 2 &&
+      summary.dig('mutation_groups', 'target_code', 'observed_count') == 2 &&
+      summary.dig('mutation_groups', 'target_code', 'complete') == true &&
+      summary.dig('mutation_groups', 'checker', 'required_count') == 10 &&
+      summary.dig('mutation_groups', 'checker', 'observed_count') == 10 &&
+      summary.dig('mutation_groups', 'checker', 'complete') == true &&
       summary.dig('general_soundness', 'status') == 'KERNEL_REPLAYED' &&
       summary['protected_replay_complete'] == false
   rescue StandardError

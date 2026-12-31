@@ -169,6 +169,14 @@ class ProtectedT54ReceiptTest < Minitest::Test
     result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
       expected: expected_for(envelope, payload))
     assert_equal 'RECOVERY_CHECK_MISSING', result.fetch('reason_codes').first
+
+    groups = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
+    groups.dig('mutation_groups', 'target_code')['observed_count'] = 0
+    payload = @payload.merge('mutation_summary' => groups)
+    envelope = signed_envelope(payload)
+    result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
+      expected: expected_for(envelope, payload))
+    assert_equal 'MUTATION_SUMMARY_INVALID', result.fetch('reason_codes').first
   end
 
   def test_duplicate_json_keys_and_missing_external_pins_fail_closed

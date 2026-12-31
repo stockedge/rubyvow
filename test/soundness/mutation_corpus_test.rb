@@ -471,6 +471,9 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal 11, summary.fetch("missing_ids").length
     assert_equal false, summary.fetch("protected_replay_complete")
     assert_equal false, summary.fetch("general_soundness_theorem_replayed")
+    assert_equal %w[target_code checker], summary.fetch("mutation_groups").keys
+    assert_equal 2, summary.dig("mutation_groups", "target_code", "required_count")
+    assert_equal 10, summary.dig("mutation_groups", "checker", "required_count")
 
     fabricated = RubyVow::Soundness::MutationCorpus::IDS.map do |id|
       RubyVow::Soundness::MutationCorpus.evidence(id, observed: "unknown", fired: true,
@@ -483,6 +486,12 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert forged_summary.fetch("reason_mismatches").all? do |item|
       !item.fetch("missing_reason_codes").empty? || !item.fetch("missing_statuses").empty? || !item.fetch("missing_controls").empty?
     end
+    fabricated.each { |item| item["category"] = "checker" }
+    misclassified = RubyVow::Soundness::MutationCorpus.summarize(fabricated)
+    assert_equal "INCOMPLETE", misclassified.fetch("status")
+    assert_equal %w[F01 F05], misclassified.fetch("mutation_groups").fetch("target_code").fetch("required_ids")
+    assert_equal false, misclassified.fetch("mutation_groups").fetch("target_code").fetch("complete")
+    assert_equal %w[F01 F05], misclassified.fetch("reason_mismatches").map { |item| item.fetch("id") } & %w[F01 F05]
     unexpected = fabricated + [fabricated.first.merge("id" => "F99")]
     assert_includes RubyVow::Soundness::MutationCorpus.summarize(unexpected).fetch("unexpected_ids"), "F99"
   end

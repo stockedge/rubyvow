@@ -10,21 +10,26 @@ class TrustedCandidateReplayTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
 
   def test_candidate_source_is_regenerated_and_replayed_without_execution_or_promotion
-    Dir.mktmpdir("rubyvow-candidate-replay") do |candidate|
+    Dir.mktmpdir("rubyvow-candidate-replay") do |workspace|
+      candidate = File.join(workspace, "candidate")
+      trusted = File.join(workspace, "trusted")
+      FileUtils.mkdir_p([candidate, trusted])
       source = File.join(candidate, "withdraw.rbv")
       marker = File.join(candidate, "candidate-code-ran")
       original = File.read(File.join(ROOT, "examples", "verified_withdraw.rbv"))
       File.write(source, original)
+      File.write(File.join(trusted, "withdraw.rbv"), original)
       File.write(File.join(candidate, "candidate_payload.rb"), "File.write(#{marker.inspect}, 'ran')\n")
-      inventory = Dir.children(candidate).sort.map do |name|
-        path = File.join(candidate, name)
-        { "path" => name, "bytes" => File.size(path), "sha256" => Digest::SHA256.file(path).hexdigest }
-      end
-      inventory_digest = Digest::SHA256.hexdigest(JSON.generate(inventory))
+      candidate_inventory = inventory_for(candidate)
+      trusted_inventory = inventory_for(trusted)
+      inventory_digest = inventory_digest_for(candidate_inventory)
 
       receipt = RubyVowTrustedCandidateReplay.replay(candidate_root: candidate,
+        trusted_root: trusted,
         source_relative_path: "withdraw.rbv", trusted_commit: "a" * 40,
-        candidate_commit: "b" * 40, candidate_inventory_digest: inventory_digest,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest,
         expected_source_digest: Digest::SHA256.file(source).hexdigest)
 
       assert_equal "CANDIDATE_REPLAYED", receipt.fetch("status"), receipt.inspect
@@ -39,6 +44,9 @@ class TrustedCandidateReplayTest < Minitest::Test
       assert_equal "a" * 40, receipt.fetch("trusted_checkout")
       assert_equal "b" * 40, receipt.fetch("candidate_checkout")
       assert_equal inventory_digest, receipt.fetch("candidate_inventory_digest")
+      assert receipt.fetch("protected_baseline").fetch("valid")
+      assert_equal [], receipt.dig("protected_baseline", "approved_exclusions")
+      assert_match(/\A[0-9a-f]{64}\z/, receipt.dig("protected_baseline", "baseline_digest"))
       assert_match(/\A[0-9a-f]{64}\z/, receipt.fetch("candidate_replay_digest"))
       assert_operator receipt.fetch("proof_ref").length, :>, 0
       assert_equal "withdraw.rbv", receipt.dig("input_manifest", 0, "path")
@@ -49,10 +57,17 @@ class TrustedCandidateReplayTest < Minitest::Test
 
   def test_unsafe_and_non_rubyvow_paths_are_rejected_before_replay
     Dir.mktmpdir("rubyvow-candidate-replay") do |candidate|
+      trusted = File.join(candidate, "trusted")
+      FileUtils.mkdir_p(trusted)
       File.write(File.join(candidate, "ordinary.rb"), "File.write('candidate-ran', 'yes')\n")
       File.write(File.join(candidate, "changed.rbv"), "module Candidate; end\n")
-      base = { candidate_root: candidate, trusted_commit: "a" * 40,
-        candidate_commit: "b" * 40, candidate_inventory_digest: "c" * 64,
+      File.write(File.join(trusted, "changed.rbv"), "module Candidate; end\n")
+      candidate_inventory = inventory_for(candidate).reject { |item| item.fetch("path").start_with?("trusted/") }
+      trusted_inventory = inventory_for(trusted)
+      base = { candidate_root: candidate, trusted_root: trusted, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory),
         expected_source_digest: Digest::SHA256.file(File.join(candidate, "ordinary.rb")).hexdigest }
       traversal = RubyVowTrustedCandidateReplay.replay(**base, source_relative_path: "../outside.rbv")
       ordinary = RubyVowTrustedCandidateReplay.replay(**base, source_relative_path: "ordinary.rb")
@@ -70,11 +85,19 @@ class TrustedCandidateReplayTest < Minitest::Test
 
   def test_parseable_candidate_code_is_never_executed
     Dir.mktmpdir("rubyvow-candidate-replay") do |candidate|
+      trusted = File.join(candidate, "trusted")
+      FileUtils.mkdir_p(trusted)
       marker = File.join(candidate, "candidate-code-ran")
       File.write(File.join(candidate, "untrusted.rbv"), "File.write(#{marker.inspect}, 'ran')\n")
+      File.write(File.join(trusted, "untrusted.rbv"), "File.write(#{marker.inspect}, 'ran')\n")
+      candidate_inventory = inventory_for(candidate).reject { |item| item.fetch("path").start_with?("trusted/") }
+      trusted_inventory = inventory_for(trusted)
       receipt = RubyVowTrustedCandidateReplay.replay(candidate_root: candidate,
+        trusted_root: trusted,
         source_relative_path: "untrusted.rbv", trusted_commit: "a" * 40,
-        candidate_commit: "b" * 40, candidate_inventory_digest: "c" * 64,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory),
         expected_source_digest: Digest::SHA256.file(File.join(candidate, "untrusted.rbv")).hexdigest)
       refute_equal "CANDIDATE_REPLAYED", receipt.fetch("status")
       refute File.exist?(marker)
@@ -97,5 +120,96 @@ class TrustedCandidateReplayTest < Minitest::Test
     refute receipt.fetch("promotion_eligible")
     refute receipt.fetch("release_promotion")
     assert_includes receipt.fetch("reason_codes"), "TRANSLATION_REPLAY_INCOMPLETE"
+  end
+
+  def test_prechange_scope_rejects_dropped_target_and_candidate_supplied_exclusion
+    Dir.mktmpdir("rubyvow-protected-baseline") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      trusted_source = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            requires value >= 0
+            ensures result >= 0
+            value
+          end
+        end
+      RBV
+      File.write(File.join(trusted, "policy.rbv"), trusted_source)
+      File.write(File.join(candidate, "policy.rbv"), "# rubyvow: 1\nclass ProtectedPolicy; end\n")
+      File.write(File.join(candidate, ".rubyvow-scope.json"), JSON.generate({ "approved_exclusions" => [
+        { "path" => "policy.rbv", "target" => "ProtectedPolicy.allow" }
+      ] }))
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+      refute result.fetch("valid")
+      assert_includes result.fetch("errors"), "BASELINE_TARGET_DROPPED"
+      assert_equal [{ "path" => "policy.rbv", "target" => "ProtectedPolicy.allow" }], result.fetch("missing_targets")
+      assert_equal [], result.fetch("approved_exclusions")
+      refute result.fetch("baseline_digest").nil?
+    end
+  end
+
+  def test_prechange_scope_rejects_dropped_contract_or_exit_and_binds_pins
+    Dir.mktmpdir("rubyvow-protected-baseline") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            requires value >= 0
+            ensures result >= 0
+            if value == 0
+              raise ArgumentError
+            else
+              return value
+            end
+          end
+        end
+      RBV
+      changed = original.sub("ensures result >= 0", "ensures result == value")
+        .sub("raise ArgumentError", "0")
+      File.write(File.join(trusted, "policy.rbv"), original)
+      File.write(File.join(candidate, "policy.rbv"), changed)
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      trusted_digest = inventory_digest_for(trusted_inventory)
+      base = { trusted_root: trusted, candidate_root: candidate,
+        trusted_commit: "a" * 40, candidate_commit: "b" * 40,
+        trusted_inventory: trusted_inventory, trusted_inventory_digest: trusted_digest,
+        candidate_inventory: candidate_inventory, candidate_inventory_digest: inventory_digest_for(candidate_inventory) }
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(**base)
+      refute result.fetch("valid")
+      assert_includes result.fetch("errors"), "BASELINE_CLAUSE_DROPPED"
+      assert_includes result.fetch("errors"), "BASELINE_EXIT_DROPPED"
+      assert_equal trusted_digest, result.fetch("trusted_inventory_sha256")
+
+      bad_pin = RubyVow::Soundness::ProtectedSourceBaseline.compare(**base.merge(trusted_inventory_digest: "f" * 64))
+      refute bad_pin.fetch("valid")
+      assert bad_pin.fetch("errors").any? { |error| error.start_with?("PROTECTED_BASELINE_INVALID:") }
+    end
+  end
+
+  private
+
+  def inventory_for(root)
+    Dir.glob(File.join(root, "**", "*"), File::FNM_DOTMATCH).select { |path| File.file?(path) }.map do |path|
+      relative = path.delete_prefix(root + File::SEPARATOR).tr("\\", "/")
+      { "path" => relative, "bytes" => File.size(path), "sha256" => Digest::SHA256.file(path).hexdigest }
+    end.sort_by { |entry| entry.fetch("path") }
+  end
+
+  def inventory_digest_for(inventory)
+    RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(inventory)
   end
 end

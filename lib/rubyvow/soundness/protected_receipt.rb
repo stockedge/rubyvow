@@ -223,6 +223,7 @@ module RubyVow
         recomputed = MutationCorpus.summarize(records)
         recomputed['status'] == 'FINITE_CONTROLS_TESTED' && recomputed['reason_mismatches'] == [] &&
           recomputed['observed_count'] == ids.length && recomputed['all_mutations_fired'] == true &&
+          summary['mutation_groups'] == recomputed['mutation_groups'] &&
           valid_general_soundness_receipt?(summary['general_soundness'], binding)
       rescue StandardError
         false
