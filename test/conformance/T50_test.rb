@@ -5,6 +5,7 @@ require "tmpdir"
 require "fileutils"
 require_relative "../../lib/rubyvow/evidence_checker"
 require_relative "../../lib/rubyvow/cli"
+require_relative "../../lib/rubyvow/verification/full_k_proof"
 
 class T50IndependentCoverageFaultInjectionTest < Minitest::Test
   SOURCE = <<~RBV.freeze
@@ -78,6 +79,110 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       refute result[:valid]
       assert_includes result[:errors], "TARGET_SET_MISMATCH"
     end
+  end
+
+  def test_module_namespaces_and_exit_kinds_come_from_source_tree
+    source = <<~RBV
+      # rubyvow: 1
+      module Admin
+        class Policy
+          verified def self.allow(value: Integer) -> Integer
+            requires value >= 0
+            ensures result >= 0
+            if value == 0
+              raise ArgumentError
+            else
+              return value
+            end
+          end
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-module") do |directory|
+      path = File.join(directory, "policy.rbv")
+      File.write(path, source)
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      produced = RubyVow::Verification::FullKProof.source_coverage_inventory(File.binread(path))
+      method_targets = expected.fetch(:coverage_inventory).fetch("rows")
+        .select { |row| row.fetch("kind") == "method" }.map { |row| row.fetch("target") }
+      assert_equal ["Admin::Policy.allow"], method_targets
+      assert_equal expected.fetch(:coverage_inventory).fetch("rows"), produced.fetch(:rows)
+      assert_equal expected.fetch(:coverage_inventory).fetch("digest"), produced.fetch(:digest)
+      assert_equal ["Admin::Policy.allow"], expected.fetch(:obligations).map { |item| item.fetch("target") }.uniq
+
+      report = {
+        "schema" => 3, "target" => ["Admin::Policy.allow"], "policy_digest" => expected.fetch(:digest),
+        "expected_keys" => expected.fetch(:obligations).map { |item| item.fetch("id") }, "checked_keys" => [],
+        "obligations" => expected.fetch(:obligations).map do |item|
+          { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}", "status" => "UNKNOWN",
+            "source_digest" => expected.fetch(:digest), "scope" => "ir", "requested_scope" => "ir",
+            "basis" => nil, "axioms" => [], "dependency_ids" => [] }
+        end
+      }
+      assert RubyVow::EvidenceChecker.verify(path, report).fetch(:valid)
+      misqualified = Marshal.load(Marshal.dump(report)).merge("target" => ["Policy.allow"])
+      assert_includes RubyVow::EvidenceChecker.verify(path, misqualified).fetch(:errors), "TARGET_SET_MISMATCH"
+
+      exits = RubyVow::EvidenceChecker.expected_exit_inventory(source)
+      expected_return = "Admin::Policy.allow:return@#{source.index('return value')}"
+      expected_raise = "Admin::Policy.allow:raise@#{source.index('raise ArgumentError')}"
+      assert_includes exits.map { |item| item.fetch("key") }, expected_return
+      assert_includes exits.map { |item| item.fetch("key") }, expected_raise
+      exit_rows = expected.fetch(:coverage_inventory).fetch("rows").select { |row| row.fetch("kind") == "exit" }
+      assert_equal %w[raise return], exit_rows.map { |row| row.fetch("exit_kind") }.sort
+      missing_exit = RubyVow::EvidenceChecker.verify_source_coverage_inventory(
+        source, expected.fetch(:coverage_inventory).fetch("rows") - [exit_rows.find { |row| row.fetch("exit_kind") == "return" }],
+        expected.fetch(:coverage_inventory).fetch("digest"))
+      refute missing_exit.fetch(:valid)
+      assert_includes missing_exit.fetch(:errors), "SOURCE_COVERAGE_MISSING_KEYS"
+      return_offset = source.index("return value")
+      missing_exit_node = RubyVow::EvidenceChecker.verify_source_coverage_inventory(
+        source, expected.fetch(:coverage_inventory).fetch("rows").reject do |row|
+          row.fetch("kind") == "node" && row.dig("position", "offset") == return_offset
+        end, expected.fetch(:coverage_inventory).fetch("digest"))
+      refute missing_exit_node.fetch(:valid)
+      assert_includes missing_exit_node.fetch(:errors), "SOURCE_EXIT_INVENTORY_MISMATCH"
+      missing_return = exits.reject { |item| item.fetch("kind") == "return" }.map { |item| item.fetch("key") }
+      checked = RubyVow::EvidenceChecker.verify_exit_inventory(source, missing_return)
+      refute checked.fetch("valid")
+      assert_includes checked.fetch("reason_codes"), "EXIT_INVENTORY_MISMATCH"
+    end
+  end
+
+  def test_independent_exit_inventory_names_control_transfers_and_nonlocal_calls
+    source = <<~RUBY
+      # rubyvow: 1
+      module Control
+        class Flow
+          verified def self.run(values: Array) -> Integer
+            requires true
+            ensures result >= 0
+            values.each do |value|
+              next if value.nil?
+              break if value == 0
+            end
+            throw :finished
+            exit!('fatal')
+            abort 'fatal'
+          end
+        end
+      end
+    RUBY
+    exits = RubyVow::EvidenceChecker.expected_exit_inventory(source)
+    assert_equal %w[abort break exit! next throw], exits.map { |item| item.fetch("kind") }.sort
+    assert exits.all? { |item| item.fetch("key").start_with?("Control::Flow.run:") }
+    inventory = RubyVow::EvidenceChecker.expected_coverage_inventory(source)
+    coverage_check = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, inventory.fetch("rows"), inventory.fetch("digest"))
+    assert coverage_check.fetch(:valid), "#{coverage_check.fetch(:errors).inspect}: #{coverage_check.fetch(:missing_exit_keys).inspect}"
+    missing = exits.reject { |item| item.fetch("kind") == "break" }.map { |item| item.fetch("key") }
+    checked = RubyVow::EvidenceChecker.verify_exit_inventory(source, missing)
+    refute checked.fetch("valid")
+    assert_includes checked.fetch("missing_keys").first, ":break@"
+    break_offset = exits.find { |item| item.fetch("kind") == "break" }.fetch("offset")
+    missing_node = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source,
+      inventory.fetch("rows").reject { |row| row.fetch("kind") == "node" && row.dig("position", "offset") == break_offset },
+      inventory.fetch("digest"))
+    assert_includes missing_node.fetch(:errors), "SOURCE_EXIT_INVENTORY_MISMATCH"
   end
 
   def test_cli_does_not_promote_partial_coverage_to_proved

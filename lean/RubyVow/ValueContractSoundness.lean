@@ -1,0 +1,196 @@
+import RubyVow.KSemantics
+
+set_option autoImplicit false
+
+namespace RubyVow.Soundness
+
+/-- A small independent value language for postconditions. Its evaluator is
+    defined separately from `evalK`; `compileValueExpr` is the checked bridge. -/
+inductive ValueExpr where
+  | integer : Int → ValueExpr
+  | boolean : Bool → ValueExpr
+  | variable : String → ValueExpr
+  | add : ValueExpr → ValueExpr → ValueExpr
+  | subtract : ValueExpr → ValueExpr → ValueExpr
+  | lessEqual : ValueExpr → ValueExpr → ValueExpr
+  | equal : ValueExpr → ValueExpr → ValueExpr
+  | branch : ValueExpr → ValueExpr → ValueExpr → ValueExpr
+deriving Repr, DecidableEq
+
+def compileValueExpr : ValueExpr → KExpr
+  | .integer value => .integer value
+  | .boolean value => .boolean value
+  | .variable name => .variable name
+  | .add left right => .add (compileValueExpr left) (compileValueExpr right)
+  | .subtract left right => .subtract (compileValueExpr left) (compileValueExpr right)
+  | .lessEqual left right => .lessEqual (compileValueExpr left) (compileValueExpr right)
+  | .equal left right => .equal (compileValueExpr left) (compileValueExpr right)
+  | .branch condition yes no =>
+      .branch (compileValueExpr condition) (compileValueExpr yes) (compileValueExpr no)
+
+def evalValueExpr (environment : Environment) : ValueExpr → Outcome
+  | .integer value => .normal (.integer value)
+  | .boolean value => .normal (.boolean value)
+  | .variable name => match lookup environment name with
+      | some value => .normal value
+      | none => .invalid
+  | .add left right => match evalValueExpr environment left, evalValueExpr environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.integer (a + b))
+      | .raised exception, _ => .raised exception
+      | _, .raised exception => .raised exception
+      | _, _ => .invalid
+  | .subtract left right => match evalValueExpr environment left, evalValueExpr environment right with
+      | .normal (.integer a), .normal (.integer b) => .normal (.integer (a - b))
+      | .raised exception, _ => .raised exception
+      | _, .raised exception => .raised exception
+      | _, _ => .invalid
+  | .lessEqual left right => match evalValueExpr environment left, evalValueExpr environment right with
+      | .normal (.integer a), .normal (.integer b) =>
+          .normal (.boolean (decide (a ≤ b)))
+      | .raised exception, _ => .raised exception
+      | _, .raised exception => .raised exception
+      | _, _ => .invalid
+  | .equal left right => match evalValueExpr environment left, evalValueExpr environment right with
+      | .normal a, .normal b => .normal (.boolean (a == b))
+      | .raised exception, _ => .raised exception
+      | _, .raised exception => .raised exception
+      | _, _ => .invalid
+  | .branch condition yes no => match evalValueExpr environment condition with
+      | .normal value => if rubyTruthy value then evalValueExpr environment yes
+          else evalValueExpr environment no
+      | .raised exception => .raised exception
+      | _ => .invalid
+
+theorem evalK_compileValueExpr_correspond (functions : StaticCall) (environment : Environment)
+    (expression : ValueExpr) :
+    evalK functions environment (compileValueExpr expression) = evalValueExpr environment expression := by
+  induction expression <;> simp [compileValueExpr, evalValueExpr, evalK, lookup, *] <;> rfl
+
+/-- The contract checker accepts a postcondition only when its expected value
+    expression is the independently supplied source expression and the output
+    AST is its checked compilation. -/
+structure ValueAcceptancePolicy where
+  requiredTargets : List String
+  requiresTotal : Bool
+
+structure ValueAcceptanceEvidence (policy : ValueAcceptancePolicy)
+    (source : ValueExpr) (expected : ValueExpr) (body : IRExpr) where
+  targetKeys : List String
+
+def valueAcceptance (policy : ValueAcceptancePolicy) (source : ValueExpr)
+    (expected : ValueExpr) (body : IRExpr)
+    (evidence : ValueAcceptanceEvidence policy source expected body) : Bool :=
+  decide (policy.requiredTargets ≠ [] ∧ policy.requiredTargets.Nodup ∧
+    evidence.targetKeys = policy.requiredTargets ∧ expected = source ∧
+    body = lower (compileValueExpr source))
+
+def valueAdmitted (source : ValueExpr) (environment : Environment) : Prop :=
+  ∃ value, evalValueExpr environment source = .normal value
+
+def valueContractAllows (environment : Environment) (expected : ValueExpr)
+    (outcome : Outcome) : Prop :=
+  ∃ value, outcome = .normal value ∧ evalValueExpr environment expected = .normal value
+
+theorem value_accept_sound
+    (functions : StaticCall) (policy : ValueAcceptancePolicy)
+    (source expected : ValueExpr) (body : IRExpr)
+    (evidence : ValueAcceptanceEvidence policy source expected body)
+    (accepted : valueAcceptance policy source expected body evidence = true) :
+    evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧
+    policy.requiredTargets ≠ [] ∧
+    (∀ environment, valueAdmitted source environment →
+      (observationsK functions (environment) (compileValueExpr source) =
+          observationsIR functions environment body ∧
+       (∀ outcome, outcome ∈ observationsIR functions environment body →
+          valueContractAllows environment expected outcome) ∧
+       (policy.requiresTotal = true → terminates functions environment body))) := by
+  have acceptedConditions := of_decide_eq_true (by simpa [valueAcceptance] using accepted)
+  rcases acceptedConditions with ⟨targetsNonempty, targetsUnique, keysMatch, expectedMatches, bodyMatches⟩
+  subst expected
+  subst body
+  refine ⟨keysMatch, targetsUnique, targetsNonempty, ?_⟩
+  intro environment admitted
+  rcases admitted with ⟨value, sourceNormal⟩
+  have kEval : evalK functions environment (compileValueExpr source) = .normal value := by
+    rw [evalK_compileValueExpr_correspond]
+    exact sourceNormal
+  have irEval : evalIR functions environment (lower (compileValueExpr source)) = .normal value :=
+    (eval_preserved functions environment (compileValueExpr source)).symm.trans kEval
+  refine ⟨k_ir_observations_correspond functions environment (compileValueExpr source), ?_, ?_⟩
+  · intro outcome observed
+    have outcomeIsValue : outcome = .normal value := by
+      calc
+        outcome = evalIR functions environment (lower (compileValueExpr source)) :=
+          List.mem_singleton.mp observed
+        _ = .normal value := irEval
+    subst outcome
+    exact ⟨value, rfl, sourceNormal⟩
+  · intro _
+    exact ⟨.normal value, irEval⟩
+
+def branchExample : ValueExpr :=
+  .branch (.lessEqual (.variable "amount") (.variable "balance"))
+    (.subtract (.variable "balance") (.variable "amount"))
+    (.integer 0)
+
+def branchExamplePolicy : ValueAcceptancePolicy := {
+  requiredTargets := ["Account.withdraw"]
+  requiresTotal := true
+}
+
+def branchExampleEvidence :
+    ValueAcceptanceEvidence branchExamplePolicy branchExample branchExample
+      (lower (compileValueExpr branchExample)) := {
+  targetKeys := ["Account.withdraw"]
+}
+
+theorem branch_example_is_accepted :
+    valueAcceptance branchExamplePolicy branchExample branchExample
+      (lower (compileValueExpr branchExample)) branchExampleEvidence = true := by
+  rfl
+
+theorem branch_example_acceptance_is_sound :
+    (∀ environment, valueAdmitted branchExample environment →
+      ∀ outcome, outcome ∈ observationsIR (fun _ _ => Outcome.invalid) environment
+        (lower (compileValueExpr branchExample)) →
+        valueContractAllows environment branchExample outcome) := by
+  intro environment admitted outcome observed
+  have sound := value_accept_sound (fun _ _ => Outcome.invalid) branchExamplePolicy
+    branchExample branchExample (lower (compileValueExpr branchExample)) branchExampleEvidence
+    branch_example_is_accepted
+  exact (sound.2.2.2 environment admitted).2.1 outcome observed
+
+def wrongBranchExpected : ValueExpr :=
+  .branch (.lessEqual (.variable "amount") (.variable "balance"))
+    (.add (.variable "balance") (.variable "amount")) (.integer 0)
+
+def wrongBranchEvidence :
+    ValueAcceptanceEvidence branchExamplePolicy branchExample wrongBranchExpected
+      (lower (compileValueExpr branchExample)) := {
+  targetKeys := ["Account.withdraw"]
+}
+
+theorem wrong_branch_expression_is_rejected :
+    valueAcceptance branchExamplePolicy branchExample
+      wrongBranchExpected (lower (compileValueExpr branchExample)) wrongBranchEvidence = false := by
+  decide
+
+theorem wrong_value_fails_value_contract :
+    ¬ valueContractAllows [("balance", .integer 9), ("amount", .integer 4)] branchExample
+      (.normal (.integer 13)) := by
+  intro allowed
+  rcases allowed with ⟨value, resultMatches, evaluatedExpected⟩
+  have resultValue : value = .integer 13 := by
+    have valueEq : .integer 13 = value := by injection resultMatches
+    exact valueEq.symm
+  subst value
+  simp [branchExample, evalValueExpr, lookup, rubyTruthy] at evaluatedExpected
+
+end RubyVow.Soundness
+
+#print axioms RubyVow.Soundness.evalK_compileValueExpr_correspond
+#print axioms RubyVow.Soundness.value_accept_sound
+#print axioms RubyVow.Soundness.branch_example_is_accepted
+#print axioms RubyVow.Soundness.branch_example_acceptance_is_sound
+#print axioms RubyVow.Soundness.wrong_branch_expression_is_rejected
+#print axioms RubyVow.Soundness.wrong_value_fails_value_contract

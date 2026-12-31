@@ -25,12 +25,19 @@ class AcceptanceSoundnessTest < Minitest::Test
       stdout, stderr, status = Open3.capture3(env, lean, LEAN_FILE, chdir: ROOT)
       output << stdout << stderr
       assert status.success?, output
+
+      value_contract_file = File.join(ROOT, "lean", "RubyVow", "ValueContractSoundness.lean")
+      stdout, stderr, status = Open3.capture3(env, lean, value_contract_file, chdir: ROOT)
+      output << stdout << stderr
+      assert status.success?, output
     end
 
     %w[typed_accept_sound typed_accept_sound_no_extra_axioms
       typed_accept_positive_example_is_accepted typed_accept_positive_example_is_sound
       withdraw_postcondition_from_semantics withdraw_accept_positive withdraw_accept_sound
-      withdraw_rejects_wrong_value_of_right_type].each do |theorem|
+      withdraw_rejects_wrong_value_of_right_type evalK_compileValueExpr_correspond
+      value_accept_sound branch_example_is_accepted branch_example_acceptance_is_sound
+      wrong_branch_expression_is_rejected wrong_value_fails_value_contract].each do |theorem|
       assert_match(/RubyVow\.Soundness\.#{theorem}.*(?:does not depend on any axioms|depends on axioms: \[[^\]]*\])/i,
         output)
     end

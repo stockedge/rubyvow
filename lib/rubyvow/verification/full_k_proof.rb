@@ -106,6 +106,11 @@ module RubyVow
             visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
             return
           end
+          if node.type == :module_node
+            name = node.constant_path.location.slice
+            visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
+            return
+          end
           if node.type == :call_node && %i[verified total].include?(node.name)
             definition = node.arguments&.arguments&.find { |child| child.type == :def_node }
             if definition

@@ -104,6 +104,11 @@ module RubyVow
           child_ns = namespace.empty? ? name : "#{namespace}::#{name}"
           visit.call(node.body, child_ns)
           return
+        elsif node.type == :module_node
+          name = slice(source, node.constant_path.location)
+          child_ns = namespace.empty? ? name : "#{namespace}::#{name}"
+          visit.call(node.body, child_ns)
+          return
         end
         if node.type == :call_node && node.name == :verified || node.type == :call_node && node.name == :total
           def_node = node.arguments&.arguments&.find { |a| a.type == :def_node }
@@ -181,6 +186,10 @@ module RubyVow
         if node.is_a?(Prism::ClassNode)
           class_name = slice(source, node.constant_path.location)
           walk_target.call(node.body, namespace.empty? ? class_name : "#{namespace}::#{class_name}")
+          next
+        elsif node.is_a?(Prism::ModuleNode)
+          module_name = slice(source, node.constant_path.location)
+          walk_target.call(node.body, namespace.empty? ? module_name : "#{namespace}::#{module_name}")
           next
         end
         unless node.is_a?(Prism::CallNode) && %i[verified total].include?(node.name)
@@ -292,7 +301,7 @@ module RubyVow
           row['position'].keys.sort == %w[column line offset] && row['content'].is_a?(String) &&
           row['path'].is_a?(Array) && row['path'].all? { |step| step.is_a?(Hash) && step.keys.sort == %w[branch condition] && %w[true false].include?(step['branch']) && step['condition'].is_a?(String) } &&
           (row['node_tag'].nil? || row['node_tag'].is_a?(String)) &&
-          (row['exit_kind'].nil? || %w[normal return raise].include?(row['exit_kind'])) &&
+          (row['exit_kind'].nil? || %w[normal return raise break next redo retry throw exit exit! abort].include?(row['exit_kind'])) &&
           (row['callee'].nil? || row['callee'].is_a?(String))
       end
       missing = expected_keys - keys
@@ -301,7 +310,21 @@ module RubyVow
       errors << 'SOURCE_COVERAGE_EXTRA_KEYS' unless extra.empty?
       errors << 'SOURCE_COVERAGE_INVENTORY_MISMATCH' unless rows == expected.fetch('rows')
       errors << 'SOURCE_COVERAGE_DIGEST_MISMATCH' unless actual_digest == expected.fetch('digest')
-      { valid: errors.empty?, errors: errors, missing_keys: missing, extra_keys: extra, expected: expected }
+      verified_targets = expected.fetch('rows').select { |row| row['kind'] == 'method' }.map { |row| row['target'] }.uniq
+      expected_exits = expected_exit_inventory(source, targets: verified_targets)
+      node_tags = { 'return' => 'return_node', 'break' => 'break_node', 'next' => 'next_node',
+        'redo' => 'redo_node', 'retry' => 'retry_node', 'raise' => 'call_node',
+        'throw' => 'call_node', 'exit' => 'call_node', 'exit!' => 'call_node', 'abort' => 'call_node' }
+      missing_exits = expected_exits.reject do |exit_item|
+        rows.any? do |row|
+          row['kind'] == 'node' && row['target'] == exit_item['target'] &&
+            row.dig('position', 'offset') == exit_item['offset'] && row['node_tag'] == node_tags[exit_item['kind']]
+        end
+      end
+      errors << 'SOURCE_EXIT_INVENTORY_MISSING' unless actual_rows.is_a?(Array) && !actual_rows.empty?
+      errors << 'SOURCE_EXIT_INVENTORY_MISMATCH' unless missing_exits.empty?
+      { valid: errors.empty?, errors: errors, missing_keys: missing, extra_keys: extra,
+        missing_exit_keys: missing_exits.map { |item| item.fetch('key') }, expected: expected }
     rescue StandardError => error
       { valid: false, errors: ["SOURCE_COVERAGE_REPLAY_FAILED:#{error.class}"], missing_keys: [], extra_keys: [] }
     end
@@ -311,17 +334,24 @@ module RubyVow
     # raise from a producer view cannot silently shrink the obligation set.
     # This inventory is intentionally not used to claim method correctness:
     # unsupported control-flow shapes remain outside the current proof gate.
-    def expected_exit_inventory(source)
+    def expected_exit_inventory(source, targets: nil)
       source = source.dup.force_encoding(Encoding::UTF_8)
       raise "SOURCE_ENCODING" unless source.valid_encoding?
       parsed = Prism.parse(source)
       exits = []
       walk = lambda do |node, target|
         return unless node.respond_to?(:type)
-        if %i[return_node].include?(node.type)
-          exits << { "key" => "#{target}:return@#{node.location.start_offset}", "kind" => "return" }
-        elsif node.type == :call_node && node.name == :raise
-          exits << { "key" => "#{target}:raise@#{node.location.start_offset}", "kind" => "raise" }
+        node_exit_kind = {
+          return_node: "return", break_node: "break", next_node: "next",
+          redo_node: "redo", retry_node: "retry"
+        }[node.type]
+        if node_exit_kind
+          exits << { "key" => "#{target}:#{node_exit_kind}@#{node.location.start_offset}", "kind" => node_exit_kind,
+            "target" => target, "offset" => node.location.start_offset }
+        elsif node.type == :call_node && %i[raise fail throw exit exit! abort].include?(node.name)
+          kind = %i[raise fail].include?(node.name) ? "raise" : node.name.to_s
+          exits << { "key" => "#{target}:#{kind}@#{node.location.start_offset}", "kind" => kind,
+            "target" => target, "offset" => node.location.start_offset }
         end
         node.compact_child_nodes.each { |child| walk.call(child, target) } if node.respond_to?(:compact_child_nodes)
       end
@@ -330,9 +360,12 @@ module RubyVow
         if node.type == :class_node
           name = slice(source, node.constant_path.location)
           visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
+        elsif node.type == :module_node
+          name = slice(source, node.constant_path.location)
+          visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
         elsif %i[def_node].include?(node.type)
-          target = [namespace, "#", node.name].join
-          walk.call(node.body, target)
+          target = [namespace, node.receiver ? "." : "#", node.name].join
+          walk.call(node.body, target) if targets.nil? || targets.include?(target)
         else
           node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
         end
