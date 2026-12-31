@@ -314,6 +314,38 @@ class PrismBridgeTest < Minitest::Test
     assert_equal "K_COVERAGE_CERTIFICATE_MISMATCH", mutated.dig(:errors, 0, :code)
   end
 
+  def test_bridge_uses_default_or_bounded_explicit_lean_timeout_without_trusting_report_fields
+    target = { class_name: 'Account', method_name: 'add', singleton: true, parameters: ['n'] }
+    rows = Bridge.normalize_rows(ROWS)
+    coverage = Bridge.coverage_certificate_for(source_ruby: SOURCE, emitted_ruby: SOURCE,
+      target: target, rows: rows)
+    raw = {
+      source_ruby: SOURCE, emitted_ruby: SOURCE, emitted_target: target,
+      translation_node_certificate: ROWS, coverage_certificate: coverage,
+      source_k_tree: SOURCE_ADD, reparsed_ir_tree: IR_ADD
+    }
+
+    lean_class = RubyVow::Verification::Lean
+    original_check = lean_class.instance_method(:check)
+    observed = []
+    lean_class.define_method(:check) do |_source, timeout_seconds: 90|
+      observed << timeout_seconds
+      { valid: true, output: 'stubbed Lean kernel result', used_axioms: [] }
+    end
+    begin
+      default = Bridge.check_artifacts(**raw)
+      assert_equal 'KERNEL_CHECKED', default.fetch(:status), default.inspect
+      explicit = Bridge.check_artifacts(**raw, timeout_seconds: 480)
+      assert_equal 'KERNEL_CHECKED', explicit.fetch(:status), explicit.inspect
+      invalid = Bridge.check_artifacts(**raw, timeout_seconds: 601)
+      assert_equal 'REJECTED', invalid.fetch(:status)
+      assert_equal 'LEAN_TIMEOUT_INVALID', invalid.dig(:errors, 0, :code)
+      assert_equal [90, 480], observed
+    ensure
+      lean_class.define_method(:check, original_check)
+    end
+  end
+
   def test_source_rubyv_contract_metadata_is_bound_to_coverage_certificate
     source_rubyv = <<~RBV
       # rubyvow: 1

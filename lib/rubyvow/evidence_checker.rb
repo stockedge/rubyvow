@@ -12,8 +12,13 @@ module RubyVow
   module EvidenceChecker
     module_function
 
-    def verify_isolated(path, report, timeout_seconds: nil, require_full_k: false)
-      lean_timeout = configured_lean_timeout
+    def verify_isolated(path, report, timeout_seconds: nil, require_full_k: false, lean_timeout_seconds: nil)
+      lean_timeout = if lean_timeout_seconds.nil?
+                       configured_lean_timeout
+                     else
+                       candidate_timeout = Integer(lean_timeout_seconds)
+                       candidate_timeout.between?(90, 600) ? candidate_timeout : :invalid
+                     end
       return isolated_failure("invalid Lean timeout configuration", timeout_source: "invalid") if lean_timeout == :invalid
       explicit_outer_timeout = !timeout_seconds.nil?
       outer_timeout = if explicit_outer_timeout

@@ -670,6 +670,18 @@ class T35KCorrespondenceTest < Minitest::Test
       assert_equal '+', node_rows.first['payload']
       assert_equal 'SOURCE_DERIVED_UNREPLAYED', correspondence.dig(:evidence, :translation_node_certificate_status)
       assert_equal Digest::SHA256.hexdigest(JSON.generate(node_rows)), correspondence.dig(:evidence, :translation_node_certificate_digest)
+      coverage = correspondence.dig(:evidence, :translation_coverage_certificate)
+      assert_equal node_rows, coverage.fetch('rows')
+      assert_equal node_rows.length, coverage.fetch('k_node_count')
+      assert_equal coverage.fetch('emitted_rows').length, coverage.fetch('emitted_semantic_node_count')
+      assert_match(/\A[0-9a-f]{64}\z/, coverage.fetch('source_rows_digest'))
+      assert_match(/\A[0-9a-f]{64}\z/, coverage.fetch('emitted_rows_digest'))
+      assert_equal coverage.fetch('source_prism_inventory').length, coverage.fetch('source_prism_node_count')
+      assert_equal coverage.fetch('emitted_prism_inventory').length, coverage.fetch('emitted_prism_node_count')
+      assert_match(/\A[0-9a-f]{64}\z/, coverage.fetch('source_prism_inventory_digest'))
+      assert_match(/\A[0-9a-f]{64}\z/, coverage.fetch('emitted_prism_inventory_digest'))
+      refute_equal coverage.fetch('source_prism_inventory'), coverage.fetch('emitted_prism_inventory'),
+        'source and erased artifact must each keep their own exact syntax denominator'
       assert_match(/class Rule\s+def self\.apply\(x\)/, correspondence.dig(:evidence, :emitted_ruby))
       assert_includes correspondence.dig(:evidence, :translation_source_ruby), 'record = x + 1'
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_body_digest))

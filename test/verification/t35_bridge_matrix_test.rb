@@ -112,7 +112,8 @@ class T35BridgeMatrixTest < Minitest::Test
       emitted_target: evidence.fetch(:emitted_target), translation_node_certificate: evidence.fetch(:translation_node_certificate),
       coverage_certificate: evidence.fetch(:translation_coverage_certificate), source_rubyv: evidence[:source_rubyv],
       source_k_tree: evidence.fetch(:source_k_tree), reparsed_ir_tree: evidence.fetch(:reparsed_ir_tree),
-      record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+      record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types,
+      timeout_seconds: RubyVow::DependencyClosure.trusted_lean_timeout(nil))
   end
 
   def replace_method_body(ruby, old, replacement)

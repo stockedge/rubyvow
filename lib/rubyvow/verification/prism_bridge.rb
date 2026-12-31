@@ -29,6 +29,12 @@ module RubyVow
       module_function
 
       def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, coverage_certificate: nil, source_rubyv: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
+        begin
+          timeout_seconds = Integer(timeout_seconds || 90)
+        rescue ArgumentError, TypeError
+          return rejected('LEAN_TIMEOUT_INVALID', 'bridge Lean timeout must be an integer between 1 and 600 seconds')
+        end
+        return rejected('LEAN_TIMEOUT_INVALID', 'bridge Lean timeout must be between 1 and 600 seconds') unless timeout_seconds.between?(1, 600)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
@@ -81,8 +87,10 @@ module RubyVow
           record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
         derived_source_rows = rows_for_view(source_view)
         derived_output_rows = rows_for_view(output_view)
-        raise ArgumentError, 'coverage rows are not the exact selected source and output denominator' unless
-          rows == derived_source_rows && rows == derived_output_rows
+        raise ArgumentError, 'coverage rows are not the exact selected source denominator' unless
+          rows == derived_source_rows
+        source_prism_rows = prism_inventory(source_tree[0], source_ruby.to_s)
+        emitted_prism_rows = prism_inventory(output_tree[0], emitted_ruby.to_s)
         source_contract = source_rubyv && contract_metadata_from_rubyv(source_rubyv, target,
           record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
         metadata = {
@@ -98,16 +106,22 @@ module RubyVow
           'source_parameters' => source_tree[1], 'emitted_parameters' => output_tree[1],
           'source_prism_node_count' => prism_node_count(source_tree[0]),
           'emitted_prism_node_count' => prism_node_count(output_tree[0]),
+          'source_prism_inventory_digest' => Digest::SHA256.hexdigest(canonical_json(source_prism_rows)),
+          'emitted_prism_inventory_digest' => Digest::SHA256.hexdigest(canonical_json(emitted_prism_rows)),
           'k_node_count' => rows.length, 'emitted_semantic_node_count' => derived_output_rows.length,
           'source_paths_digest' => Digest::SHA256.hexdigest(JSON.generate(rows.map { |row| row['path'] })),
           'emitted_paths_digest' => Digest::SHA256.hexdigest(JSON.generate(derived_output_rows.map { |row| row['path'] })),
+          'source_rows_digest' => Digest::SHA256.hexdigest(canonical_json(rows)),
+          'emitted_rows_digest' => Digest::SHA256.hexdigest(canonical_json(derived_output_rows)),
           'source_exit_inventory' => syntax_exit_inventory(source_tree[0]),
           'emitted_exit_inventory' => syntax_exit_inventory(output_tree[0]),
           'semantic_exit_inventory' => semantic_exit_inventory(source_view),
           'metadata' => metadata,
           'metadata_digest' => Digest::SHA256.hexdigest(canonical_json(metadata)),
           'source_rubyv_digest' => source_rubyv && Digest::SHA256.hexdigest(source_rubyv.to_s.b),
-          'rows' => rows
+          'rows' => rows, 'emitted_rows' => derived_output_rows,
+          'source_prism_inventory' => source_prism_rows,
+          'emitted_prism_inventory' => emitted_prism_rows
         }
       end
 
@@ -751,6 +765,25 @@ module RubyVow
       def prism_node_count(node)
         return 0 unless node&.respond_to?(:child_nodes)
         1 + node.child_nodes.compact.sum { |child| prism_node_count(child) }
+      end
+
+      def prism_inventory(node, source)
+        rows = []
+        visit = lambda do |child, path|
+          return unless child&.respond_to?(:child_nodes)
+          children = child.child_nodes.compact
+          location = child.location
+          rows << {
+            'path' => path,
+            'child_paths' => children.each_index.map { |index| path + [index] },
+            'ast_tag' => child.type.to_s,
+            'position' => { 'start_offset' => location.start_offset, 'end_offset' => location.end_offset },
+            'content' => source.byteslice(location.start_offset...location.end_offset).to_s
+          }
+          children.each_with_index { |nested, index| visit.call(nested, path + [index]) }
+        end
+        visit.call(node, [])
+        rows
       end
 
       def syntax_exit_inventory(node)

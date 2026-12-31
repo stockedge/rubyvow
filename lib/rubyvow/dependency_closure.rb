@@ -90,7 +90,10 @@ module RubyVow
 
     # Candidate replay proves only that the supplied source and proof artifacts
     # agree under the local replay checker. It never grants release authority.
-    def replay_candidate(report:, manifest:, repository_root: File.expand_path('../..', __dir__), candidate_source_root: nil)
+    def replay_candidate(report:, manifest:, repository_root: File.expand_path('../..', __dir__), candidate_source_root: nil,
+                         lean_timeout_seconds: nil)
+      lean_budget = trusted_lean_timeout(lean_timeout_seconds)
+      return unknown('LEAN_TIMEOUT_INVALID', 'trusted local Lean timeout must be 90..600 seconds') if lean_budget == :invalid
       doc = stringify(report)
       lock = stringify(manifest)
       return rejected('DEPENDENCY_INPUT_INVALID', 'report and manifest must be objects') unless doc.is_a?(Hash) && lock.is_a?(Hash)
@@ -106,9 +109,9 @@ module RubyVow
 
       full_k = nil
       if doc.key?('full_k_proof') || doc['status'] == 'PROVED'
-        full_k = RubyVow::Verification::FullKProof.prove(source_paths.first.fetch('path'))
+        full_k = RubyVow::Verification::FullKProof.prove(source_paths.first.fetch('path'), lean_timeout_seconds: lean_budget)
         unless full_k[:status] == 'PROVED' && full_k[:complete] == true && full_k[:promotion_eligible] == false &&
-            canonical_json(full_k) == canonical_json(doc['full_k_proof'])
+            canonical_json(full_k_replay_value(full_k)) == canonical_json(full_k_replay_value(doc['full_k_proof']))
           return candidate_rejected('FULL_K_PROOF_REPLAY_MISMATCH', 'trusted full-K source and contract proof does not exactly match the report')
         end
       end
@@ -119,9 +122,10 @@ module RubyVow
       # replayed Full K object; PROVED release claims are gated above and must
       # reproduce that object before reaching this point.
       source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc,
-        require_full_k: !full_k.nil?)
+        require_full_k: !full_k.nil?, lean_timeout_seconds: lean_budget)
       return candidate_rejected('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
-      translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true, full_k_result: full_k)
+      translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true,
+        full_k_result: full_k, lean_timeout_seconds: lean_budget)
       return translation_replay if translation_replay && translation_replay[:status] != 'VALID'
       translation_artifacts = validate_translation(doc, lock, require_proved: false)
       return translation_artifacts if translation_artifacts
@@ -335,11 +339,14 @@ module RubyVow
 
     # Regenerate the target mapping and emitted bytes from the current source.
     # Report-supplied booleans and hashes alone cannot establish correspondence.
-    def replay_translation(source_path, doc, verify_bridge: false, full_k_result: nil)
+    def replay_translation(source_path, doc, verify_bridge: false, full_k_result: nil, lean_timeout_seconds: nil)
+      lean_budget = trusted_lean_timeout(lean_timeout_seconds)
+      return unknown('LEAN_TIMEOUT_INVALID', 'trusted local Lean timeout must be 90..600 seconds') if lean_budget == :invalid
       doc = stringify(doc)
       source = File.binread(source_path)
       expected = Array(doc['target']).map do |target|
-        translated = Verification::KCorrespondence.new.check_frontend(source, target: target, path: source_path)
+        translated = Verification::KCorrespondence.new.check_frontend(source, target: target, path: source_path,
+          lean_timeout_seconds: lean_budget)
         obligations = Array(translated[:obligations]).map { |item| stringify(item) }
         if obligations.empty?
           { 'target' => target, 'status' => Array(translated[:reason_codes]).include?('K_UNSUPPORTED') ? 'OUTSIDE_K' : 'UNKNOWN',
@@ -364,13 +371,13 @@ module RubyVow
       end
       actual = stable_translation_value(stringify(doc['translation_checks']))
       regenerated = stable_translation_value(expected)
-      unless actual == regenerated
-        fields = translation_mismatch_paths(actual, regenerated)
+      fields = translation_mismatch_paths(actual, regenerated)
+      unless fields.empty?
         return rejected('TRANSLATION_REPLAY_MISMATCH', "reported target translation differs from regenerated source translation at #{fields.join(', ')}")
       end
       return nil unless verify_bridge
 
-      bridge_checks = verify_translation_bridges(expected)
+        bridge_checks = verify_translation_bridges(expected, timeout_seconds: lean_budget)
       unavailable = bridge_checks.reject { |item| item['status'] == 'KERNEL_CHECKED' && item['valid'] == true }
       unless unavailable.empty?
         errors = unavailable.flat_map { |item| Array(item['errors']) }
@@ -384,7 +391,9 @@ module RubyVow
       unknown('TRANSLATION_REPLAY_FAILED', "#{error.class}: #{error.message}")
     end
 
-    def verify_translation_bridges(checks)
+    def verify_translation_bridges(checks, timeout_seconds: nil)
+      lean_budget = trusted_lean_timeout(timeout_seconds)
+      return [bridge_unavailable(nil, 'LEAN_TIMEOUT_INVALID', 'trusted local Lean timeout must be 90..600 seconds')] if lean_budget == :invalid
       unless checks.is_a?(Array) && !checks.empty?
         return [bridge_unavailable(nil, 'K_BRIDGE_COVERAGE_MISSING', 'translation checks must be a nonempty target array')]
       end
@@ -427,6 +436,7 @@ module RubyVow
             record_declarations: evidence['record_declarations'] || {},
             declared_exceptions: evidence['declared_exceptions'] || [],
             parameter_types: evidence['parameter_types'] || {},
+            timeout_seconds: lean_budget,
             source_k_tree: evidence['source_k_tree'], reparsed_ir_tree: evidence['reparsed_ir_tree'])
           raise TypeError, 'PrismBridge returned a non-object result' unless result.is_a?(Hash)
         rescue StandardError => error
@@ -439,6 +449,18 @@ module RubyVow
           'emitted_ruby_digest' => evidence['emitted_ruby_digest'],
           'errors' => stringify(result[:errors] || result['errors'] || []) }
       end
+    end
+
+    # Only a local setting or an explicit trusted caller argument controls the
+    # Lean budget. Report and certificate fields are deliberately ignored.
+    def trusted_lean_timeout(explicit)
+      require_relative 'evidence_checker' unless defined?(RubyVow::EvidenceChecker)
+      value = explicit.nil? ? EvidenceChecker.configured_lean_timeout : Integer(explicit)
+      return :invalid if value == :invalid
+      return 90 if value.nil?
+      value.between?(90, 600) ? value : :invalid
+    rescue ArgumentError, TypeError
+      :invalid
     end
 
     def bridge_unavailable(target, code, message)
@@ -460,23 +482,38 @@ module RubyVow
       end
     end
 
-    def translation_mismatch_paths(actual, regenerated, prefix = '')
-      return [] if actual == regenerated
+    def translation_mismatch_paths(actual, regenerated, prefix = '', structural_path: [])
+      return [] if actual.eql?(regenerated)
       if actual.is_a?(Hash) && regenerated.is_a?(Hash)
-        keys = (actual.keys | regenerated.keys).sort
+        # These values describe local replay execution, not the translation
+        # artifact. Producer env/explicit timeout choices do not affect exact
+        # source and emitted-byte correspondence.
+        execution_metadata = %w[lean_timeout_seconds lean_timeout_source]
+        evidence_hash = translation_evidence_path?(structural_path)
+        keys = (actual.keys | regenerated.keys).reject do |key|
+          evidence_hash && execution_metadata.include?(key.to_s)
+        end.sort
         return keys.flat_map do |key|
+          next [prefix.empty? ? key.to_s : "#{prefix}.#{key}"] if actual.key?(key) != regenerated.key?(key)
           left = actual[key]
           right = regenerated[key]
-          translation_mismatch_paths(left, right, prefix.empty? ? key : "#{prefix}.#{key}")
+          translation_mismatch_paths(left, right, prefix.empty? ? key.to_s : "#{prefix}.#{key}",
+            structural_path: structural_path + [key])
         end.first(24)
       end
       if actual.is_a?(Array) && regenerated.is_a?(Array)
         return ["#{prefix}.length"] if actual.length != regenerated.length
         return actual.each_index.flat_map do |index|
-          translation_mismatch_paths(actual[index], regenerated[index], "#{prefix}[#{index}]")
+          translation_mismatch_paths(actual[index], regenerated[index], "#{prefix}[#{index}]",
+            structural_path: structural_path + [index])
         end.first(24)
       end
       [prefix]
+    end
+
+    def translation_evidence_path?(path)
+      path.length == 4 && path[0].is_a?(Integer) && path[1] == 'obligations' &&
+        path[2].is_a?(Integer) && path[3] == 'evidence'
     end
 
     def candidate_report_shape(doc)
@@ -654,6 +691,38 @@ module RubyVow
                    else value
                    end
       JSON.generate(normalized)
+    end
+
+    # In the schema-defined root and method proof_environment objects, seconds
+    # and source record the local replay budget/resolution only. Preserve every
+    # other environment entry and every similarly named key at other paths.
+    def full_k_replay_value(value)
+      clone = deep_copy_for_replay(value)
+      return clone unless clone.is_a?(Hash)
+
+      strip_local_proof_budget = lambda do |environment|
+        if environment.is_a?(Hash)
+          environment.delete('seconds')
+          environment.delete(:seconds)
+          environment.delete('source')
+          environment.delete(:source)
+        end
+      end
+      strip_local_proof_budget.call(clone['proof_environment'] || clone[:proof_environment])
+      methods = clone['methods'] || clone[:methods]
+      Array(methods).each do |method|
+        next unless method.is_a?(Hash)
+        strip_local_proof_budget.call(method['proof_environment'] || method[:proof_environment])
+      end
+      clone
+    end
+
+    def deep_copy_for_replay(value)
+      case value
+      when Hash then value.to_h { |key, item| [key, deep_copy_for_replay(item)] }
+      when Array then value.map { |item| deep_copy_for_replay(item) }
+      else value
+      end
     end
 
     def canonical_value(value)
