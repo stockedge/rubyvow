@@ -66,12 +66,63 @@ theorem evalK_compileValueExpr_correspond (functions : StaticCall) (environment 
     evalK functions environment (compileValueExpr expression) = evalValueExpr environment expression := by
   induction expression <;> simp [compileValueExpr, evalValueExpr, evalK, lookup, *] <;> rfl
 
+inductive ValueExprTyped : TypeContext → ValueExpr → KType → Prop where
+  | integer (context : TypeContext) (value : Int) :
+      ValueExprTyped context (.integer value) .integer
+  | boolean (context : TypeContext) (value : Bool) :
+      ValueExprTyped context (.boolean value) .boolean
+  | var (context : TypeContext) (name : String) (type : KType) :
+      context name = some type → ValueExprTyped context (.variable name) type
+  | add {context : TypeContext} {left right : ValueExpr} :
+      ValueExprTyped context left .integer → ValueExprTyped context right .integer →
+      ValueExprTyped context (.add left right) .integer
+  | subtract {context : TypeContext} {left right : ValueExpr} :
+      ValueExprTyped context left .integer → ValueExprTyped context right .integer →
+      ValueExprTyped context (.subtract left right) .integer
+  | lessEqual {context : TypeContext} {left right : ValueExpr} :
+      ValueExprTyped context left .integer → ValueExprTyped context right .integer →
+      ValueExprTyped context (.lessEqual left right) .boolean
+  | equal {context : TypeContext} {left right : ValueExpr} {leftType rightType : KType} :
+      ValueExprTyped context left leftType → ValueExprTyped context right rightType →
+      ValueExprTyped context (.equal left right) .boolean
+  | branch {context : TypeContext} {condition yes no : ValueExpr} {type : KType} :
+      ValueExprTyped context condition .boolean → ValueExprTyped context yes type →
+      ValueExprTyped context no type → ValueExprTyped context (.branch condition yes no) type
+
+theorem valueExpr_compiles_to_typedK {context : TypeContext} {expression : ValueExpr}
+    {type : KType} (typed : ValueExprTyped context expression type) :
+    KTypedIn context (compileValueExpr expression) type := by
+  induction typed with
+  | integer value => exact KTypedIn.integer context value
+  | boolean value => exact KTypedIn.boolean context value
+  | var name type nameHasType => exact KTypedIn.var context name type nameHasType
+  | add leftTyped rightTyped leftIH rightIH => exact KTypedIn.add leftIH rightIH
+  | subtract leftTyped rightTyped leftIH rightIH => exact KTypedIn.subtract leftIH rightIH
+  | lessEqual leftTyped rightTyped leftIH rightIH => exact KTypedIn.lessEqual leftIH rightIH
+  | equal leftTyped rightTyped leftIH rightIH => exact KTypedIn.equal leftIH rightIH
+  | branch conditionTyped yesTyped noTyped conditionIH yesIH noIH =>
+      exact KTypedIn.branch conditionIH yesIH noIH
+
+theorem typed_value_expr_has_normal_evaluation (functions : StaticCall)
+    {context : TypeContext} {expression : ValueExpr} {type : KType}
+    (typed : ValueExprTyped context expression type) (environment : Environment)
+    (environmentTyped : HasTypedEnvironment environment context) :
+    ∃ value, evalValueExpr environment expression = .normal value ∧ HasValueType value type := by
+  have compiledTyped := valueExpr_compiles_to_typedK typed
+  rcases typed_k_evaluation_is_normal_in functions compiledTyped environment environmentTyped with
+    ⟨value, evaluatedK, valueTyped⟩
+  have evaluatedValue : evalValueExpr environment expression = .normal value := by
+    rw [← evalK_compileValueExpr_correspond functions environment expression]
+    exact evaluatedK
+  exact ⟨value, evaluatedValue, valueTyped⟩
+
 /-- The contract checker accepts a postcondition only when its expected value
     expression is the independently supplied source expression and the output
     AST is its checked compilation. -/
 structure ValueAcceptancePolicy where
   requiredTargets : List String
   requiresTotal : Bool
+  precondition : Environment → Prop
 
 structure ValueAcceptanceEvidence (policy : ValueAcceptancePolicy)
     (source : ValueExpr) (expected : ValueExpr) (body : IRExpr) where
@@ -84,8 +135,9 @@ def valueAcceptance (policy : ValueAcceptancePolicy) (source : ValueExpr)
     evidence.targetKeys = policy.requiredTargets ∧ expected = source ∧
     body = lower (compileValueExpr source))
 
-def valueAdmitted (source : ValueExpr) (environment : Environment) : Prop :=
-  ∃ value, evalValueExpr environment source = .normal value
+def valueAdmitted (policy : ValueAcceptancePolicy) (context : TypeContext)
+    (environment : Environment) : Prop :=
+  HasTypedEnvironment environment context ∧ policy.precondition environment
 
 def valueContractAllows (environment : Environment) (expected : ValueExpr)
     (outcome : Outcome) : Prop :=
@@ -93,12 +145,18 @@ def valueContractAllows (environment : Environment) (expected : ValueExpr)
 
 theorem value_accept_sound
     (functions : StaticCall) (policy : ValueAcceptancePolicy)
+    {context : TypeContext} {sourceType : KType}
     (source expected : ValueExpr) (body : IRExpr)
+    (sourceTyped : ValueExprTyped context source sourceType)
     (evidence : ValueAcceptanceEvidence policy source expected body)
-    (accepted : valueAcceptance policy source expected body evidence = true) :
+    (accepted : valueAcceptance policy source expected body evidence = true)
+    (witnessEnvironment : Environment)
+    (witnessTyped : HasTypedEnvironment witnessEnvironment context)
+    (witnessPre : policy.precondition witnessEnvironment) :
     evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧
     policy.requiredTargets ≠ [] ∧
-    (∀ environment, valueAdmitted source environment →
+    (∃ environment, HasTypedEnvironment environment context ∧ policy.precondition environment) ∧
+    (∀ environment, valueAdmitted policy context environment →
       (observationsK functions (environment) (compileValueExpr source) =
           observationsIR functions environment body ∧
        (∀ outcome, outcome ∈ observationsIR functions environment body →
@@ -108,12 +166,14 @@ theorem value_accept_sound
   rcases acceptedConditions with ⟨targetsNonempty, targetsUnique, keysMatch, expectedMatches, bodyMatches⟩
   subst expected
   subst body
-  refine ⟨keysMatch, targetsUnique, targetsNonempty, ?_⟩
+  refine ⟨keysMatch, targetsUnique, targetsNonempty,
+    ⟨witnessEnvironment, witnessTyped, witnessPre⟩, ?_⟩
   intro environment admitted
-  rcases admitted with ⟨value, sourceNormal⟩
-  have kEval : evalK functions environment (compileValueExpr source) = .normal value := by
-    rw [evalK_compileValueExpr_correspond]
-    exact sourceNormal
+  rcases admitted with ⟨environmentTyped, _precondition⟩
+  rcases typed_value_expr_has_normal_evaluation functions sourceTyped environment environmentTyped with
+    ⟨value, sourceNormal, _valueTyped⟩
+  have kEval : evalK functions environment (compileValueExpr source) = .normal value :=
+    (evalK_compileValueExpr_correspond functions environment source).trans sourceNormal
   have irEval : evalIR functions environment (lower (compileValueExpr source)) = .normal value :=
     (eval_preserved functions environment (compileValueExpr source)).symm.trans kEval
   refine ⟨k_ir_observations_correspond functions environment (compileValueExpr source), ?_, ?_⟩
@@ -133,9 +193,13 @@ def branchExample : ValueExpr :=
     (.subtract (.variable "balance") (.variable "amount"))
     (.integer 0)
 
+def branchExampleContext : TypeContext :=
+  extendTypeContext (extendTypeContext emptyTypeContext "balance" .integer) "amount" .integer
+
 def branchExamplePolicy : ValueAcceptancePolicy := {
   requiredTargets := ["Account.withdraw"]
   requiresTotal := true
+  precondition := fun _ => True
 }
 
 def branchExampleEvidence :
@@ -149,16 +213,51 @@ theorem branch_example_is_accepted :
       (lower (compileValueExpr branchExample)) branchExampleEvidence = true := by
   rfl
 
+theorem branch_example_is_statically_typed :
+    ValueExprTyped branchExampleContext branchExample .integer := by
+  have balanceTyped : ValueExprTyped branchExampleContext (.variable "balance") .integer :=
+    ValueExprTyped.var branchExampleContext "balance" .integer (by
+      simp [branchExampleContext, extendTypeContext, emptyTypeContext])
+  have amountTyped : ValueExprTyped branchExampleContext (.variable "amount") .integer :=
+    ValueExprTyped.var branchExampleContext "amount" .integer (by
+      simp [branchExampleContext, extendTypeContext, emptyTypeContext])
+  exact ValueExprTyped.branch
+    (ValueExprTyped.lessEqual amountTyped balanceTyped)
+    (ValueExprTyped.subtract balanceTyped amountTyped)
+    (ValueExprTyped.integer branchExampleContext 0)
+
+def branchExampleEnvironment : Environment :=
+  [("balance", .integer 9), ("amount", .integer 4)]
+
+theorem branch_example_environment_is_typed :
+    HasTypedEnvironment branchExampleEnvironment branchExampleContext := by
+  intro name type nameHasType
+  by_cases balanceName : name = "balance"
+  · subst name
+    have integerType : .integer = type := by
+      simpa [branchExampleContext, extendTypeContext, emptyTypeContext] using nameHasType
+    subst type
+    exact ⟨.integer 9, by simp [branchExampleEnvironment, lookup], .integer 9⟩
+  · by_cases amountName : name = "amount"
+    · subst name
+      have integerType : .integer = type := by
+        simpa [branchExampleContext, extendTypeContext, emptyTypeContext] using nameHasType
+      subst type
+      exact ⟨.integer 4, by simp [branchExampleEnvironment, lookup], .integer 4⟩
+    · simp [branchExampleContext, extendTypeContext, emptyTypeContext, balanceName, amountName]
+        at nameHasType
+
 theorem branch_example_acceptance_is_sound :
-    (∀ environment, valueAdmitted branchExample environment →
+    (∀ environment, valueAdmitted branchExamplePolicy branchExampleContext environment →
       ∀ outcome, outcome ∈ observationsIR (fun _ _ => Outcome.invalid) environment
         (lower (compileValueExpr branchExample)) →
         valueContractAllows environment branchExample outcome) := by
   intro environment admitted outcome observed
   have sound := value_accept_sound (fun _ _ => Outcome.invalid) branchExamplePolicy
-    branchExample branchExample (lower (compileValueExpr branchExample)) branchExampleEvidence
-    branch_example_is_accepted
-  exact (sound.2.2.2 environment admitted).2.1 outcome observed
+    branchExample branchExample (lower (compileValueExpr branchExample))
+    branch_example_is_statically_typed branchExampleEvidence branch_example_is_accepted
+    branchExampleEnvironment branch_example_environment_is_typed trivial
+  exact (sound.2.2.2.2 environment admitted).2.1 outcome observed
 
 def wrongBranchExpected : ValueExpr :=
   .branch (.lessEqual (.variable "amount") (.variable "balance"))
@@ -174,6 +273,18 @@ theorem wrong_branch_expression_is_rejected :
     valueAcceptance branchExamplePolicy branchExample
       wrongBranchExpected (lower (compileValueExpr branchExample)) wrongBranchEvidence = false := by
   decide
+
+theorem unbound_variable_has_no_static_derivation :
+    ¬ ValueExprTyped emptyTypeContext (.variable "missing") .integer := by
+  intro typed
+  cases typed with
+  | var name type lookupProof => simp [emptyTypeContext] at lookupProof
+
+theorem wrong_operand_type_has_no_static_derivation :
+    ¬ ValueExprTyped emptyTypeContext (.add (.integer 2) (.boolean true)) .integer := by
+  intro typed
+  cases typed with
+  | add leftTyped rightTyped => cases rightTyped
 
 theorem wrong_value_fails_value_contract :
     ¬ valueContractAllows [("balance", .integer 9), ("amount", .integer 4)] branchExample
@@ -194,3 +305,9 @@ end RubyVow.Soundness
 #print axioms RubyVow.Soundness.branch_example_acceptance_is_sound
 #print axioms RubyVow.Soundness.wrong_branch_expression_is_rejected
 #print axioms RubyVow.Soundness.wrong_value_fails_value_contract
+#print axioms RubyVow.Soundness.valueExpr_compiles_to_typedK
+#print axioms RubyVow.Soundness.typed_value_expr_has_normal_evaluation
+#print axioms RubyVow.Soundness.branch_example_is_statically_typed
+#print axioms RubyVow.Soundness.branch_example_environment_is_typed
+#print axioms RubyVow.Soundness.unbound_variable_has_no_static_derivation
+#print axioms RubyVow.Soundness.wrong_operand_type_has_no_static_derivation

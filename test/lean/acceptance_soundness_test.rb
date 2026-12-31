@@ -37,7 +37,10 @@ class AcceptanceSoundnessTest < Minitest::Test
       withdraw_postcondition_from_semantics withdraw_accept_positive withdraw_accept_sound
       withdraw_rejects_wrong_value_of_right_type evalK_compileValueExpr_correspond
       value_accept_sound branch_example_is_accepted branch_example_acceptance_is_sound
-      wrong_branch_expression_is_rejected wrong_value_fails_value_contract].each do |theorem|
+      wrong_branch_expression_is_rejected wrong_value_fails_value_contract
+      valueExpr_compiles_to_typedK typed_value_expr_has_normal_evaluation
+      branch_example_is_statically_typed branch_example_environment_is_typed
+      unbound_variable_has_no_static_derivation wrong_operand_type_has_no_static_derivation].each do |theorem|
       assert_match(/RubyVow\.Soundness\.#{theorem}.*(?:does not depend on any axioms|depends on axioms: \[[^\]]*\])/i,
         output)
     end
