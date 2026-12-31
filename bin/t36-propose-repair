@@ -1,0 +1,10 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require_relative "../lib/rubyvow/analysis/provenance_bound_synthesis"
+
+root = File.expand_path("..", __dir__)
+report = RubyVow::Analysis::ProvenanceBoundSynthesis.new(root: root).propose
+puts JSON.pretty_generate(report)
+exit(report.fetch("status") == "PROPOSED_REPAIR" ? 0 : 3)

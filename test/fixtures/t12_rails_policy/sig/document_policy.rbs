@@ -1,0 +1,14 @@
+interface _PolicyActor
+  def tenant_id: () -> Integer
+  def admin: () -> bool
+  def id: () -> Integer
+end
+
+interface _PolicyDocument
+  def tenant_id: () -> Integer
+  def owner_id: () -> Integer
+end
+
+class DocumentPolicy
+  def self.allowed?: (_PolicyActor actor, _PolicyDocument document) -> bool
+end

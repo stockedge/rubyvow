@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "rubyvow/analysis/offline_synthesis"
 require_relative "suite_support"
+require_relative "t36_provenance_bound_synthesis_test"
 
 class NamedSynthesisTest < Minitest::Test
   include NamedSuiteSupport
