@@ -74,8 +74,8 @@ module RubyVow
       source = bytes.dup.force_encoding(Encoding::UTF_8)
       raise ArgumentError, "#{File.basename(path)} is not valid UTF-8" unless source.valid_encoding?
 
-      marker_line = marker_line(source)
-      unless marker_line
+      marker = Frontend::Source.version_marker(source)
+      unless marker
         parsed = Prism.parse(source)
         unless parsed.success?
           frontend = Frontend::Source.new(path, source).parse
@@ -84,6 +84,13 @@ module RubyVow
           raise ArgumentError, detail
         end
         return [bytes, identity_line_map(bytes), location_diagnostic(source)]
+      end
+      dialect = marker.fetch(:version)
+      unless Frontend::Source::DIALECTS.include?(dialect)
+        raise ArgumentError, "Unsupported RubyVow dialect #{dialect} at line #{marker.fetch(:line)}"
+      end
+      if (feature_error = Frontend::Source.dialect_feature_error(source, dialect))
+        raise ArgumentError, "#{feature_error.fetch(:code)} at #{feature_error.fetch(:line)}:#{feature_error.fetch(:column)}: #{feature_error.fetch(:message)}"
       end
 
       lines = source.lines
@@ -97,7 +104,7 @@ module RubyVow
         if line.strip == "__END__"
           break
         end
-        if line_number == marker_line
+        if line_number == marker.fetch(:line)
           remove[line_number] = true
           next
         end
@@ -175,16 +182,6 @@ module RubyVow
         raise ArgumentError, "erased output is not valid Ruby at #{first.location.start_line}:#{first.location.start_column}: #{first.message}"
       end
       [output, line_map, diagnostics]
-    end
-
-    def marker_line(source)
-      lines = source.lines
-      index = 0
-      index += 1 if lines[index]&.start_with?("#!")
-      while index < lines.length && lines[index].match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
-        index += 1
-      end
-      lines[index]&.match?(/\A[ \t]*# rubyvow: 1[ \t]*(?:\r?\n)?\z/) ? index + 1 : nil
     end
 
     def declaration_line?(token_value, text)

@@ -6,7 +6,84 @@ require_relative '../analysis/enums'
 module RubyVow
   module Frontend
     class Source
-      attr_reader :path, :source
+      DIALECTS = %w[1 1.1 1.2 2.0].freeze
+      DIALECT_LEVEL = { '1' => 0, '1.1' => 1, '1.2' => 2, '2.0' => 3 }.freeze
+
+      attr_reader :path, :source, :dialect
+
+      def self.version_marker(source)
+        lines = source.to_s.lines
+        index = 0
+        index += 1 if lines[index]&.start_with?('#!')
+        index += 1 while index < lines.length && magic_comment?(lines[index])
+        line = lines[index]
+        match = line&.match(/\A[ \t]*# rubyvow:[ \t]*([^ \t\r\n]+)[ \t]*(?:\r?\n)?\z/)
+        match && { line: index + 1, version: match[1] }
+      end
+
+      def self.magic_comment?(line)
+        line.match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+      end
+
+      def self.dialect_feature_error(source, dialect)
+        level = DIALECT_LEVEL[dialect]
+        return { code: 'RUBYVOW_DIALECT_UNSUPPORTED', message: "Unsupported RubyVow dialect #{dialect}", line: 1, column: 0 } unless level
+
+        required = []
+        tokens = Prism.lex(source).value.map(&:first)
+        method_lines = method_body_lines(tokens)
+        tokens.each_with_index do |token, index|
+          next unless token.type == :IDENTIFIER
+          line = source.lines[token.location.start_line - 1].to_s.strip
+          word = token.value
+          need = if word == 'enum' && !method_lines.include?(token.location.start_line) && line.match?(/\Aenum\b/)
+                   '1.1'
+                 elsif word == 'verified' && tokens[(index + 1)..]&.find { |item| !%i[IGNORED_NEWLINE COMMENT].include?(item.type) }&.type == :KEYWORD_CLASS
+                   '1.1'
+                 elsif word == 'ghost' && line.match?(/\Aghost\s+[a-z_]\w*\s*=/)
+                   '1.1'
+                 elsif word == 'invariant' && !method_lines.include?(token.location.start_line) && line.match?(/\Ainvariant\s+.+/)
+                   '1.1'
+                 elsif word == 'machine' && !method_lines.include?(token.location.start_line) && line.match?(/\Amachine\b/)
+                   '1.2'
+                 elsif %w[ensures_commit ensures_rollback].include?(word) && line.match?(/\A(?:ensures_commit|ensures_rollback)\b/)
+                   '1.2'
+                 elsif %w[owned readonly immutable linear].include?(word) &&
+                       line.match?(/(?:\A|:\s*)(?:owned|readonly|immutable|linear)\s+[A-Z]\w*/)
+                   '1.2'
+                 elsif word == 'borrow' && line.match?(/\Aborrow\s+(?:mut\s+)?[a-z_]\w*/)
+                   '1.2'
+                 elsif word == 'record' && !method_lines.include?(token.location.start_line) && line.match?(/\Arecord\s+[A-Z]\w*\s*\(/)
+                   '2.0'
+                 elsif word == 'model' && !method_lines.include?(token.location.start_line) && line.match?(/\Amodel\s+[a-z_]\w*\s*->/)
+                   '2.0'
+                 end
+          required << [need, token.location.start_line, token.location.start_column] if need
+        end
+        needed = required.find { |version, _line, _column| DIALECT_LEVEL.fetch(version) > level }
+        return nil unless needed
+
+        version, line, column = needed
+        { code: 'RUBYVOW_DIALECT_REQUIRED', message: "This RubyVow syntax requires dialect #{version} or later (selected #{dialect})", line: line, column: column }
+      rescue StandardError
+        { code: 'RUBYVOW_DIALECT_UNVERIFIABLE', message: 'RubyVow dialect feature scan failed', line: 1, column: 0 }
+      end
+
+      def self.method_body_lines(tokens)
+        lines = {}
+        in_method = false
+        tokens.each do |token|
+          next if %i[COMMENT NEWLINE IGNORED_NEWLINE].include?(token.type)
+          if token.type == :KEYWORD_DEF
+            in_method = true
+          elsif token.type == :KEYWORD_END && in_method
+            in_method = false
+          elsif in_method
+            lines[token.location.start_line] = true
+          end
+        end
+        lines
+      end
 
       def initialize(path, source, source_path: nil)
         @path = path
@@ -16,20 +93,15 @@ module RubyVow
 
       def parse
         errors = []
+        marker = self.class.version_marker(source)
+        @dialect = marker && marker[:version]
         enum_declarations = {}
-        unless File.extname(path) == '.rb'
-          begin
-            enum_declarations = Analysis::Enums.parse(source)
-          rescue ArgumentError => e
-            errors << { code: 'INVALID_ENUM', message: e.message, line: 1, column: 0 }
-          end
-        end
         unless source.valid_encoding?
           return Result.new([], [{ code: 'INVALID_UTF8', message: 'RubyVow source must be UTF-8', line: 1, column: 0 }])
         end
         return parse_comment_contracts(errors) if File.extname(path) == '.rb'
         return parse_sidecar_contracts(errors) if File.extname(path) == '.rbvs'
-        unless (marker_line = version_marker_line)
+        unless marker
           # An unmarked .rbv is ordinary Ruby. Never feed it to the extension
           # parser: that could reinterpret a future Ruby keyword as RubyVow.
           parsed = Prism.parse(source)
@@ -42,6 +114,17 @@ module RubyVow
           end
           return Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message,
             line: e.location.start_line, column: e.location.start_column } })
+        end
+        unless DIALECTS.include?(dialect)
+          return Result.new([], [{ code: 'RUBYVOW_DIALECT_UNSUPPORTED', message: "Unsupported RubyVow dialect #{dialect}", line: marker[:line], column: 0 }])
+        end
+        if (feature_error = self.class.dialect_feature_error(source, dialect))
+          return Result.new([], [feature_error])
+        end
+        begin
+          enum_declarations = Analysis::Enums.parse(source)
+        rescue ArgumentError => e
+          errors << { code: 'INVALID_ENUM', message: e.message, line: 1, column: 0 }
         end
         methods = []
         lines = source.lines
@@ -81,20 +164,8 @@ module RubyVow
       # The version directive may follow a shebang and Ruby magic comments,
       # but it must remain in the leading comment block. This keeps ordinary
       # Ruby source opaque and makes the opt-in unambiguous.
-      def version_marker_line
-        lines = source.lines
-        index = 0
-        index += 1 if lines[index]&.start_with?('#!')
-        while index < lines.length && magic_comment?(lines[index])
-          index += 1
-        end
-        marker = lines[index]
-        return index + 1 if marker&.match?(/\A[ \t]*# rubyvow: 1[ \t]*(?:\r?\n)?\z/)
-        nil
-      end
-
       def magic_comment?(line)
-        line.match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+        self.class.magic_comment?(line)
       end
 
       def unmarked_extension_syntax?

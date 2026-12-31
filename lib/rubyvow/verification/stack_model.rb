@@ -74,7 +74,11 @@ module RubyVow
       end
 
       def check(source)
-        lines = source.lines.map(&:strip)
+        marker = Frontend::Source.version_marker(source)
+        dialect_level = marker && Frontend::Source::DIALECT_LEVEL[marker[:version]]
+        return failure('STACK_MODEL_DIALECT', 'Stack model contracts require RubyVow dialect 2.0') unless dialect_level && dialect_level >= Frontend::Source::DIALECT_LEVEL.fetch('2.0')
+
+        lines = source.lines.map(&:strip).drop_while { |line| line.empty? || line.start_with?('#') }
         klass = lines.first.to_s[/\Averified class (Stack|LinkedStack)\[T\]\z/, 1]
         return failure('STACK_MODEL_CLASS', 'expected one complete verified Stack[T] or LinkedStack[T]') unless klass && lines.last == 'end' && lines.count(lines.first) == 1
         linked = klass == 'LinkedStack'

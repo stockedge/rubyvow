@@ -5,6 +5,7 @@ require_relative '../../lib/rubyvow/core'
 
 class T25EnumExhaustivenessTest < Minitest::Test
   SOURCE = <<~RBV
+    # rubyvow: 1.1
     enum Payment
       Pending
       Paid(amount: Integer)
@@ -79,7 +80,7 @@ class T25EnumExhaustivenessTest < Minitest::Test
   end
 
   def test_invalid_enum_source_is_reported_by_the_frontend
-    parsed = RubyVow::Frontend::Source.new('bad.rbv', "enum Payment\n  Paid(amount: Float)\nend\n").parse
+    parsed = RubyVow::Frontend::Source.new('bad.rbv', "# rubyvow: 1.1\nenum Payment\n  Paid(amount: Float)\nend\n").parse
     assert_includes parsed.errors.map { |error| error[:code] }, 'INVALID_ENUM'
     assert_empty parsed.enums
   end

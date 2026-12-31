@@ -25,6 +25,12 @@ class T47StackSequenceModelTest < Minitest::Test
     assert_raises(IndexError) { stack.pop }
   end
 
+  def test_stack_model_requires_selected_20_dialect
+    result = @checker.check(stack_source.sub('# rubyvow: 2.0', '# rubyvow: 1.2'))
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_MODEL_DIALECT'
+  end
+
   def test_array_leak_reverse_append_assumed_law_and_effect_increase_are_rejected
     leaked = stack_source.sub("    nil\n", "    @items\n")
     result = @checker.check(leaked)
@@ -72,7 +78,7 @@ class T47StackSequenceModelTest < Minitest::Test
 
   def stack_source
     <<~RBV
-      # rubyvow: 1
+      # rubyvow: 2.0
       verified class Stack[T]
         @items: Array[T]
         model items -> Seq[T] = snapshot(@items)
@@ -95,7 +101,7 @@ class T47StackSequenceModelTest < Minitest::Test
 
   def linked_stack_source
     <<~RBV
-      # rubyvow: 1
+      # rubyvow: 2.0
       verified class LinkedStack[T]
         @head: Node[T]?
         model items -> Seq[T] = reverse(traverse(@head))

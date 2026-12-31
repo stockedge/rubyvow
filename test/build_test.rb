@@ -105,7 +105,7 @@ class RubyVowBuildTest < Minitest::Test
     Dir.mktmpdir("rubyvow-build-class") do |root|
       input = File.join(root, "account.rbv")
       output = File.join(root, "out")
-      source = "# rubyvow: 1\nverified class Account\n  @balance: Integer\n  invariant @balance >= 0\n  verified def withdraw(amount: Integer) -> Integer\n    requires amount > 0\n    modifies @balance\n    ensures result == old(@balance) - amount\n    @balance = @balance - amount\n    @balance\n  end\nend\n"
+      source = "# rubyvow: 1.1\nverified class Account\n  @balance: Integer\n  invariant @balance >= 0\n  verified def withdraw(amount: Integer) -> Integer\n    requires amount > 0\n    modifies @balance\n    ensures result == old(@balance) - amount\n    @balance = @balance - amount\n    @balance\n  end\nend\n"
       File.write(input, source)
       RubyVow::Build.build(inputs: [input], output: output)
       generated = File.read(File.join(output, "account.rb"))

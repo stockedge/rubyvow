@@ -8,17 +8,23 @@ an actual Active Record order row for each of the 12 `(state, operation)` pairs
 in Pending, Paid, Shipped, Cancelled × pay, ship, cancel. Rejected operations
 must leave the row unchanged.
 
-The gate checks the installed Quint version at runtime. For every state and
-operation pair, it builds and runs a concrete Quint transition from that
-fixture input, then compares both the resulting status and accepted/rejected
-outcome to the actual Rails row and method return. The shipping invariant
+The gate checks the installed Quint version at runtime. Its input is the
+literal `OrderFlow` source in `test/conformance/fixtures/T32_order_flow.rb`.
+The restricted parser reads the state/operation lists and transition table
+without evaluating source, then generates each concrete Quint case. The Rails
+fixture loads that same source and executes `OrderFlow.apply` against an
+actual Active Record row. For all 12 state/operation pairs, the gate compares
+status, payment history, and accepted/rejected outcome. The shipping invariant
 includes an `everPaid` history bit, so a valid paid shipment is allowed.
-Unpaid shipping and cancelled shipping are separate deterministic mutants.
+Unpaid shipping and cancelled shipping are injected into copies of the source
+table. Rails probes load those mutated files and must reach the invalid
+shipping state; Quint models generated from the same mutated sources must
+produce deterministic counterexamples.
 Each mutant run is repeated with the same seed; the replay trace must be
 nonempty and identical, with shortest lengths of one and two transitions.
 The gate reports bounded simulation, not an inductive proof. It does not infer
-a `via` projection from arbitrary Ruby source; the Rails comparison is an
-explicit fixture adapter.
+a `via` projection from arbitrary Ruby source. The parser rejects syntax or
+table shapes outside this fixture subset.
 
 ## T34 / RV22
 

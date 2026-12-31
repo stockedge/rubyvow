@@ -3,6 +3,8 @@
 RubyVow keeps `ensures`, `ensures_commit`, and `ensures_rollback` as distinct
 obligations. Commit and rollback clauses are tied to the matching exit; a
 normal method postcondition does not satisfy either clause by itself.
+Transaction clauses use the cumulative RubyVow 1.2 dialect, so the checked
+`.rbv` source begins with `# rubyvow: 1.2` (or the later `2.0` dialect marker).
 
 The supported source model is intentionally narrow. It accepts one block-form
 transaction on one declared model class, typed `create!` fields or

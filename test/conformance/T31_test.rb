@@ -33,7 +33,7 @@ end
 class T31TransactionContractSourceTest < Minitest::Test
   def test_commit_and_rollback_contracts_are_distinct_source_bound_obligations
     source = <<~RBV
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31Contract
         verified def self.write(value: Integer) -> Integer
           ensures result == value
@@ -60,7 +60,7 @@ class T31TransactionContractSourceTest < Minitest::Test
 
   def test_rollback_contract_records_attempted_database_write_and_external_io
     source = <<~RBV
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31RollbackContract
         verified def self.write(value: Integer) -> Integer
           ensures result == value
@@ -99,7 +99,7 @@ end
 class T31TransactionDatabaseModelTest < Minitest::Test
   def test_commit_postcondition_is_replayed_against_declared_single_connection_schema
     method, digest = method_from(<<~RBV)
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31CommitModel
         verified def self.write(value: Integer) -> Integer
           requires value >= 0
@@ -131,7 +131,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
 
   def test_commit_counterexample_and_rollback_controls_preserve_external_io
     commit_method, commit_digest = method_from(<<~RBV)
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31CommitCounterexample
         verified def self.write(value: Integer) -> Integer
           requires value >= 0
@@ -149,7 +149,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
     assert_equal 'DATABASE_MODEL_COUNTEREXAMPLE', bad_commit[:reason_codes].first
 
     rollback_method, rollback_digest = method_from(<<~RBV)
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31RollbackModel
         verified def self.write(value: Integer) -> Integer?
           requires value >= 0
@@ -168,7 +168,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
     assert_equal [{ 'event' => 'external_io', 'call' => 'deliver_now', 'arguments' => [7] }], rollback.dig(:evidence, :external_io_events)
 
     bad_rollback_method, bad_rollback_digest = method_from(<<~RBV)
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31RollbackModel
         verified def self.write(value: Integer) -> Integer?
           requires value >= 0
@@ -188,7 +188,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
 
   def test_model_rejects_schema_mismatch_multiple_connections_and_missing_entry_witness
     method, digest = method_from(<<~RBV)
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31ModelBoundary
         verified def self.write(value: Integer) -> Integer
           ensures result == value
@@ -224,7 +224,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
 
   def test_core_binds_model_and_input_but_keeps_tested_transaction_out_of_promotion
     source = <<~RBV
-      # rubyvow: 1
+      # rubyvow: 1.2
       class T31CoreModel
         verified def self.write(value: Integer) -> Integer
           ensures result == value

@@ -95,7 +95,7 @@ class T27LoopInvariantTest < Minitest::Test
     assert_includes result.dig(:errors).map { |error| error[:code] }, 'DUPLICATE_OR_TRAILING_CODE'
 
     heredoc = <<~'RBV'
-      # rubyvow: 1
+      # rubyvow: 1.1
       decoy = <<~TEXT
         total def sum(xs: Seq[Integer]) -> Integer
           pure
@@ -156,7 +156,7 @@ class T27LoopInvariantTest < Minitest::Test
 
   def loop_source
     <<~RBV
-      # rubyvow: 1
+      # rubyvow: 1.1
       total def sum(xs: Seq[Integer]) -> Integer
         pure
         ensures result == xs.sum

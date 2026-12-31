@@ -273,7 +273,7 @@ class T35KCorrespondenceTest < Minitest::Test
     unindented_body = source.sub('          record = x + 1', 'record = x + 1')
     assert_empty RubyVow::Frontend::Source.new('input.rbv', unindented_body).parse.errors
 
-    malformed_top_level = RubyVow::Frontend::Source.new('input.rbv', "  record malformed\n").parse
+    malformed_top_level = RubyVow::Frontend::Source.new('input.rbv', "# rubyvow: 2.0\n  record malformed\n").parse
     assert_equal 'INVALID_RECORD', malformed_top_level.errors.first[:code]
 
     competing_class = source + "\nclass Other\nend\n"
@@ -281,7 +281,7 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'UNKNOWN', rejected[:status]
     assert_equal 'K_SOURCE_CLASS_SCOPE', rejected.dig(:errors, 0, :code)
 
-    unknown_record = "record Phantom(value: MissingType)\n" + source
+    unknown_record = "# rubyvow: 2.0\nrecord Phantom(value: MissingType)\n" + source.lines.drop(1).join
     rejected_record = K.new.check_frontend(unknown_record, target: 'Rule.apply')
     assert_equal 'UNKNOWN', rejected_record[:status]
     assert_equal 'FRONTEND_UNKNOWN_TYPE', rejected_record.dig(:errors, 0, :code)
@@ -526,7 +526,7 @@ class T35KCorrespondenceTest < Minitest::Test
 
   def test_frontend_bound_record_and_exception_declarations_drive_k_lowering
     source = <<~RBV
-      # rubyvow: 1
+      # rubyvow: 2.0
       record Point(left: Integer, middle: Integer, right: Integer)
       exception RejectionError
       class Rule
@@ -701,7 +701,7 @@ class T35KCorrespondenceTest < Minitest::Test
 
       record_path = File.join(directory, 'record_policy.rbv')
       File.write(record_path, <<~RBV)
-        # rubyvow: 1
+        # rubyvow: 2.0
         record Point(left: Integer, right: Integer)
         class Rule
           verified def self.project(x: Integer) -> Integer
