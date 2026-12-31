@@ -28,15 +28,36 @@ module RubyVow
       lean/RubyVow/KSemantics.lean
       lean/RubyVow/PrismBridge.lean
     ].freeze
+    T49_TESTS = %w[
+      test/conformance/T49_test.rb
+      test/lean/acceptance_soundness_test.rb
+    ].freeze
+    T49_LEAN_SOURCES = %w[
+      lean/RubyVow/Soundness.lean
+      lean/RubyVow/AcceptanceSoundness.lean
+      lean/RubyVow/ValueContractSoundness.lean
+      lean/RubyVow/KSemantics.lean
+    ].freeze
+    T50_TESTS = %w[
+      test/conformance/T50_test.rb
+      test/verification/typed_totality_test.rb
+      test/lean/k_semantics_totality_test.rb
+    ].freeze
+    T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
     T40_TEST_NAMES = {
       "test/named/end_to_end_test.rb" => %w[test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims],
       "test/named/t40_repaired_policy_proof_test.rb" => %w[test_lean_proof_is_bound_to_accepted_repaired_source_and_detects_mutation test_rejects_source_outside_the_structural_bridge],
       "test/named/t40_second_environment_test.rb" => %w[test_same_gem_package_replays_installed_only_scenario_in_fresh_gem_home]
     }.freeze
     SUITES = (%w[cli core integration packages end-to-end] + NAMED_SUITES + BASE_SUITES + (1..54).map { |n| format("t%02d", n) }).uniq.freeze
+    SUITE_ALIASES = %w[v37 v38].freeze
 
     def self.repository_root
       File.expand_path("../..", __dir__)
+    end
+
+    def self.canonical_suite_name(name)
+      { "v37" => "t49", "v38" => "t50" }.fetch(name.to_s, name.to_s)
     end
 
     def self.source_inventory(root: repository_root)
@@ -74,8 +95,9 @@ module RubyVow
       all = true if suite.nil? && !all
       names = profile == "base" ? BASE_SUITES : (all ? SUITES : [suite].compact)
       raise "select --suite or --all" if names.empty?
-      unknown = names - (SUITES + BASE_SUITES)
+      unknown = names - (SUITES + BASE_SUITES + SUITE_ALIASES)
       raise "unknown suite(s): #{unknown.join(', ')}" unless unknown.empty?
+      names = names.map { |name| canonical_suite_name(name) }.uniq
       results = names.map do |name|
         if supported_suite?(name)
           run_test_suite(name)
@@ -150,6 +172,8 @@ module RubyVow
                 when "cli" then %w[test/cli_boundary_test.rb test/plan_validation_test.rb]
                 when "core" then ["test/core_test.rb"]
                 when "t35" then T35_TESTS
+                when "t49", "v37" then T49_TESTS
+                when "t50", "v38" then T50_TESTS
                 when "t40" then T40_TEST_NAMES.keys
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
@@ -204,6 +228,9 @@ module RubyVow
                        end
       manifest_files.concat(shared_sources.map { |rel| "lib/rubyvow/#{rel}" })
       manifest_files.concat(T35_LEAN_SOURCES) if name == "t35"
+      manifest_files.concat(T49_LEAN_SOURCES) if %w[t49 v37].include?(name)
+      manifest_files.concat(T50_LEAN_SOURCES) if %w[t50 v38].include?(name)
+      manifest_files.concat((T49_LEAN_SOURCES + T50_LEAN_SOURCES).uniq) if name == "proofs"
       manifest_digest = Digest::SHA256.hexdigest(manifest_files.sort.map { |rel| "#{rel}:#{Digest::SHA256.file(File.expand_path("../../#{rel}", __dir__)).hexdigest}" }.join("\n"))
       result = { name: name, status: code.zero? && runs.positive? && failures.zero? && skipped.zero? ? "TESTED" : "REFUTED", expected: runs, executed: [runs - skipped, 0].max,
         unexecuted_suites: 0, unexecuted_tests: skipped, assertions: assertions, failed: failures,
@@ -236,6 +263,8 @@ module RubyVow
       return protected_receipt_available_for("T54", expected_suite: "test/conformance/#{name.upcase}_test.rb") if %w[t48 t54].include?(name)
       return t40_protected_receipt_available? if name == "t40"
       return t35_components_available? if name == "t35"
+      return task_components_available?(T49_TESTS, T49_LEAN_SOURCES) if %w[t49 v37].include?(name)
+      return task_components_available?(T50_TESTS, T50_LEAN_SOURCES) if %w[t50 v38].include?(name)
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
     end
 
@@ -442,13 +471,19 @@ module RubyVow
       t35_components.all? { |rel| File.file?(File.join(root, rel)) }
     end
 
+    def self.task_components_available?(tests, sources, root: File.expand_path("../..", __dir__))
+      (tests + sources).all? { |rel| File.file?(File.join(root, rel)) }
+    end
+
     def self.base_suite_tests(name)
       case name
       when "conformance" then (1..24).map { |n| format("test/conformance/T%02d_test.rb", n) }
       when "differential" then ["test/conformance/T01_test.rb"]
       when "rails" then ["test/conformance/T12_test.rb", "test/integration/active_record_boundary_test.rb", "test/integration/rails_snapshot_test.rb"]
       when "rubylemma" then ["test/conformance/T15_test.rb"]
-      when "proofs" then %w[test/conformance/T03_test.rb test/conformance/T08_test.rb test/conformance/T19_test.rb]
+      when "proofs" then %w[test/conformance/T03_test.rb test/conformance/T08_test.rb test/conformance/T19_test.rb
+        test/verification/typed_totality_test.rb
+        test/lean/acceptance_soundness_test.rb test/lean/k_semantics_totality_test.rb]
       when "package" then ["test/base_suites/package_test.rb"]
       else []
       end

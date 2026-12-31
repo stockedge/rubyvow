@@ -33,7 +33,7 @@ module RubyVowTrustedCheckerJob
       parser.on('--suite LIST', 'Trusted test suites: t48,t54,t54-corpus,t54-receipt') { |value| options[:suites] = value.split(',') }
       parser.on('--evidence REL', 'Optional candidate-relative schema-3 report JSON') { |value| options[:evidence] = value }
       parser.on('--manifest REL', 'Optional candidate-relative build manifest JSON') { |value| options[:manifest] = value }
-      parser.on('--replay-source REL', 'Regenerate and replay one candidate .rbv source as data only') { |value| options[:replay_source] = value }
+      parser.on('--replay-source REL', 'Replay every target-bearing candidate .rbv source; REL must be one of them') { |value| options[:replay_source] = value }
     end.parse!(argv)
 
     raise ArgumentError, 'unexpected positional arguments' unless argv.empty?

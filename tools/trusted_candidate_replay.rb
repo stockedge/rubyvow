@@ -29,27 +29,68 @@ module RubyVowTrustedCandidateReplay
         trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
         protected_baseline.fetch("errors").join(","), protected_baseline)
     end
-    source_path = resolve_candidate_source(root, source_relative_path)
-    before_digest = Digest::SHA256.file(source_path).hexdigest
-    unless expected_source_digest && before_digest == expected_source_digest
-      return failed("CANDIDATE_INVENTORY_SOURCE_MISMATCH", "REJECTED", source_relative_path, before_digest,
-        trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil, nil, protected_baseline)
+    requested_path = normalize_relative_source(source_relative_path)
+    resolve_candidate_source(root, requested_path)
+    source_rows = protected_baseline.fetch("candidate_target_sources")
+    source_paths = source_rows.map { |item| item.fetch("path") }
+    unless expected_source_digest && expected_source_digest == inventory_entry_digest(candidate_inventory, requested_path)
+      return failed("CANDIDATE_INVENTORY_SOURCE_MISMATCH", "REJECTED", requested_path, nil,
+        trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
+        "requested source does not match pinned candidate inventory", protected_baseline)
     end
-    report = RubyVow::EvidenceChecker.stringify(RubyVow::Core.check(source_path,
-      replay_candidate: true, candidate_root: root))
-    unless report["status"] == "SMT_VALID" && report.dig("candidate_replay", "status") == "CANDIDATE_REPLAYED" &&
-        report.dig("candidate_replay", "valid") == true
-      return failed("TRUSTED_REGENERATION_NOT_PROVED", "UNKNOWN", source_relative_path, before_digest,
-        trusted_commit, candidate_commit, candidate_inventory_digest, report, nil,
-        report.dig("candidate_replay", "errors", 0).to_s.empty? ? report["status"].to_s : report.dig("candidate_replay", "errors", 0).to_s,
-        protected_baseline)
+    return failed("CANDIDATE_TARGET_SCOPE_EMPTY", "UNKNOWN", requested_path, nil,
+      trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
+      "no target-bearing candidate sources were independently enumerated", protected_baseline) if source_rows.empty?
+    unless source_paths.include?(requested_path)
+      return failed("CANDIDATE_TARGET_SCOPE_MISSING", "UNKNOWN", requested_path, expected_source_digest,
+        trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
+        "requested source contains no independently enumerated verified targets", protected_baseline)
     end
-    manifest = generated_release_manifest(report)
-    return failed("SOURCE_CHANGED_DURING_REPLAY", "REJECTED", source_relative_path, before_digest,
-      trusted_commit, candidate_commit, candidate_inventory_digest, report, nil, nil, protected_baseline) unless Digest::SHA256.file(source_path).hexdigest == before_digest
-
-    receipt(report, manifest, source_relative_path, before_digest, trusted_commit,
-      candidate_commit, candidate_inventory_digest, protected_baseline)
+    reports = []
+    source_rows.each do |source_row|
+      relative = source_row.fetch("path")
+      source_path = resolve_candidate_source(root, relative)
+      before_digest = inventory_entry_digest(candidate_inventory, relative)
+      actual_digest = Digest::SHA256.file(source_path).hexdigest
+      unless before_digest && actual_digest == before_digest
+        return failed("CANDIDATE_INVENTORY_SOURCE_MISMATCH", "REJECTED", relative, actual_digest,
+          trusted_commit, candidate_commit, candidate_inventory_digest, nil, nil,
+          "source does not match pinned candidate inventory", protected_baseline)
+      end
+      report = RubyVow::EvidenceChecker.stringify(RubyVow::Core.check(source_path,
+        replay_candidate: true, candidate_root: root))
+      required_targets = source_row.fetch("targets").map(&:to_s).sort
+      report_targets = Array(report["target"]).map(&:to_s).sort
+      complete = report["status"] == "SMT_VALID" &&
+        report.dig("candidate_replay", "status") == "CANDIDATE_REPLAYED" &&
+        report.dig("candidate_replay", "valid") == true && report_targets == required_targets
+      unless complete
+        detail = if report_targets != required_targets
+                   "target inventory mismatch: expected #{required_targets.inspect}, got #{report_targets.inspect}"
+                 else
+                   report.dig("candidate_replay", "errors", 0).to_s.empty? ? report["status"].to_s : report.dig("candidate_replay", "errors", 0).to_s
+                 end
+        failed_receipt = failed("ALL_TARGET_REPLAY_INCOMPLETE", "UNKNOWN", relative, before_digest,
+          trusted_commit, candidate_commit, candidate_inventory_digest, report, nil, detail, protected_baseline)
+        failed_receipt["source_results"] = reports + [{ "path" => relative, "targets" => required_targets,
+          "status" => report["status"], "candidate_replay" => report["candidate_replay"],
+          "translation_replay" => report["translation_certificate_replay"] }]
+        failed_receipt["required_sources"] = source_paths
+        return failed_receipt
+      end
+      unless Digest::SHA256.file(source_path).hexdigest == before_digest
+        return failed("SOURCE_CHANGED_DURING_REPLAY", "REJECTED", relative, before_digest,
+          trusted_commit, candidate_commit, candidate_inventory_digest, report, nil, nil, protected_baseline)
+      end
+      reports << { "path" => relative, "digest" => before_digest, "targets" => required_targets,
+        "report" => report, "status" => report["status"], "candidate_replay" => report["candidate_replay"],
+        "translation_replay" => report["translation_certificate_replay"] }
+    end
+    aggregate = aggregate_reports(reports)
+    manifest = generated_release_manifest(aggregate)
+    source_manifest = reports.map { |item| { "path" => item.fetch("path"), "digest" => item.fetch("digest") } }
+    receipt(aggregate, manifest, requested_path, expected_source_digest, trusted_commit,
+      candidate_commit, candidate_inventory_digest, protected_baseline, source_manifest, reports)
   rescue Errno::ENOENT, ArgumentError => error
     failed("CANDIDATE_SOURCE_INVALID", "REJECTED", source_relative_path, nil, trusted_commit,
       candidate_commit, candidate_inventory_digest, nil, nil, error.class.name)
@@ -79,6 +120,47 @@ module RubyVowTrustedCandidateReplay
     real
   end
 
+  def normalize_relative_source(relative)
+    path = Pathname(relative.to_s)
+    raise ArgumentError, "source path must be relative" if relative.to_s.empty? || path.absolute? ||
+      path.each_filename.any? { |part| part == ".." }
+    raise ArgumentError, "source must be a .rbv file" unless path.extname == ".rbv"
+    path.each_filename.to_a.join("/")
+  end
+
+  def inventory_entry_digest(inventory, relative)
+    item = inventory.find { |entry| entry.fetch("path").to_s.tr("\\", "/") == relative }
+    item && item.fetch("sha256")
+  end
+
+  def aggregate_reports(source_results)
+    reports = source_results.map { |item| item.fetch("report") }
+    translations = reports.map { |item| item["translation_certificate_replay"] }
+    translation_complete = !translations.empty? && translations.all? { |item| item && item["status"] == "CANDIDATE_REPLAYED" }
+    {
+      "target" => reports.flat_map { |item| Array(item["target"]) }.uniq.sort,
+      "input_manifest" => source_results.map { |item| { "path" => item.fetch("path"), "digest" => item.fetch("digest") } },
+      "policy_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(
+        reports.map { |item| item["policy_digest"] })),
+      "expected_keys" => reports.flat_map { |item| Array(item["expected_keys"]) }.sort,
+      "checked_keys" => reports.flat_map { |item| Array(item["checked_keys"]) }.sort,
+      "goal_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(
+        reports.map { |item| item["goal_digest"] })),
+      "proof_ref" => reports.flat_map { |item| Array(item["proof_ref"]) },
+      "obligations" => reports.flat_map { |item| Array(item["obligations"]) },
+      "translation_checks" => reports.flat_map { |item| Array(item["translation_checks"]) },
+      "translation_certificate_replay" => {
+        "status" => (translation_complete ? "CANDIDATE_REPLAYED" : "CONDITIONAL"),
+        "valid" => translation_complete,
+        "source_results" => source_results.map do |item|
+          { "path" => item.fetch("path"), "targets" => item.fetch("targets"),
+            "status" => item.dig("translation_replay", "status") }
+        end
+      },
+      "tcb" => reports.flat_map { |item| Array(item["tcb"]) }.uniq
+    }
+  end
+
   def generated_release_manifest(report)
     generated = Array(report["translation_checks"]).flat_map do |check|
       Array(check["obligations"]).filter_map do |obligation|
@@ -96,8 +178,8 @@ module RubyVowTrustedCandidateReplay
   end
 
   def receipt(report, manifest, relative_path, source_digest, trusted_commit, candidate_commit, inventory_digest,
-              protected_baseline = nil)
-    input_manifest = [{ "path" => relative_path.to_s.tr("\\", "/"), "digest" => source_digest }]
+              protected_baseline = nil, input_manifest = nil, source_results = [])
+    input_manifest ||= [{ "path" => relative_path.to_s.tr("\\", "/"), "digest" => source_digest }]
     proof_ref = report.fetch("proof_ref")
     translation_status = report.dig("translation_certificate_replay", "status") || "NOT_REPLAYED"
     full_replay = translation_status == "CANDIDATE_REPLAYED"
@@ -130,7 +212,12 @@ module RubyVowTrustedCandidateReplay
       "candidate_inventory_digest" => inventory_digest, "candidate_replay_digest" => replay_digest,
       "generated_artifacts" => manifest.fetch("generated_artifacts"),
       "candidate_proof_replay" => true, "promotion_eligible" => false, "release_promotion" => false,
-      "scope" => (full_replay ? "one candidate .rbv source; trusted pre-change target, contract, call-edge, and exit inventory preserved; full candidate target proof coverage and external approval not established" : "one candidate .rbv source; trusted IR proof replay completed; translation certificate replay incomplete; pre-change scope preserved; full candidate target proof coverage and external approval not established"),
+      "source_results" => source_results.map do |item|
+        { "path" => item.fetch("path"), "digest" => item.fetch("digest"), "targets" => item.fetch("targets"),
+          "status" => item.fetch("status"), "translation_replay_status" => item.dig("translation_replay", "status") }
+      end,
+      "required_sources" => source_results.map { |item| item.fetch("path") },
+      "scope" => (full_replay ? "all candidate target-bearing .rbv sources; every enumerated target replayed; trusted pre-change target, contract, call-edge, and exit inventory preserved; external approval not established" : "all candidate target-bearing .rbv sources enumerated; at least one proof or translation replay incomplete; pre-change scope preserved; external approval not established"),
       "status" => (full_replay ? "CANDIDATE_REPLAYED" : "CONDITIONAL"), "complete" => full_replay
     }
   end

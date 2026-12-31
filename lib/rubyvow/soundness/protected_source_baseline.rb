@@ -94,6 +94,8 @@ module RubyVow
           "baseline_digest" => baseline_digest,
           "baseline_targets" => trusted_scope.map { |item| item.fetch("target") }.uniq.sort,
           "candidate_targets" => candidate_scope.map { |item| item.fetch("target") }.uniq.sort,
+          "candidate_target_sources" => candidate_scope.group_by { |item| item.fetch("path") }
+            .sort.map { |path, items| { "path" => path, "targets" => items.map { |item| item.fetch("target") }.sort } },
           "missing_targets" => missing_targets, "changed_signatures" => changed_signatures,
           "dropped_clauses" => dropped_clauses, "dropped_exits" => dropped_exits,
           "dropped_call_edges" => dropped_calls, "unused_exclusions" => unused_exclusions
@@ -154,14 +156,6 @@ module RubyVow
           methods = rows.select { |row| row.fetch("kind") == "method" }
           targets = methods.map { |row| row.fetch("target") }
           raise ArgumentError, "duplicate verified target: #{entry.fetch('path')}" unless targets.uniq.length == targets.length
-          exits = EvidenceChecker.expected_exit_inventory(source, targets: targets).map do |exit_item|
-            node = rows.find do |row|
-              row.fetch("kind") == "node" && row.fetch("target") == exit_item.fetch("target") &&
-                row.dig("position", "offset") == exit_item.fetch("offset")
-            end
-            raise ArgumentError, "exit node missing from coverage: #{exit_item.fetch('key')}" unless node
-            { "kind" => exit_item.fetch("kind"), "content" => node.fetch("content"), "path" => node.fetch("path") }
-          end
           methods.map do |method|
             target = method.fetch("target")
             target_exits = EvidenceChecker.expected_exit_inventory(source, targets: [target]).map do |exit_item|

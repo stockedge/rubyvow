@@ -200,6 +200,90 @@ class TrustedCandidateReplayTest < Minitest::Test
     end
   end
 
+  def test_replay_visits_every_target_bearing_source_and_target
+    Dir.mktmpdir("rubyvow-all-target-replay") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      first = verified_source("FirstPolicy", "first")
+      second = verified_source("SecondPolicy", "second")
+      %w[first.rbv second.rbv].zip([first, second]).each do |name, source|
+        File.write(File.join(trusted, name), source)
+        File.write(File.join(candidate, name), source)
+      end
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      checked = []
+      fake_check = lambda do |path, **_options|
+        relative = File.basename(path)
+        checked << relative
+        target = relative == "first.rbv" ? "FirstPolicy.first" : "SecondPolicy.second"
+        { status: "SMT_VALID", target: [target], policy_digest: "p" * 64,
+          expected_keys: ["#{target}:ensures"], checked_keys: ["#{target}:ensures"],
+          goal_digest: "g" * 64, proof_ref: [{ obligation_id: target, artifact_digest: "a" * 64 }],
+          obligations: [], translation_checks: [], tcb: [],
+          candidate_replay: { status: "CANDIDATE_REPLAYED", valid: true, errors: [] },
+          translation_certificate_replay: { status: "CANDIDATE_REPLAYED" } }
+      end
+
+      receipt = with_core_check(fake_check) do
+        RubyVowTrustedCandidateReplay.replay(candidate_root: candidate, trusted_root: trusted,
+          source_relative_path: "first.rbv", trusted_commit: "a" * 40, candidate_commit: "b" * 40,
+          trusted_inventory: trusted_inventory, trusted_inventory_digest: inventory_digest_for(trusted_inventory),
+          candidate_inventory: candidate_inventory, candidate_inventory_digest: inventory_digest_for(candidate_inventory),
+          expected_source_digest: candidate_inventory.find { |item| item.fetch("path") == "first.rbv" }.fetch("sha256"))
+      end
+
+      assert_equal %w[first.rbv second.rbv], checked.sort
+      assert_equal "CANDIDATE_REPLAYED", receipt.fetch("status"), receipt.inspect
+      assert_equal %w[first.rbv second.rbv], receipt.fetch("required_sources")
+      assert_equal %w[FirstPolicy.first SecondPolicy.second], receipt.fetch("target")
+      assert_equal 2, receipt.fetch("source_results").length
+    end
+  end
+
+  def test_single_source_success_cannot_hide_another_target_source_failure
+    Dir.mktmpdir("rubyvow-all-target-replay") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      { "first.rbv" => verified_source("FirstPolicy", "first"),
+        "second.rbv" => verified_source("SecondPolicy", "second") }.each do |name, source|
+        File.write(File.join(trusted, name), source)
+        File.write(File.join(candidate, name), source)
+      end
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      fake_check = lambda do |path, **options|
+        relative = File.basename(path)
+        target = relative == "first.rbv" ? "FirstPolicy.first" : "SecondPolicy.second"
+        if relative == "first.rbv"
+          { status: "SMT_VALID", target: [target], policy_digest: "p" * 64,
+            expected_keys: [], checked_keys: [], goal_digest: "g" * 64, proof_ref: [], obligations: [],
+            translation_checks: [], tcb: [], candidate_replay: { status: "CANDIDATE_REPLAYED", valid: true, errors: [] },
+            translation_certificate_replay: { status: "CANDIDATE_REPLAYED" } }
+        else
+          { status: "UNKNOWN", target: [target], errors: [{ "code" => "FIXTURE_FAILURE" }],
+            candidate_replay: { status: "CANDIDATE_REJECTED", valid: false, errors: ["FIXTURE_FAILURE"] },
+            translation_certificate_replay: { status: "NOT_REPLAYED" } }
+        end
+      end
+
+      receipt = with_core_check(fake_check) do
+        RubyVowTrustedCandidateReplay.replay(candidate_root: candidate, trusted_root: trusted,
+          source_relative_path: "first.rbv", trusted_commit: "a" * 40, candidate_commit: "b" * 40,
+          trusted_inventory: trusted_inventory, trusted_inventory_digest: inventory_digest_for(trusted_inventory),
+          candidate_inventory: candidate_inventory, candidate_inventory_digest: inventory_digest_for(candidate_inventory),
+          expected_source_digest: candidate_inventory.find { |item| item.fetch("path") == "first.rbv" }.fetch("sha256"))
+      end
+
+      assert_equal "UNKNOWN", receipt.fetch("status")
+      assert_includes receipt.fetch("reason_codes"), "ALL_TARGET_REPLAY_INCOMPLETE"
+      assert_equal %w[first.rbv second.rbv], receipt.fetch("required_sources")
+      assert_equal "second.rbv", receipt.fetch("source_results").last.fetch("path")
+    end
+  end
+
   private
 
   def inventory_for(root)
@@ -211,5 +295,27 @@ class TrustedCandidateReplayTest < Minitest::Test
 
   def inventory_digest_for(inventory)
     RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(inventory)
+  end
+
+  def verified_source(owner, method)
+    <<~RBV
+      # rubyvow: 1
+      class #{owner}
+        verified def self.#{method}(value: Integer) -> Integer
+          ensures result >= 0
+          value
+        end
+      end
+    RBV
+  end
+
+  def with_core_check(fake_check)
+    singleton = RubyVow::Core.singleton_class
+    singleton.alias_method(:__trusted_replay_original_check, :check)
+    singleton.define_method(:check, &fake_check)
+    yield
+  ensure
+    singleton.alias_method(:check, :__trusted_replay_original_check)
+    singleton.remove_method(:__trusted_replay_original_check)
   end
 end

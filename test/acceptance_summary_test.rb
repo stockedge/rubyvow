@@ -318,6 +318,41 @@ class AcceptanceSummaryTest < Minitest::Test
     end
   end
 
+  def test_rv37_rv38_gates_run_dedicated_lean_replays_and_bind_their_sources
+    assert_equal %w[test/conformance/T49_test.rb test/lean/acceptance_soundness_test.rb], RubyVow::Acceptance::T49_TESTS
+    assert_equal %w[test/conformance/T50_test.rb test/verification/typed_totality_test.rb
+      test/lean/k_semantics_totality_test.rb], RubyVow::Acceptance::T50_TESTS
+    assert_includes RubyVow::Acceptance::T49_LEAN_SOURCES, "lean/RubyVow/AcceptanceSoundness.lean"
+    assert_includes RubyVow::Acceptance::T49_LEAN_SOURCES, "lean/RubyVow/ValueContractSoundness.lean"
+    assert_equal ["lean/RubyVow/KSemantics.lean"], RubyVow::Acceptance::T50_LEAN_SOURCES
+    assert_equal "t49", RubyVow::Acceptance.canonical_suite_name("v37")
+    assert_equal "t50", RubyVow::Acceptance.canonical_suite_name("v38")
+    refute_includes RubyVow::Acceptance::SUITES, "v37"
+    refute_includes RubyVow::Acceptance::SUITES, "v38"
+    %w[t49 v37 t50 v38].each { |name| assert RubyVow::Acceptance.supported_suite?(name), name }
+    assert_includes RubyVow::Acceptance.base_suite_tests("proofs"), "test/lean/acceptance_soundness_test.rb"
+    assert_includes RubyVow::Acceptance.base_suite_tests("proofs"), "test/lean/k_semantics_totality_test.rb"
+    assert_includes RubyVow::Acceptance.base_suite_tests("proofs"), "test/verification/typed_totality_test.rb"
+
+    status = ProcessStatus.new(true)
+    expected_runs = { "t49" => 2, "v37" => 2, "t50" => 3, "v38" => 3 }
+    expected_runs.each do |name, count|
+      tests = name.match?(/\A(?:t49|v37)\z/) ? RubyVow::Acceptance::T49_TESTS : RubyVow::Acceptance::T50_TESTS
+      outputs = tests.map { ["1 runs, 3 assertions, 0 failures, 0 errors, 0 skips\n", "", status] }
+      result = RubyVow::Acceptance.summarize_outputs(name, tests, outputs)
+      assert_equal count, result.fetch(:expected), name
+      assert_equal count, result.fetch(:executed), name
+      assert_equal count * 3, result.fetch(:assertions), name
+      assert_equal "TESTED", result.fetch(:status), name
+      refute_empty result.fetch(:test_manifest_digest), name
+    end
+
+    Dir.mktmpdir("rubyvow-incomplete-rv37") do |directory|
+      refute RubyVow::Acceptance.task_components_available?(RubyVow::Acceptance::T49_TESTS,
+        RubyVow::Acceptance::T49_LEAN_SOURCES, root: directory)
+    end
+  end
+
   def test_t37_preflight_requires_pinned_lock_artifacts_and_isolated_gem_home
     prior_artifacts = ENV["RUBYVOW_T37_ARTIFACT_DIR"]
     prior_home = ENV["RUBYVOW_T37_GEM_HOME"]

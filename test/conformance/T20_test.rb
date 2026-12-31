@@ -53,6 +53,17 @@ class T20EvidenceFormatTest < Minitest::Test
     assert_match(/duplicate suite entries/, duplicated.fetch(:message))
   end
 
+  def test_v37_v38_aliases_replay_through_single_canonical_suite_rows
+    suites = RubyVow::Acceptance::SUITES
+    assert_equal 1, suites.count("t49")
+    assert_equal 1, suites.count("t50")
+    refute_includes suites, "v37"
+    refute_includes suites, "v38"
+    assert_equal "t49", RubyVow::Acceptance.canonical_suite_name("v37")
+    assert_equal "t50", RubyVow::Acceptance.canonical_suite_name("v38")
+    assert_equal suites.length, suites.uniq.length
+  end
+
   def test_base_profile_accepts_six_named_suites_with_full_spec_scope
     suites = RubyVow::Acceptance::BASE_SUITES.map do |name|
       { "name" => name, "status" => "TESTED", "expected" => 1, "executed" => 1, "failed" => 0, "skipped" => 0 }
