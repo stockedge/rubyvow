@@ -949,6 +949,7 @@ module RubyVow
         normal_witness = find_witness(method[:params], requires + [normal_guard])
         raise ArgumentError, 'MIXED_EXIT_NONVACUOUS_NOT_ESTABLISHED' unless exception_witness && normal_witness
         env_bindings = params.map { |name| "(#{lean_string(name)}, .integer #{name})" }.join(', ')
+        admitted_environment = "[#{env_bindings}]"
         existential = params.map { |name| "(#{name} : Int)" }.join(' ')
         witness = find_witness(method[:params], requires)
         raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
@@ -965,8 +966,8 @@ module RubyVow
         witness_bindings = params.zip(witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
         normal_bindings = params.zip(normal_witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
         exception_bindings = params.zip(exception_witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
-        normal_quantified = params.zip(normal_witness).map { |name, _value| name }.join(', ')
-        exception_quantified = params.zip(exception_witness).map { |name, _value| name }.join(', ')
+        normal_quantified = normal_witness.join(', ')
+        exception_quantified = exception_witness.join(', ')
         normal_holds = requires.map do |text|
           rendered = text.dup
           params.zip(normal_witness).sort_by { |name, _value| -name.length }.each do |name, value|
@@ -985,6 +986,29 @@ module RubyVow
         exception_holds = 'True' if exception_holds.empty?
         source_term = PrismBridge.lean_k_control(source_tree)
         output_term = PrismBridge.lean_ir_control(ir_tree)
+        guard_prop = IR::Expression.new(branch[:condition]).lean
+        normal_result_term = lean_contract(branch[:return_expression], params).gsub('intAt environment', "intAt #{admitted_environment}")
+        raised_outcome = ".raised #{lean_string(branch[:exception])}"
+        normal_outcome = ".normal (.integer (#{normal_result_term}))"
+        true_outcome = branch[:raise_when_true] ? raised_outcome : normal_outcome
+        false_outcome = branch[:raise_when_true] ? normal_outcome : raised_outcome
+        contract_allowed_proof = <<~LEAN
+          by_cases hguard : #{guard_prop}
+          · have h_eval : evalIR functions #{admitted_environment} outputTerm = #{true_outcome} := by
+              simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, hguard]
+            have h_observed : outcome = evalIR functions #{admitted_environment} outputTerm := by
+              simpa [observationsIR] using observed
+            rw [h_eval] at h_observed
+            subst outcome
+            simp_all [contract, contractAllowed, precondition, intAt, lookup, hguard] <;> omega
+          · have h_eval : evalIR functions #{admitted_environment} outputTerm = #{false_outcome} := by
+              simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, hguard]
+            have h_observed : outcome = evalIR functions #{admitted_environment} outputTerm := by
+              simpa [observationsIR] using observed
+            rw [h_eval] at h_observed
+            subst outcome
+            simp_all [contract, contractAllowed, precondition, intAt, lookup, hguard] <;> omega
+        LEAN
         generated = <<~LEAN
           set_option autoImplicit false
           open RubyVow RubyVow.Soundness
@@ -1008,10 +1032,7 @@ module RubyVow
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
               subst environment
-              simp [observationsIR] at observed
-              subst outcome
-              simp [contract, contractAllowed, precondition, intAt, lookup, evalIR, outputTerm] at hpre ⊢
-              omega
+#{contract_allowed_proof.lines.map { |line| "              #{line}" }.join}
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.join(', ')}, rfl⟩
@@ -1028,7 +1049,7 @@ module RubyVow
             · exact ⟨#{normal_quantified}, rfl⟩
             · change #{normal_holds}
               first | trivial | omega
-            · simp [evalIR, outputTerm, intAt, lookup]
+            · simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, normalWitnessEnvironment]
           theorem exception_exit_nonvacuous : isAdmitted exceptionWitnessEnvironment ∧
               precondition exceptionWitnessEnvironment ∧
               evalIR functions exceptionWitnessEnvironment outputTerm = .raised #{lean_string(branch[:exception])} := by
@@ -1036,7 +1057,7 @@ module RubyVow
             · exact ⟨#{exception_quantified}, rfl⟩
             · change #{exception_holds}
               first | trivial | omega
-            · simp [evalIR, outputTerm, intAt, lookup]
+            · simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, exceptionWitnessEnvironment]
           theorem full_proof : fullKCovers policy certificate ∧
               (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
               (∀ environment, policy.admitted environment → contract.pre environment →
