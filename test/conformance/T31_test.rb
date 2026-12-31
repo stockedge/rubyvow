@@ -105,7 +105,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
           requires value >= 0
           ensures result == value
           ensures_commit result == value
-          Ledger.transaction { Ledger.create!(value: value); value }
+          Ledger.transaction { Ledger.new(value: value).save!; value }
         end
       end
     RBV
@@ -118,6 +118,7 @@ class T31TransactionDatabaseModelTest < Minitest::Test
     assert_equal 'DATABASE_MODEL_WITNESS_ONLY', obligation[:reason_codes].first
     assert_equal 7, obligation.dig(:evidence, :result)
     assert_equal [{ 'value' => 7 }], obligation.dig(:evidence, :writes_attempted)
+    assert_equal 'save!', obligation.dig(:evidence, :source_replay_events, 0, 'call')
     assert_equal [{ 'value' => 7 }], obligation.dig(:evidence, :rows_after_exit)
     assert_equal model.schema_digest, obligation.dig(:evidence, :schema_digest)
     assert_equal 1, obligation.dig(:evidence, :connection_count)

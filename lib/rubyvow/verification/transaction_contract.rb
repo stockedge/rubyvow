@@ -245,7 +245,7 @@ module RubyVow
                        end
           if write_call
             row = keyword_row(write_call, normalized_input)
-            return model_unknown('TRANSACTION_MODEL_UNSUPPORTED', 'create! arguments do not match the declared schema') unless row
+            return model_unknown('TRANSACTION_MODEL_UNSUPPORTED', 'create!/save! arguments do not match the declared schema') unless row
             begin
               pending_rows << database_model.insert_row(row, pending_rows: pending_rows)
             rescue TypeError, ArgumentError => error

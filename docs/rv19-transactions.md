@@ -5,10 +5,11 @@ obligations. Commit and rollback clauses are tied to the matching exit; a
 normal method postcondition does not satisfy either clause by itself.
 
 The supported source model is intentionally narrow. It accepts one block-form
-transaction on one declared model class, typed `create!` keyword fields, a
-scalar result expression, and an explicit `raise ActiveRecord::Rollback` for
-the rollback path. The model takes a declared SQLite or PostgreSQL adapter
-label, one connection, an isolation level, and one `IR::Relational::Schema`;
+transaction on one declared model class, typed `create!` fields or
+`new(...).save!`, a scalar result expression, and an explicit
+`raise ActiveRecord::Rollback` for the rollback path. The model takes a
+declared SQLite or PostgreSQL adapter label, one connection, an isolation
+level, and one `IR::Relational::Schema`;
 it does not open a database connection. Foreign keys,
 unknown calls, multi-table operations, dynamic SQL, and unsupported control
 flow stay `UNKNOWN`.
