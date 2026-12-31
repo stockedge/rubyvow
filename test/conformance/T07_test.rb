@@ -66,6 +66,33 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     end
   end
 
+  def test_ternary_precedence_nesting_predicate_ambiguity_and_malformed_forms
+    expression = RubyVow::IR::Expression.new('a || b ? c + 1 : d')
+    assert_equal 4, expression.evaluate('a' => false, 'b' => true, 'c' => 3, 'd' => 8)
+    assert_equal 8, expression.evaluate('a' => false, 'b' => false, 'c' => 3, 'd' => 8)
+
+    nested = RubyVow::IR::Expression.new('x > 0 ? (x > 2 ? 10 : 20) : 30')
+    assert_equal 20, nested.evaluate('x' => 1)
+    assert_equal 30, nested.evaluate('x' => -1)
+
+    ['ready? ? 1 : 0', 'x ? y', 'x ? : z', 'x : y'].each do |source|
+      assert_raises(RubyVow::IR::ParseError, source) { RubyVow::IR::Expression.new(source) }
+    end
+  end
+
+  def test_invalid_ruby_ternary_source_is_rejected_by_prism
+    source = <<~RUBY
+      class Rule
+        def self.absolute(x)
+          x < 0 ? -x :
+        end
+      end
+    RUBY
+    assert_raises(RubyVow::IR::ParseError) do
+      RubyVow::IR::RubyFlow.from_source(source, 'Rule.absolute')
+    end
+  end
+
   def test_checker_proves_each_if_else_outcome_and_finds_bad_branch
     flunk 'T07 branch proof requires RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
     valid = check("if n > 0\n  n\nelse\n  0\nend", 'result >= 0')

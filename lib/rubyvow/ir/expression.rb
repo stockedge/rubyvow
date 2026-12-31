@@ -81,9 +81,9 @@ module RubyVow
             i += 2
           elsif text[i] =~ /\s/
             i += 1
-          elsif (m = text[i..].match(/\A(?:\d+|[a-zA-Z_]\w*)/))
+          elsif (m = text[i..].match(/\A(?:\d+|[a-zA-Z_]\w*\??)/))
             tokens << Token.new(m[0] =~ /\A\d/ ? :integer : :identifier, m[0]); i += m[0].length
-          elsif (op = %w[&& || == != <= >= < > + - * ! ( )].find { |x| text[i..].start_with?(x) })
+          elsif (op = %w[&& || == != <= >= < > + - * ! ( ) ? :].find { |x| text[i..].start_with?(x) })
             tokens << Token.new(:operator, op); i += op.length
           else
             raise ParseError, "unsupported character at byte #{i}"
@@ -99,6 +99,17 @@ module RubyVow
           break if stop_at_newline && t.kind == :newline
           if t.kind == :newline
             skip_newlines
+            next
+          end
+          # Ruby's conditional operator has lower precedence than the binary
+          # operators above and associates to the right.
+          if t.value == '?' && min.zero?
+            @index += 1
+            yes = expression(0, stop_at_newline: stop_at_newline)
+            raise ParseError, 'expected : in conditional expression' unless @tokens[@index]&.value == ':'
+            @index += 1
+            no = expression(0, stop_at_newline: stop_at_newline)
+            left = [:if, left, yes, no]
             next
           end
           break unless PRECEDENCE.fetch(t.value, -1) >= min
@@ -132,6 +143,7 @@ module RubyVow
         return [:integer, Integer(t.value, 10)] if t.kind == :integer
         return [:nil] if t.kind == :identifier && t.value == 'nil'
         return [:var, t.value] if t.kind == :identifier && %w[true false].include?(t.value)
+        raise ParseError, "predicate call #{t.value} is unsupported" if t.kind == :identifier && t.value.end_with?('?')
         return [:var, t.value] if t.kind == :identifier
         if t.value == '!' || t.value == '-'
           return [:unary, t.value, expression(6, stop_at_newline: stop_at_newline)]
