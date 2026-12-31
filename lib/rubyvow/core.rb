@@ -21,6 +21,7 @@ require_relative 'verification/stack_model'
 require_relative 'dependency_closure'
 require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
+require_relative 'analysis/override_checker'
 require_relative 'analysis/enums'
 require_relative 'analysis/finite_collections'
 require_relative 'analysis/source_ownership'
@@ -170,6 +171,10 @@ module RubyVow
                         input.errors
                       end
       errors = source_errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
+      override_errors = Analysis::OverrideChecker.check(source, input.methods)
+      errors.concat(override_errors.map do |item|
+        error(item[:code], item[:message], item[:line], item[:column]).merge(file: File.expand_path(path))
+      end)
       state_result = if state_class_source
                        Verification::StateChecker.new.check(source)
                      end
@@ -241,7 +246,7 @@ module RubyVow
                  'REFUTED'
                elsif state_result&.dig(:status) == 'ERROR' || loop_result&.dig(:status) == 'ERROR'
                  'ERROR'
-                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION NO_RAISE_VIOLATION CONTRADICTORY_EXIT_DECLARATION RUBYVOW_DIALECT_REQUIRED RUBYVOW_DIALECT_UNSUPPORTED RUBYVOW_VERSION_REQUIRED].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_') }
+                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION NO_RAISE_VIOLATION CONTRADICTORY_EXIT_DECLARATION RUBYVOW_DIALECT_REQUIRED RUBYVOW_DIALECT_UNSUPPORTED RUBYVOW_VERSION_REQUIRED].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_', 'OVERRIDE_') }
                  'ERROR'
                elsif errors.any? || obligations.empty?
                  'UNKNOWN'

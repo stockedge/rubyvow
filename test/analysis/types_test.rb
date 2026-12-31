@@ -1,0 +1,187 @@
+# frozen_string_literal: true
+
+require 'minitest/autorun'
+require 'tmpdir'
+require_relative '../../lib/rubyvow/analysis/types'
+require_relative '../../lib/rubyvow/analysis/override_checker'
+require_relative '../../lib/rubyvow/frontend/source'
+require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/runtime/boundary'
+
+class RubyVowTypesTest < Minitest::Test
+  TYPES = {
+    'Natural' => { kind: 'type', base: 'Integer', refinement: 'self >= 0' },
+    'Positive' => { kind: 'type', base: 'Natural', refinement: 'self > 0' },
+    'TenantId' => { kind: 'newtype', base: 'Positive', refinement: nil }
+  }.freeze
+
+  def test_nullable_assignability_and_mutable_generic_invariance
+    types = RubyVow::Analysis::Types
+    assert types.subtype?('Integer', 'Integer?', TYPES)
+    assert types.subtype?('nil', 'Integer?', TYPES)
+    refute types.subtype?('Integer?', 'Integer', TYPES)
+    refute types.subtype?('Array[Positive]', 'Array[Integer]', TYPES)
+    refute types.subtype?('Hash[String, Positive]', 'Hash[String, Integer]', TYPES)
+    assert types.subtype?('Array[Positive]', 'Array[Positive]', TYPES)
+    assert types.subtype?('Positive', 'Integer', TYPES)
+    refute types.subtype?('TenantId', 'Integer', TYPES)
+  end
+
+  def test_frontend_accepts_well_formed_array_hash_types_and_rejects_unknown_nested_types
+    source = <<~RBV
+      # rubyvow: 2.0
+      class Collections
+        verified def self.copy(values: Array[Integer], table: Hash[String, Integer]) -> Array[Integer]
+          pure
+          ensures result == values
+          values
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('generic-types.rbv', source).parse
+    assert_empty parsed.errors
+    assert_equal ['Array[Integer]', 'Hash[String, Integer]'], parsed.methods.first[:params].map { |item| item[:type] }
+
+    invalid = source.sub('Array[Integer]', 'Array[MissingType]')
+    rejected = RubyVow::Frontend::Source.new('unknown-generic-type.rbv', invalid).parse
+    assert rejected.errors.any? { |item| item[:code] == 'UNKNOWN_TYPE' }
+  end
+
+  def test_override_parameters_are_contravariant_and_results_covariant
+    base = method_signature(['Integer'], 'Integer?')
+    valid = method_signature(['Integer?'], 'Integer')
+    assert_empty RubyVow::Analysis::Types.override_errors(base, valid, TYPES)
+
+    nullable_base = method_signature(['Integer?'], 'Integer?')
+    narrow_parameter = method_signature(['Integer'], 'Integer')
+    assert_includes RubyVow::Analysis::Types.override_errors(nullable_base, narrow_parameter, TYPES),
+      'OVERRIDE_PARAMETER_NOT_CONTRAVARIANT:x'
+    wide_result = method_signature(['Integer?'], 'Integer?')
+    refute_includes RubyVow::Analysis::Types.override_errors(base, wide_result, TYPES),
+      'OVERRIDE_RETURN_NOT_COVARIANT'
+  end
+
+  def test_override_rejects_stronger_preconditions_weaker_posts_and_effect_expansion
+    base = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'x > 0' },
+      { kind: 'ensures', text: 'result > 0' }
+    ])
+    valid = method_signature(['Integer?'], 'Positive', [
+      { kind: 'pure', text: '' }, { kind: 'ensures', text: 'result > 0' },
+      { kind: 'ensures', text: 'result < 10' }
+    ])
+    assert_empty RubyVow::Analysis::Types.override_errors(base, valid, TYPES)
+
+    stronger = method_signature(['Integer'], 'Integer?', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'x > 0' },
+      { kind: 'requires', text: 'x < 10' }, { kind: 'ensures', text: 'result > 0' }
+    ])
+    errors = RubyVow::Analysis::Types.override_errors(base, stronger, TYPES)
+    assert_includes errors, 'OVERRIDE_PRECONDITION_STRENGTHENED'
+    assert_includes errors, 'OVERRIDE_RETURN_NOT_COVARIANT'
+
+    weakened = method_signature(['Integer?'], 'Integer', [{ kind: 'pure', text: '' }])
+    errors = RubyVow::Analysis::Types.override_errors(base, weakened, TYPES)
+    assert_includes errors, 'OVERRIDE_POSTCONDITION_WEAKENED'
+
+    effectful = method_signature(['Integer?'], 'Integer', [
+      { kind: 'requires', text: 'x > 0' }, { kind: 'ensures', text: 'result > 0' }
+    ])
+    assert_includes RubyVow::Analysis::Types.override_errors(base, effectful, TYPES),
+      'OVERRIDE_EFFECT_EXPANSION'
+  end
+
+  def test_boundary_revalidates_refinement_and_mutable_collection_after_call
+    positive = RubyVow::Runtime::BoundaryMonitor.new(name: 'positive',
+      parameters: { value: 'Positive' }, requires: [], ensures: [], return_type: 'Positive', types: TYPES)
+    assert_equal 4, positive.call('value' => 4) { |env| env.fetch('value') }
+    assert_raises(RubyVow::Runtime::PreconditionViolation) do
+      positive.call('value' => 0) { |env| env.fetch('value') }
+    end
+    assert_raises(RubyVow::Runtime::PostconditionViolation) do
+      positive.call('value' => 4) { -1 }
+    end
+
+    collection = RubyVow::Runtime::BoundaryMonitor.new(name: 'mutate',
+      parameters: { values: 'Array[Positive]' }, requires: [], ensures: [], return_type: 'Bool', types: TYPES)
+    assert_raises(RubyVow::Runtime::PostconditionViolation) do
+      collection.call('values' => [1, 2]) do |env|
+        env.fetch('values') << 0
+        true
+      end
+    end
+  end
+
+  def test_boundary_monitor_can_revalidate_types_derived_from_source
+    source = <<~RBV
+      # rubyvow: 1.2
+      type Positive = Integer where self > 0
+      class SourceBoundary
+        verified def self.keep(value: Positive) -> Positive
+          pure
+          requires value > 0
+          ensures result > 0
+          value
+        end
+      end
+    RBV
+    monitor = RubyVow::Runtime::BoundaryMonitor.from_source(source, target: 'SourceBoundary.keep')
+    assert_equal 3, monitor.call('value' => 3) { |env| env.fetch('value') }
+    assert_raises(RubyVow::Runtime::PreconditionViolation) do
+      monitor.call('value' => 0) { |env| env.fetch('value') }
+    end
+  end
+
+  def test_source_derived_overrides_follow_inheritance_and_reject_incompatible_signatures
+    compatible = <<~RBV
+      # rubyvow: 1.2
+      class Parent
+        verified def self.read(value: Integer) -> Integer
+          pure
+          requires value >= 0
+          ensures result == value
+          value
+        end
+      end
+      class Child < Parent
+        verified def self.read(value: Integer?) -> Integer
+          pure
+          ensures result == value
+          value || 0
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('compatible-override.rbv', compatible).parse
+    assert_empty parsed.errors
+    assert_equal %w[Parent.read Child.read], parsed.methods.map { |method| method[:target] }
+    assert_empty RubyVow::Analysis::OverrideChecker.check(compatible, parsed.methods)
+
+    incompatible = compatible.sub('value: Integer) -> Integer', 'value: Integer?) -> Integer')
+    incompatible = incompatible.sub("class Child < Parent\n  verified def self.read(value: Integer?) -> Integer",
+      "class Child < Parent\n  verified def self.read(value: Integer) -> Integer?")
+    incompatible = incompatible.sub("pure\n    ensures result == value\n    value || 0",
+      "pure\n    requires value < 100\n    ensures result == value\n    value")
+    parsed_bad = RubyVow::Frontend::Source.new('incompatible-override.rbv', incompatible).parse
+    assert_empty parsed_bad.errors
+    errors = RubyVow::Analysis::OverrideChecker.check(incompatible, parsed_bad.methods).map { |item| item[:code] }
+    assert_includes errors, 'OVERRIDE_PARAMETER_NOT_CONTRAVARIANT:value'
+    assert_includes errors, 'OVERRIDE_RETURN_NOT_COVARIANT'
+    assert_includes errors, 'OVERRIDE_PRECONDITION_STRENGTHENED'
+
+    Dir.mktmpdir('rubyvow-override-source-') do |directory|
+      path = File.join(directory, 'override.rbv')
+      File.binwrite(path, incompatible)
+      report = RubyVow::Core.check(path)
+      assert_equal 'ERROR', report.fetch(:status), report.fetch(:errors).inspect
+      assert report.fetch(:errors).any? { |item| item[:code] == 'OVERRIDE_RETURN_NOT_COVARIANT' }
+    end
+  end
+
+  private
+
+  def method_signature(parameter_types, return_type, clauses = [])
+    clauses = [{ kind: 'pure', text: '' }] if clauses.empty?
+    { params: parameter_types.map.with_index { |type, i| { name: i.zero? ? 'x' : "x#{i}", type: type } },
+      return_type: return_type, clauses: clauses }
+  end
+end

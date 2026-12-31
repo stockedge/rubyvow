@@ -2,6 +2,7 @@
 
 require 'prism'
 require_relative '../analysis/enums'
+require_relative '../analysis/types'
 
 module RubyVow
   module Frontend
@@ -555,18 +556,19 @@ module RubyVow
           { name: m[1], type: m[3], ownership: m[2] }
         end
         parsed_return = parse_type_annotation(return_type.strip)
+        known_types = (@types || {}).merge(@records || {})
+        Array(@verified_class_names).each { |name| known_types[name] ||= { kind: 'class' } }
         supported = lambda do |type, ownership = nil|
           base = type.to_s.delete_suffix('?').split('[', 2).first
-          plain = %w[Integer Integer? Bool].include?(type) || @types&.key?(base) || @records&.key?(base)
+          plain = Analysis::Types.known_type?(type, known_types)
           return plain unless ownership
           DIALECT_LEVEL.fetch(@dialect, -1) >= DIALECT_LEVEL['1.2'] &&
-            (%w[Integer Bool Array Hash].include?(base) || @types&.key?(base) || @records&.key?(base) || @verified_class_names&.include?(base))
+            (%w[Integer Bool String Array Hash].include?(base) || @types&.key?(base) || @records&.key?(base) || @verified_class_names&.include?(base))
         end
         if parsed_return.nil? || params.any? { |p| !supported.call(p[:type], p[:ownership]) } ||
            !supported.call(parsed_return[:type], parsed_return[:ownership])
-          declared_names = (@types&.keys || []) + (@records&.keys || []) + (@verified_class_names || []) + %w[Integer Bool Array Hash]
-          all_names = params.map { |p| p[:type].delete_suffix('?').split('[', 2).first } + [parsed_return&.dig(:type).to_s.delete_suffix('?').split('[', 2).first]
-          unknown = all_names.find { |type| !declared_names.include?(type) }
+          all_types = params.map { |p| p[:type] } + [parsed_return&.dig(:type).to_s]
+          unknown = all_types.find { |type| !Analysis::Types.known_type?(type, known_types) }
           if unknown
             return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
           end
