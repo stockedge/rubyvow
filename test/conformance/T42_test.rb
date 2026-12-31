@@ -58,6 +58,29 @@ class T42LinearCleanupTest < Minitest::Test
     assert_equal "TESTED", returned.fetch("status")
   end
 
+  def test_unknown_exit_kind_cannot_claim_cleanup_coverage
+    report = Analysis.analyze(resource_paths: [{ outcome: "yielded", events: [
+      { op: "acquire", name: "owner" }, { op: "errdefer", name: "owner" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "UNKNOWN", report.fetch("status")
+    assert_includes report.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_OUTCOME_UNKNOWN"
+  end
+
+  def test_deferred_resource_allows_borrow_but_not_consuming_use
+    borrowed = Analysis.analyze(resource_paths: [{ outcome: "normal", events: [
+      { op: "acquire", name: "owner" }, { op: "defer", name: "owner" },
+      { op: "borrow", name: "owner" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "TESTED", borrowed.fetch("status")
+
+    used = Analysis.analyze(resource_paths: [{ outcome: "normal", events: [
+      { op: "acquire", name: "owner" }, { op: "defer", name: "owner" },
+      { op: "use", name: "owner" }, { op: "scope_exit" }
+    ] }])
+    assert_equal "REFUTED", used.fetch("status")
+    assert_includes used.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_USE_AFTER_DEFER"
+  end
+
   def test_nonlocal_break_and_return_run_reverse_cleanup_and_preserve_primary_error
     events = []
     scope = Runtime::ResourceScope.new([
@@ -83,5 +106,53 @@ class T42LinearCleanupTest < Minitest::Test
       failing.run { :normal }
     end
     assert_equal %w[App::B App::A], all_failures.failures.map { |item| item.fetch("name") }
+    assert_equal "release B", all_failures.primary_error.message
+    assert_same all_failures.primary_error, all_failures.cause
+  end
+
+  def test_nonlocal_return_and_next_run_cleanup
+    returns = []
+    return_scope = Runtime::ResourceScope.new([
+      { name: "App::Return", needs: [], acquire: ->(_) { :resource },
+        release: ->(_) { returns << :released } }
+    ])
+    assert_equal :returned, return_from_scope(return_scope)
+    assert_equal [:released], returns
+
+    nexts = []
+    next_scope = Runtime::ResourceScope.new([
+      { name: "App::Next", needs: [], acquire: ->(_) { :resource },
+        release: ->(_) { nexts << :released } }
+    ])
+    result = next_scope.run { next :next_value }
+    assert_equal :next_value, result
+    assert_equal [:released], nexts
+  end
+
+  def test_nested_scopes_release_inside_out_and_keep_body_error_primary
+    events = []
+    outer = Runtime::ResourceScope.new([
+      { name: "App::Outer", needs: [], acquire: ->(_) { :outer },
+        release: ->(_) { events << :release_outer; raise "outer cleanup" } }
+    ])
+    inner = Runtime::ResourceScope.new([
+      { name: "App::Inner", needs: [], acquire: ->(_) { :inner },
+        release: ->(_) { events << :release_inner; raise "inner cleanup" } }
+    ])
+
+    error = assert_raises(RuntimeError) do
+      outer.run { inner.run { raise "body failure" } }
+    end
+
+    assert_equal "body failure", error.message
+    assert_equal [:release_inner, :release_outer], events
+    assert_equal ["inner cleanup", "outer cleanup"], outer.release_errors_for(error).map { |item| item.fetch("message") }
+  end
+
+  private
+
+  def return_from_scope(scope)
+    scope.run { return :returned }
+    :unreachable
   end
 end

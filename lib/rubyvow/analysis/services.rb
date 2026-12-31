@@ -11,6 +11,7 @@ module RubyVow
     module Services
       EFFECT_KEYS = %w[needs reads writes fails].freeze
       CONSUMING_EVENTS = %w[release consume return_owned].freeze
+      RESOURCE_OUTCOMES = %w[normal return break next exception cancel].freeze
       module_function
 
       def analyze(manifest)
@@ -310,6 +311,12 @@ module RubyVow
           errors << issue("RESOURCE_PATH", "resource path #{index} needs an events array", "UNKNOWN")
           return
         end
+        outcome = path.fetch("outcome", "normal")
+        unless RESOURCE_OUTCOMES.include?(outcome)
+          errors << issue("RESOURCE_OUTCOME_UNKNOWN", "resource path #{index} has an unsupported exit outcome", "UNKNOWN")
+          obligations << obligation("resource:path:#{index}", "resource cleanup covers a declared exit", "UNKNOWN")
+          return []
+        end
         live = {}
         error_start = errors.length
         deferred = {}
@@ -334,8 +341,14 @@ module RubyVow
               live[name] = true
               deferred[name] = false
             end
-          when "use", "borrow"
-            errors << issue("RESOURCE_USE_AFTER_CONSUME", "#{name} used without ownership on path #{index}", "REFUTED") unless live[name]
+          when "use"
+            if deferred[name]
+              errors << issue("RESOURCE_USE_AFTER_DEFER", "#{name} may only be borrowed after defer on path #{index}", "REFUTED")
+            elsif !live[name]
+              errors << issue("RESOURCE_USE_AFTER_CONSUME", "#{name} used without ownership on path #{index}", "REFUTED")
+            end
+          when "borrow"
+            errors << issue("RESOURCE_USE_AFTER_CONSUME", "#{name} borrowed without ownership on path #{index}", "REFUTED") unless live[name]
           when "capture", "escape"
             if live[name]
               errors << issue("RESOURCE_ESCAPE", "linear resource #{name} escapes its owning scope on path #{index}", "REFUTED")
@@ -362,7 +375,6 @@ module RubyVow
               defer_order.map! { |deferred_name, kind| [deferred_name == name ? target : deferred_name, kind] }
             end
           when "scope_exit"
-            outcome = path.fetch("outcome", "normal")
             defer_order.reverse_each do |deferred_name, kind|
               next unless deferred[deferred_name]
               next if kind == "errdefer" && !%w[exception cancel].include?(outcome)

@@ -46,17 +46,26 @@ providers that introduce an undeclared authority root. Scope exit releases
 only successful acquisitions, in reverse topological order.
 
 T44 exercises `TaskScope` cancellation, await-once behavior, joins before
-provider release, and `VirtualScheduler`. The scheduler records logical input,
-service, and task events with virtual time, seed, and program digest. Its
-bounded queue and explicit external-event path return `UNKNOWN` when a trace
-cannot be replayed deterministically. This fixture does not model arbitrary
-OS scheduling, real clocks, or external I/O.
+provider release, and both `VirtualScheduler` and `SchedulerReplay`. The
+virtual scheduler records logical input, service, and task events with virtual
+time, seed, and program digest. Its bounded queue and explicit external-event
+path return `UNKNOWN` when a trace cannot be replayed deterministically. The
+real scheduler recorder executes Ruby threads, records task events, and can
+compare a later execution against the complete saved event list. A differing
+OS schedule returns `UNKNOWN`; it does not claim deterministic replay. Task
+cancellation is cooperative: its bound is the next explicit token checkpoint,
+with no wall-clock bound or forced interruption of arbitrary Ruby code.
 
 `RubyVow::Analysis::TraceProperties` checks the four finite history properties
-used by T45. Safety checks submitted states and reports an incomplete depth as
-`UNKNOWN`; progress checks a finite response deadline; conformance compares
+used by T45. Safety checks submitted states and labels a submitted finite state
+set `BOUNDED`, never a proof of all reachable states. Progress records each
+request's deadline and reports `UNKNOWN` when the supplied trace ends before
+the deadline; conformance compares
 the submitted model and observed event lists in both directions; and
 linearizability enumerates sequential orders that respect real-time precedence
-for up to eight completed calls. Missing completions and search-bound hits are
-`UNKNOWN`. These checks are trace-scoped and do not prove fairness, unbounded
-progress, or universal source-to-model correspondence.
+for up to eight completed calls. Its report includes the real-time precedence
+pruning certificate and order cutoff. Input digests bind each report to the
+exact submitted trace, and replay recomputes the cutoff, pruning and result.
+Missing completions and search-bound hits are `UNKNOWN`. These checks are
+trace-scoped and do not prove fairness, unbounded progress, or universal
+source-to-model correspondence.

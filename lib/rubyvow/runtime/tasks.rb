@@ -182,6 +182,10 @@ module RubyVow
         end.freeze
       end
 
+      def all_tasks_joined?
+        @closed && @tasks.all?(&:joined?)
+      end
+
       def run
         parent_error = nil
         result = nil

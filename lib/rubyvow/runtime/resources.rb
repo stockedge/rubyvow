@@ -3,11 +3,15 @@
 module RubyVow
   module Runtime
     class ResourceReleaseError < StandardError
-      attr_reader :failures
+      attr_reader :failures, :primary_error
 
       def initialize(failures)
-        @failures = failures.freeze
-        super("#{failures.length} resource release operation(s) failed")
+        first = failures.fetch(0)
+        @primary_error = first.fetch("exception")
+        @failures = failures.map do |failure|
+          failure.reject { |key, _| key == "exception" }.freeze
+        end.freeze
+        super("resource release failed in #{first.fetch('name')}: #{first.fetch('message')}")
       end
     end
 
@@ -52,9 +56,13 @@ module RubyVow
         ensure
           failures = release_all
           if primary
-            primary.instance_variable_set(:@rubyvow_resource_release_errors, failures) unless failures.empty?
+            release_errors = failures.map { |failure| failure.reject { |key, _| key == "exception" }.freeze }
+            unless failures.empty?
+              prior = primary.instance_variable_get(:@rubyvow_resource_release_errors) || []
+              primary.instance_variable_set(:@rubyvow_resource_release_errors, (prior + release_errors).freeze)
+            end
           elsif !failures.empty?
-            raise ResourceReleaseError, failures
+            raise ResourceReleaseError.new(failures), cause: failures.first.fetch("exception")
           end
         end
       end
@@ -147,7 +155,8 @@ module RubyVow
           begin
             definition.release.call(@instances.fetch(definition.name))
           rescue StandardError => error
-            failures << { "name" => definition.name, "class" => error.class.name, "message" => error.message }
+            failures << { "name" => definition.name, "class" => error.class.name,
+              "message" => error.message, "exception" => error }
           end
         end
         @instances.clear

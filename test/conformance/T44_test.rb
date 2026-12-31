@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "rubyvow/runtime/tasks"
 require "rubyvow/runtime/resources"
+require "rubyvow/runtime/scheduler_replay"
 
 class T44TaskScopeReplayTest < Minitest::Test
   Runtime = RubyVow::Runtime
@@ -86,5 +87,46 @@ class T44TaskScopeReplayTest < Minitest::Test
     assert_equal "UNKNOWN", changed.replay(first.snapshot).fetch("status")
     changed_seed = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 10)
     assert_equal "UNKNOWN", changed_seed.replay(first.snapshot).fetch("status")
+  end
+
+  def test_real_thread_replay_is_separate_and_requires_complete_event_consumption
+    program = "scope(limit: 1) { fork { work }; await(task) }"
+    run = lambda do
+      ready = Queue.new
+      release = Queue.new
+      Runtime::SchedulerReplay.capture(program_bytes: program, limit: 1,
+                                       on_await: ->(_index) { release << :go }) do |scope|
+        task = scope.fork do |_token|
+          ready << :started
+          release.pop
+          :done
+        end
+        ready.pop
+        scope.await(task)
+      end
+    end
+    first = run.call
+    assert_equal "TESTED", first.fetch("status")
+    assert_equal "CRuby_threads", first.fetch("scheduler")
+    assert_equal true, first.fetch("all_tasks_joined")
+
+    ready = Queue.new
+    release = Queue.new
+    replay = Runtime::SchedulerReplay.replay(
+      program_bytes: program, saved: first, limit: 1,
+      on_await: ->(_index) { release << :go }
+    ) do |scope|
+      task = scope.fork do |_token|
+        ready << :started
+        release.pop
+        :done
+      end
+      ready.pop
+      scope.await(task)
+    end
+    assert_equal "REPLAYED", replay.fetch("status"), replay.inspect
+    assert_equal true, replay.fetch("all_events_consumed")
+    assert_equal "cooperative_checkpoint", replay.dig("cancellation_bound", "kind")
+    assert_equal false, replay.dig("cancellation_bound", "wall_clock_bound")
   end
 end

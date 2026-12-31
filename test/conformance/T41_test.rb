@@ -69,6 +69,22 @@ class T41ServiceLayersTest < Minitest::Test
     error = assert_raises(RuntimeError) { Runtime::ResourceScope.new(defs).run { flunk "body should not run" } }
     assert_equal "acquire failed", error.message
     assert_equal [:first, :second, :release_first], events
+
+    wrapper_events = []
+    wrapped_defs = [
+      { name: "App::ClientProvider", service: "App::Client", needs: [],
+        acquire: ->(_) { wrapper_events << :acquire_base; :base },
+        release: ->(_) { wrapper_events << :release_base } },
+      { name: "App::ClientLog", service: "App::Client", wrapper_for: "App::ClientProvider",
+        needs: ["App::ClientProvider"],
+        acquire: ->(_, _) { wrapper_events << :acquire_wrapper; raise "wrapper setup failed" },
+        release: ->(_) { wrapper_events << :release_wrapper } }
+    ]
+    wrapper_error = assert_raises(RuntimeError) do
+      Runtime::ResourceScope.new(wrapped_defs).run { flunk "wrapper failure should bypass body" }
+    end
+    assert_equal "wrapper setup failed", wrapper_error.message
+    assert_equal [:acquire_base, :acquire_wrapper, :release_base], wrapper_events
   end
 
   def test_precondition_strengthening_is_refuted_and_weaker_requirement_is_accepted
