@@ -73,9 +73,16 @@ class ServicesAnalysisTest < Minitest::Test
 
   def test_resource_paths_require_single_consumption_and_model_defer_exit
     good = { resource_paths: [{ outcome: "normal", events: [
-      { op: "acquire", name: "db" }, { op: "defer", name: "db" }, { op: "use", name: "db" }, { op: "scope_exit" }
+      { op: "acquire", name: "db" }, { op: "defer", name: "db" }, { op: "borrow", name: "db" }, { op: "scope_exit" }
     ] }] }
     assert_equal "TESTED", A.analyze(good).fetch("status")
+
+    consuming_after_defer = { resource_paths: [{ outcome: "normal", events: [
+      { op: "acquire", name: "db" }, { op: "defer", name: "db" }, { op: "use", name: "db" }, { op: "scope_exit" }
+    ] }] }
+    rejected = A.analyze(consuming_after_defer)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_USE_AFTER_DEFER"
 
     bad = { resource_paths: [{ events: [
       { op: "acquire", name: "db" }, { op: "release", name: "db" }, { op: "release", name: "db" }, { op: "scope_exit" }
