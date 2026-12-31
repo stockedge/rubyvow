@@ -128,16 +128,29 @@ structure ValueAcceptanceEvidence (policy : ValueAcceptancePolicy)
     (source : ValueExpr) (expected : ValueExpr) (body : IRExpr) where
   targetKeys : List String
 
-def valueAcceptance (policy : ValueAcceptancePolicy) (source : ValueExpr)
+def valueStructureGate (policy : ValueAcceptancePolicy) (source : ValueExpr)
     (expected : ValueExpr) (body : IRExpr)
     (evidence : ValueAcceptanceEvidence policy source expected body) : Bool :=
   decide (policy.requiredTargets ≠ [] ∧ policy.requiredTargets.Nodup ∧
-    evidence.targetKeys = policy.requiredTargets ∧ expected = source ∧
+    evidence.targetKeys = policy.requiredTargets ∧
     body = lower (compileValueExpr source))
 
 def valueAdmitted (policy : ValueAcceptancePolicy) (context : TypeContext)
     (environment : Environment) : Prop :=
   HasTypedEnvironment environment context ∧ policy.precondition environment
+
+def valueSemanticallyEquivalent (policy : ValueAcceptancePolicy) (context : TypeContext)
+    (source expected : ValueExpr) : Prop :=
+  ∀ environment, HasTypedEnvironment environment context → policy.precondition environment →
+    evalValueExpr environment source = evalValueExpr environment expected
+
+/-- This proposition is the acceptance result. A structural Boolean alone is
+    insufficient: the checked semantic-equivalence proof is part of the evidence. -/
+def checkedValueAcceptance (policy : ValueAcceptancePolicy) (context : TypeContext)
+    (source expected : ValueExpr) (body : IRExpr)
+    (evidence : ValueAcceptanceEvidence policy source expected body) : Prop :=
+  valueStructureGate policy source expected body evidence = true ∧
+    valueSemanticallyEquivalent policy context source expected
 
 def valueContractAllows (environment : Environment) (expected : ValueExpr)
     (outcome : Outcome) : Prop :=
@@ -149,10 +162,11 @@ theorem value_accept_sound
     (source expected : ValueExpr) (body : IRExpr)
     (sourceTyped : ValueExprTyped context source sourceType)
     (evidence : ValueAcceptanceEvidence policy source expected body)
-    (accepted : valueAcceptance policy source expected body evidence = true)
+    (accepted : checkedValueAcceptance policy context source expected body evidence)
     (witnessEnvironment : Environment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
-    (witnessPre : policy.precondition witnessEnvironment) :
+    (witnessPre : policy.precondition witnessEnvironment)
+    :
     evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧
     policy.requiredTargets ≠ [] ∧
     (∃ environment, HasTypedEnvironment environment context ∧ policy.precondition environment) ∧
@@ -162,9 +176,10 @@ theorem value_accept_sound
        (∀ outcome, outcome ∈ observationsIR functions environment body →
           valueContractAllows environment expected outcome) ∧
        (policy.requiresTotal = true → terminates functions environment body))) := by
-  have acceptedConditions := of_decide_eq_true (by simpa [valueAcceptance] using accepted)
-  rcases acceptedConditions with ⟨targetsNonempty, targetsUnique, keysMatch, expectedMatches, bodyMatches⟩
-  subst expected
+  have acceptedConditions := of_decide_eq_true
+    (by simpa [valueStructureGate] using accepted.1)
+  have semanticEquivalence := accepted.2
+  rcases acceptedConditions with ⟨targetsNonempty, targetsUnique, keysMatch, bodyMatches⟩
   subst body
   refine ⟨keysMatch, targetsUnique, targetsNonempty,
     ⟨witnessEnvironment, witnessTyped, witnessPre⟩, ?_⟩
@@ -172,6 +187,9 @@ theorem value_accept_sound
   rcases admitted with ⟨environmentTyped, _precondition⟩
   rcases typed_value_expr_has_normal_evaluation functions sourceTyped environment environmentTyped with
     ⟨value, sourceNormal, _valueTyped⟩
+  have expectedNormal : evalValueExpr environment expected = .normal value := by
+    rw [← semanticEquivalence environment environmentTyped _precondition]
+    exact sourceNormal
   have kEval : evalK functions environment (compileValueExpr source) = .normal value :=
     (evalK_compileValueExpr_correspond functions environment source).trans sourceNormal
   have irEval : evalIR functions environment (lower (compileValueExpr source)) = .normal value :=
@@ -184,13 +202,16 @@ theorem value_accept_sound
           List.mem_singleton.mp observed
         _ = .normal value := irEval
     subst outcome
-    exact ⟨value, rfl, sourceNormal⟩
+    exact ⟨value, rfl, expectedNormal⟩
   · intro _
     exact ⟨.normal value, irEval⟩
 
 def branchExample : ValueExpr :=
+  .subtract (.variable "balance") (.variable "amount")
+
+def branchExampleExpected : ValueExpr :=
   .branch (.lessEqual (.variable "amount") (.variable "balance"))
-    (.subtract (.variable "balance") (.variable "amount"))
+    branchExample
     (.integer 0)
 
 def branchExampleContext : TypeContext :=
@@ -199,17 +220,20 @@ def branchExampleContext : TypeContext :=
 def branchExamplePolicy : ValueAcceptancePolicy := {
   requiredTargets := ["Account.withdraw"]
   requiresTotal := true
-  precondition := fun _ => True
+  precondition := fun environment =>
+    ∃ balance amount : Int,
+      lookup environment "balance" = some (.integer balance) ∧
+      lookup environment "amount" = some (.integer amount) ∧ amount ≤ balance
 }
 
 def branchExampleEvidence :
-    ValueAcceptanceEvidence branchExamplePolicy branchExample branchExample
+    ValueAcceptanceEvidence branchExamplePolicy branchExample branchExampleExpected
       (lower (compileValueExpr branchExample)) := {
   targetKeys := ["Account.withdraw"]
 }
 
-theorem branch_example_is_accepted :
-    valueAcceptance branchExamplePolicy branchExample branchExample
+theorem branch_example_structure_gate_passes :
+    valueStructureGate branchExamplePolicy branchExample branchExampleExpected
       (lower (compileValueExpr branchExample)) branchExampleEvidence = true := by
   rfl
 
@@ -221,9 +245,19 @@ theorem branch_example_is_statically_typed :
   have amountTyped : ValueExprTyped branchExampleContext (.variable "amount") .integer :=
     ValueExprTyped.var branchExampleContext "amount" .integer (by
       simp [branchExampleContext, extendTypeContext, emptyTypeContext])
+  exact ValueExprTyped.subtract balanceTyped amountTyped
+
+theorem branch_example_expected_is_statically_typed :
+    ValueExprTyped branchExampleContext branchExampleExpected .integer := by
+  have balanceTyped : ValueExprTyped branchExampleContext (.variable "balance") .integer :=
+    ValueExprTyped.var branchExampleContext "balance" .integer (by
+      simp [branchExampleContext, extendTypeContext, emptyTypeContext])
+  have amountTyped : ValueExprTyped branchExampleContext (.variable "amount") .integer :=
+    ValueExprTyped.var branchExampleContext "amount" .integer (by
+      simp [branchExampleContext, extendTypeContext, emptyTypeContext])
   exact ValueExprTyped.branch
     (ValueExprTyped.lessEqual amountTyped balanceTyped)
-    (ValueExprTyped.subtract balanceTyped amountTyped)
+    branch_example_is_statically_typed
     (ValueExprTyped.integer branchExampleContext 0)
 
 def branchExampleEnvironment : Environment :=
@@ -247,21 +281,78 @@ theorem branch_example_environment_is_typed :
     · simp [branchExampleContext, extendTypeContext, emptyTypeContext, balanceName, amountName]
         at nameHasType
 
+theorem branch_example_environment_satisfies_precondition :
+    branchExamplePolicy.precondition branchExampleEnvironment := by
+  refine ⟨9, 4, ?_, ?_, by omega⟩ <;> simp [branchExampleEnvironment, lookup]
+
+theorem branch_example_semantic_derivation :
+    valueSemanticallyEquivalent branchExamplePolicy branchExampleContext branchExample
+      branchExampleExpected := by
+  intro environment environmentTyped precondition
+  rcases precondition with ⟨balance, amount, balanceLookup, amountLookup, amountLeBalance⟩
+  have conditionTrue : decide (amount ≤ balance) = true := by simp [amountLeBalance]
+  have sourceValue : evalValueExpr environment branchExample =
+      .normal (.integer (balance - amount)) := by
+    simp [branchExample, evalValueExpr, balanceLookup, amountLookup]
+  have expectedValue : evalValueExpr environment branchExampleExpected =
+      .normal (.integer (balance - amount)) := by
+    simp [branchExampleExpected, evalValueExpr, amountLookup, balanceLookup, conditionTrue,
+      rubyTruthy, sourceValue]
+  exact sourceValue.trans expectedValue.symm
+
+theorem branch_example_is_accepted :
+    checkedValueAcceptance branchExamplePolicy branchExampleContext branchExample
+      branchExampleExpected (lower (compileValueExpr branchExample)) branchExampleEvidence :=
+  ⟨branch_example_structure_gate_passes, branch_example_semantic_derivation⟩
+
+def linearNormalFormSource : ValueExpr :=
+  .add (.subtract (.variable "balance") (.variable "amount")) (.variable "amount")
+
+def linearNormalFormExpected : ValueExpr := .variable "balance"
+
+theorem linear_normal_form_semantic_derivation {environment : Environment}
+    {balance amount : Int}
+    (balanceLookup : lookup environment "balance" = some (.integer balance))
+    (amountLookup : lookup environment "amount" = some (.integer amount)) :
+    evalValueExpr environment linearNormalFormSource =
+      evalValueExpr environment linearNormalFormExpected := by
+  have arithmetic : (balance - amount) + amount = balance := by omega
+  simp [linearNormalFormSource, linearNormalFormExpected, evalValueExpr, balanceLookup,
+    amountLookup, arithmetic]
+
 theorem branch_example_acceptance_is_sound :
     (∀ environment, valueAdmitted branchExamplePolicy branchExampleContext environment →
       ∀ outcome, outcome ∈ observationsIR (fun _ _ => Outcome.invalid) environment
         (lower (compileValueExpr branchExample)) →
-        valueContractAllows environment branchExample outcome) := by
+        valueContractAllows environment branchExampleExpected outcome) := by
   intro environment admitted outcome observed
   have sound := value_accept_sound (fun _ _ => Outcome.invalid) branchExamplePolicy
-    branchExample branchExample (lower (compileValueExpr branchExample))
-    branch_example_is_statically_typed branchExampleEvidence branch_example_is_accepted
-    branchExampleEnvironment branch_example_environment_is_typed trivial
+    branchExample branchExampleExpected (lower (compileValueExpr branchExample))
+    branch_example_is_statically_typed
+    branchExampleEvidence branch_example_is_accepted branchExampleEnvironment
+    branch_example_environment_is_typed branch_example_environment_satisfies_precondition
   exact (sound.2.2.2.2 environment admitted).2.1 outcome observed
 
 def wrongBranchExpected : ValueExpr :=
   .branch (.lessEqual (.variable "amount") (.variable "balance"))
     (.add (.variable "balance") (.variable "amount")) (.integer 0)
+
+theorem wrong_branch_has_no_equivalence_derivation :
+    ¬ valueSemanticallyEquivalent branchExamplePolicy branchExampleContext branchExample
+      wrongBranchExpected := by
+  intro equivalence
+  have mismatch := equivalence branchExampleEnvironment branch_example_environment_is_typed
+    branch_example_environment_satisfies_precondition
+  have sourceResult : evalValueExpr branchExampleEnvironment branchExample =
+      .normal (.integer 5) := by
+    simp [branchExample, evalValueExpr, branchExampleEnvironment, lookup]
+  have wrongResult : evalValueExpr branchExampleEnvironment wrongBranchExpected =
+      .normal (.integer 13) := by
+    simp [wrongBranchExpected, evalValueExpr, branchExampleEnvironment, lookup, rubyTruthy]
+  rw [sourceResult, wrongResult] at mismatch
+  have valuesMismatch : Value.integer 5 = Value.integer 13 := by injection mismatch
+  have numbersMismatch : (5 : Int) = 13 := by injection valuesMismatch
+  omega
 
 def wrongBranchEvidence :
     ValueAcceptanceEvidence branchExamplePolicy branchExample wrongBranchExpected
@@ -269,10 +360,16 @@ def wrongBranchEvidence :
   targetKeys := ["Account.withdraw"]
 }
 
+theorem wrong_branch_structure_gate_passes :
+    valueStructureGate branchExamplePolicy branchExample wrongBranchExpected
+      (lower (compileValueExpr branchExample)) wrongBranchEvidence = true := by
+  rfl
+
 theorem wrong_branch_expression_is_rejected :
-    valueAcceptance branchExamplePolicy branchExample
-      wrongBranchExpected (lower (compileValueExpr branchExample)) wrongBranchEvidence = false := by
-  decide
+    ¬ checkedValueAcceptance branchExamplePolicy branchExampleContext branchExample
+      wrongBranchExpected (lower (compileValueExpr branchExample)) wrongBranchEvidence := by
+  intro accepted
+  exact wrong_branch_has_no_equivalence_derivation accepted.2
 
 theorem unbound_variable_has_no_static_derivation :
     ¬ ValueExprTyped emptyTypeContext (.variable "missing") .integer := by
@@ -302,9 +399,14 @@ end RubyVow.Soundness
 #print axioms RubyVow.Soundness.evalK_compileValueExpr_correspond
 #print axioms RubyVow.Soundness.value_accept_sound
 #print axioms RubyVow.Soundness.branch_example_is_accepted
+#print axioms RubyVow.Soundness.branch_example_structure_gate_passes
 #print axioms RubyVow.Soundness.branch_example_acceptance_is_sound
 #print axioms RubyVow.Soundness.wrong_branch_expression_is_rejected
+#print axioms RubyVow.Soundness.wrong_branch_structure_gate_passes
+#print axioms RubyVow.Soundness.wrong_branch_has_no_equivalence_derivation
 #print axioms RubyVow.Soundness.wrong_value_fails_value_contract
+#print axioms RubyVow.Soundness.branch_example_semantic_derivation
+#print axioms RubyVow.Soundness.linear_normal_form_semantic_derivation
 #print axioms RubyVow.Soundness.valueExpr_compiles_to_typedK
 #print axioms RubyVow.Soundness.typed_value_expr_has_normal_evaluation
 #print axioms RubyVow.Soundness.branch_example_is_statically_typed

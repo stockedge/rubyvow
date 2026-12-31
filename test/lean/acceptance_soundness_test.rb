@@ -40,7 +40,10 @@ class AcceptanceSoundnessTest < Minitest::Test
       wrong_branch_expression_is_rejected wrong_value_fails_value_contract
       valueExpr_compiles_to_typedK typed_value_expr_has_normal_evaluation
       branch_example_is_statically_typed branch_example_environment_is_typed
-      unbound_variable_has_no_static_derivation wrong_operand_type_has_no_static_derivation].each do |theorem|
+      unbound_variable_has_no_static_derivation wrong_operand_type_has_no_static_derivation
+      branch_example_semantic_derivation linear_normal_form_semantic_derivation
+      branch_example_structure_gate_passes wrong_branch_structure_gate_passes
+      wrong_branch_has_no_equivalence_derivation].each do |theorem|
       assert_match(/RubyVow\.Soundness\.#{theorem}.*(?:does not depend on any axioms|depends on axioms: \[[^\]]*\])/i,
         output)
     end
