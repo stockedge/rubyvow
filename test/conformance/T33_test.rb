@@ -52,6 +52,12 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     assert_equal 'REFUTED', result[:status], result.inspect
     assert_equal true, result.dig(:obligations, 0, :counterexample, :mismatch)
     assert_equal 'independent Prism replay', result.dig(:obligations, 0, :counterexample, :witness_source)
+
+    external_raise = "class Rule\n def self.left(x)\n mailer.send(x)\n x\n end\nend"
+    raised = compare(external_raise, "class Rule\n def self.right(x)\n raise TypeError\n end\nend",
+                     inputs: [{ 'x' => 1, 'responses' => { 'mailer.send' => { 'exception' => 'TypeError' } } }])
+    assert_equal 'REFUTED', raised[:status]
+    assert_equal 'TypeError', raised.dig(:obligations, 0, :counterexample, :left, :result, :exception)
   end
 
   def test_equivalent_branch_rewrite_is_proved_for_all_integer_inputs
@@ -59,6 +65,8 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     right = "class Rule\n def self.right(x)\n mailer.ping(x)\n x\n end\nend"
     result = compare(left, right, inputs: (-2..2).map { |x| { 'x' => x } })
     assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal Digest::SHA256.hexdigest(left), result.dig(:source_digests, :left)
+    assert_equal Digest::SHA256.hexdigest(right), result.dig(:source_digests, :right)
     assert result.dig(:obligations, 0, :evidence, :lean_valid)
     lean_source = result.dig(:obligations, 0, :evidence, :lean_source)
     assert_includes lean_source, 'inductive Observation where'
@@ -126,5 +134,10 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     unsupported = compare("class Rule\n def self.left(x)\n helper(x)\n end\nend",
                           "class Rule\n def self.right(x)\n helper(x)\n end\nend")
     assert_equal 'UNKNOWN', unsupported[:status], unsupported.inspect
+
+    elsif_source = "class Rule\n def self.left(x)\n if x > 1\n 1\n elsif x > 0\n 2\n else\n 3\n end\n end\nend"
+    elsif_result = compare(elsif_source, elsif_source.sub('left', 'right'), inputs: [{ 'x' => 1 }])
+    assert_equal 'UNKNOWN', elsif_result[:status]
+    assert_includes elsif_result[:reason_codes], 'EFFECTFUL_EQUIV_UNSUPPORTED'
   end
 end

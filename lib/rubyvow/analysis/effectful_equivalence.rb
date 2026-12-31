@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'digest'
+
 module RubyVow
   module Analysis
     # Restricted interpreter for T33 trace comparison. It records observable
@@ -19,13 +21,14 @@ module RubyVow
       module_function
 
       def compare(left_source, right_source, target_a:, target_b:, inputs:)
+        source_digests = { left: Digest::SHA256.hexdigest(left_source.to_s), right: Digest::SHA256.hexdigest(right_source.to_s) }
         left = method_for(left_source, target_a)
         right = method_for(right_source, target_b)
         raise ArgumentError, 'method parameters differ' unless left[:params] == right[:params]
-        symbolic = symbolic_compare(left, right, target_a, target_b, inputs)
-        return symbolic if symbolic
+        symbolic = symbolic_compare(left, right, target_a, target_b, inputs, source_digests)
+        return symbolic.merge(source_digests: source_digests) if symbolic
         if inputs.empty?
-          return { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+          return { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
                    obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
                                   status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'not_executed',
                                   counterexample: nil, evidence: { compared_inputs: 0 }, assumptions: [], reason_codes: ['NO_REPLAY_INPUTS'] }],
@@ -38,7 +41,7 @@ module RubyVow
           { input: input, left: l, right: r, mismatch: mismatch }
         end
         counterexample = results.find { |result| result[:mismatch] }
-        { schema: 3, target: [target_a, target_b], status: counterexample ? 'REFUTED' : 'TESTED',
+        { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: counterexample ? 'REFUTED' : 'TESTED',
           scope: 'finite input and external-response set', complete: false,
           obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
                          status: counterexample ? 'REFUTED' : 'TESTED', backend: 'independent_prism_trace_interpreter',
@@ -47,17 +50,17 @@ module RubyVow
                          assumptions: ['finite supplied input set', 'finite supplied external response map'], reason_codes: [] }],
           reason_codes: counterexample ? ['OBSERVABLE_TRACE_MISMATCH'] : [] }
       rescue MissingObservation => error
-        { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+        { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
           obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
                          status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'unknown',
                          counterexample: nil, evidence: {}, assumptions: [], reason_codes: ['MISSING_EXTERNAL_OBSERVATION'] }],
           reason_codes: ['MISSING_EXTERNAL_OBSERVATION'], errors: [{ code: 'MISSING_EXTERNAL_OBSERVATION', message: error.message }] }
       rescue ArgumentError => error
-        { schema: 3, target: [target_a, target_b], status: 'UNKNOWN', scope: 'source', complete: false,
+        { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
           obligations: [], errors: [{ code: 'EFFECTFUL_EQUIV_UNSUPPORTED', message: error.message }], reason_codes: ['EFFECTFUL_EQUIV_UNSUPPORTED'] }
       end
 
-      def symbolic_compare(left, right, target_a, target_b, replay_inputs)
+      def symbolic_compare(left, right, target_a, target_b, replay_inputs, source_digests)
         left_paths = trace_paths(left[:body])
         right_paths = trace_paths(right[:body])
         if (left_paths + right_paths).any? { |path| path[:events].any? { |event| event[:kind] == 'yield' } } && !yield_responses_supplied?(replay_inputs)
@@ -100,6 +103,7 @@ module RubyVow
                        status: 'CONDITIONAL', backend: 'lean', assurance: 'kernel_checked_generated_trace_model', scope: 'translated source-derived symbolic path trace',
                        evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], path_pairs: pairs.length,
                                    left_path_count: left_paths.length, right_path_count: right_paths.length,
+                                   source_digests: source_digests,
                                    history_relation: 'complete deterministic path partitions; source-derived observation lists proved equal for every input' },
                        assumptions: ['Prism trace extraction and pure path-condition lowering', 'external responses are shared between matching call sites'], counterexample: nil, reason_codes: ['TRACE_TRANSLATION_TCB'] }
         obligation[:reason_codes] = ['TRACE_TRANSLATION_TCB']
@@ -533,7 +537,18 @@ module RubyVow
         label = node.receiver.slice.to_s
         events << ['call', label, name, values]
         response_key = "#{label}.#{name}"
-        responses.fetch(response_key) { ExternalRef.new("unobserved:#{response_key}") }
+        response = responses.fetch(response_key) { responses.fetch(response_key.to_sym) { ExternalRef.new("unobserved:#{response_key}") } }
+        if response.is_a?(Hash)
+          response = response.transform_keys(&:to_s)
+          if response.keys == ['exception'] && response['exception'].is_a?(String)
+            raise Raised, response['exception']
+          elsif response.keys == ['value']
+            response = response['value']
+          else
+            raise MissingObservation, 'external response must select one value or exception'
+          end
+        end
+        response
       end
 
       def exception_name(node)
