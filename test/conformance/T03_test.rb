@@ -75,4 +75,158 @@ class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
       assert_equal runtime_result, obligation.dig(:counterexample, 'result')
     end
   end
+
+  def test_bool_contract_has_the_same_core_result_in_comment_inline_and_sidecar_inputs
+    Dir.mktmpdir('rubyvow-t03-bool-parity') do |dir|
+      comment = File.join(dir, 'comment.rb')
+      inline = File.join(dir, 'inline.rbv')
+      implementation = File.join(dir, 'implementation.rb')
+      sidecar = File.join(dir, 'contract.rbvs')
+      File.write(comment, <<~RUBY)
+        class T03Parity
+          # @vow verified (flag: Bool) -> Bool
+          # @pure
+          # @ensures result == flag
+          def self.identity(flag:)
+            flag
+          end
+        end
+      RUBY
+      File.write(inline, <<~RBV)
+        # rubyvow: 1
+        class T03Parity
+          verified def self.identity(flag: Bool) -> Bool
+            pure
+            ensures result == flag
+            flag
+          end
+        end
+      RBV
+      File.write(implementation, <<~RUBY)
+        class T03Parity
+          def self.identity(flag:)
+            flag
+          end
+        end
+      RUBY
+      File.write(sidecar, <<~RBVS)
+        spec T03Parity.identity
+        verified (flag: Bool) -> Bool
+          pure
+          ensures result == flag
+        end
+      RBVS
+
+      reports = [RubyVow::Core.check(comment), RubyVow::Core.check(inline), RubyVow::Core.check(sidecar, source_path: implementation)]
+      summaries = reports.map do |report|
+        [report[:status], report[:target], report[:obligations].map { |item| [item[:claim], item[:status]] }]
+      end
+      assert_equal summaries.first, summaries[1]
+      assert_equal summaries.first, summaries[2]
+      assert_equal 'SMT_VALID', summaries.first.first, reports.map { |report| [report[:status], report[:errors], report[:reason_codes]] }.inspect
+    end
+  end
+
+  def test_known_nullable_syntax_parses_in_all_contract_inputs_and_guarded_core_proves
+    Dir.mktmpdir('rubyvow-t03-nullable-parity') do |dir|
+      comment = File.join(dir, 'comment.rb')
+      inline = File.join(dir, 'inline.rbv')
+      implementation = File.join(dir, 'implementation.rb')
+      sidecar = File.join(dir, 'contract.rbvs')
+      File.write(comment, <<~RUBY)
+        class T03NullableParity
+          # @vow verified (value: Integer?) -> Integer
+          # @requires value != nil
+          # @ensures result == value
+          def self.identity(value:)
+            value
+          end
+        end
+      RUBY
+      File.write(inline, <<~RBV)
+        # rubyvow: 1
+        class T03NullableParity
+          verified def self.identity(value: Integer?) -> Integer
+            requires value != nil
+            ensures result == value
+            value
+          end
+        end
+      RBV
+      File.write(implementation, <<~RUBY)
+        class T03NullableParity
+          def self.identity(value:)
+            value
+          end
+        end
+      RUBY
+      File.write(sidecar, <<~RBVS)
+        spec T03NullableParity.identity
+        verified (value: Integer?) -> Integer
+          requires value != nil
+          ensures result == value
+        end
+      RBVS
+
+      parsed = [
+        RubyVow::Frontend::Source.new(comment, File.read(comment)).parse,
+        RubyVow::Frontend::Source.new(inline, File.read(inline)).parse,
+        RubyVow::Frontend::Source.new(sidecar, File.read(sidecar), source_path: implementation).parse
+      ]
+      assert parsed.all? { |result| result.errors.empty? }, parsed.map(&:errors).inspect
+      assert parsed.all? { |result| result.methods.first[:params].first[:type] == 'Integer?' }
+      guarded = RubyVow::Core.check(inline)
+      assert_equal 'SMT_VALID', guarded[:status], guarded[:reason_codes].inspect
+    end
+  end
+
+  def test_unknown_and_malformed_method_types_are_rejected_in_each_input_form
+    %w[MissingTenant Array\[\]].each do |type|
+      Dir.mktmpdir('rubyvow-t03-type-reject') do |dir|
+        comment = File.join(dir, 'comment.rb')
+        inline = File.join(dir, 'inline.rbv')
+        implementation = File.join(dir, 'implementation.rb')
+        sidecar = File.join(dir, 'contract.rbvs')
+        File.write(comment, "class T03Bad\n  # @vow verified (value: #{type}) -> Integer\n  # @ensures result == 1\n  def self.value(value:)\n    1\n  end\nend\n")
+        File.write(inline, "# rubyvow: 1\nclass T03Bad\n  verified def self.value(value: #{type}) -> Integer\n    ensures result == 1\n    1\n  end\nend\n")
+        File.write(implementation, "class T03Bad\n  def self.value(value:)\n    1\n  end\nend\n")
+        File.write(sidecar, "spec T03Bad.value\nverified (value: #{type}) -> Integer\n  ensures result == 1\nend\n")
+        inputs = [
+          RubyVow::Frontend::Source.new(comment, File.read(comment)).parse,
+          RubyVow::Frontend::Source.new(inline, File.read(inline)).parse,
+          RubyVow::Frontend::Source.new(sidecar, File.read(sidecar), source_path: implementation).parse
+        ]
+        assert inputs.all? { |result| !result.errors.empty? }, "#{type} unexpectedly parsed in every form"
+        refute inputs.any? { |result| result.errors.empty? && !result.methods.empty? }, "#{type} unexpectedly produced a method"
+        if type == 'MissingTenant'
+          report = RubyVow::Core.check(inline)
+          assert_equal 'ERROR', report[:status]
+          assert_includes report[:reason_codes], 'UNKNOWN_TYPE'
+        end
+      end
+    end
+  end
+
+  def test_known_but_unimplemented_string_types_are_not_claimed_proved
+    Dir.mktmpdir('rubyvow-t03-string') do |dir|
+      comment = File.join(dir, 'comment.rb')
+      inline = File.join(dir, 'inline.rbv')
+      implementation = File.join(dir, 'implementation.rb')
+      sidecar = File.join(dir, 'contract.rbvs')
+      File.write(comment, "class T03String\n  # @vow verified (value: String) -> String\n  # @pure\n  # @ensures result == value\n  def self.identity(value:)\n    value\n  end\nend\n")
+      File.write(inline, "# rubyvow: 1\nclass T03String\n  verified def self.identity(value: String) -> String\n    pure\n    ensures result == value\n    value\n  end\nend\n")
+      File.write(implementation, "class T03String\n  def self.identity(value:)\n    value\n  end\nend\n")
+      File.write(sidecar, "spec T03String.identity\nverified (value: String) -> String\n  pure\n  ensures result == value\nend\n")
+      parsed = [
+        RubyVow::Frontend::Source.new(comment, File.read(comment)).parse,
+        RubyVow::Frontend::Source.new(inline, File.read(inline)).parse,
+        RubyVow::Frontend::Source.new(sidecar, File.read(sidecar), source_path: implementation).parse
+      ]
+      assert parsed.all? { |result| result.errors.empty? }, parsed.map(&:errors).inspect
+      assert parsed.all? { |result| result.methods.first[:params].first[:type] == 'String' }
+      reports = [RubyVow::Core.check(comment), RubyVow::Core.check(inline), RubyVow::Core.check(sidecar, source_path: implementation)]
+      assert reports.all? { |report| report[:status] == 'UNKNOWN' }, reports.map { |report| [report[:status], report[:reason_codes]] }.inspect
+      assert reports.all? { |report| report[:reason_codes].include?('TYPE_BACKEND_UNSUPPORTED') }
+    end
+  end
 end

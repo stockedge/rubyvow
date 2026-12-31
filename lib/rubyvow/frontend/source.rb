@@ -393,7 +393,7 @@ module RubyVow
           target = spec[1]
           j = ix + 1
           while j < lines.length && lines[j].strip.empty?; j += 1; end
-          sig = lines[j]&.match(/^\s*(verified|total)\s+\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/)
+          sig = lines[j]&.match(/^\s*(verified|total)\s+\((.*?)\)\s*->\s*(.+?)\s*$/)
           unless sig
             errors << { code: 'INVALID_SIDECAR', message: 'Expected a verified typed signature after spec target', line: j + 1, column: 0 }
             next
@@ -412,17 +412,23 @@ module RubyVow
             end
             j += 1
           end
-          params = params_text.split(',').map do |item|
-            m = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
-            m && { name: m[1], type: m[2], ownership: nil }
-          end
+          known_types = contract_type_declarations
+          params = parse_contract_parameters(params_text)
+          parsed_return = parse_type_annotation(return_type.strip)
           definition = defs.find { |d| d[:target] == target }
           unless definition
             errors << { code: 'TARGET_NOT_FOUND', message: "No implementation for #{target}", line: ix + 1, column: 0 }
             next
           end
-          unless params.all? && params.all? { |p| p[:type] == 'Integer' } && return_type.strip == 'Integer'
-            errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: j + 1, column: 0 }
+          unless params.all? && parsed_return && parsed_return[:ownership].nil?
+            errors << { code: 'INVALID_TYPE_ANNOTATION', message: 'Expected a supported named, nullable, or generic type annotation', line: j + 1, column: 0 }
+            next
+          end
+          unknown = (params.map { |p| p[:type] } + [parsed_return[:type]]).find do |type|
+            !Analysis::Types.known_type?(type, known_types)
+          end
+          if unknown
+            errors << { code: 'UNKNOWN_TYPE', message: "Unknown method type #{unknown}", line: j + 1, column: 0 }
             next
           end
           body = definition[:body]
@@ -431,7 +437,8 @@ module RubyVow
             next
           end
           methods << { mode: mode, target: target, name: definition[:name], class_name: definition[:class_name], singleton: definition[:singleton],
-                       params: params, return_type: return_type.strip, clauses: clauses, body: body.strip,
+                       params: params, return_type: parsed_return[:type], return_ownership: parsed_return[:ownership], types: known_types,
+                       clauses: clauses, body: body.strip,
                        body_line: definition[:line] + 1, header_line: j + 1 }
         end
         duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
@@ -480,16 +487,22 @@ module RubyVow
             next
           end
           definition = adjacent.first
-          params = contract[:params].split(',').map do |item|
-            p = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
-            p && { name: p[1], type: p[2], ownership: nil }
-          end
+          known_types = contract_type_declarations
+          params = parse_contract_parameters(contract[:params])
+          parsed_return = parse_type_annotation(contract[:return_type])
           unless params.all? && params.map { |parameter| parameter[:name] } == definition[:parameter_names]
             errors << { code: 'ANNOTATION_SIGNATURE_MISMATCH', message: 'Comment contract parameter names must match the adjacent Ruby method signature in order', line: contract[:line], column: 0 }
             next
           end
-          unless params.all? && params.all? { |p| p[:type] == 'Integer' } && contract[:return_type] == 'Integer'
-            errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: contract[:line], column: 0 }
+          unless parsed_return && parsed_return[:ownership].nil?
+            errors << { code: 'INVALID_TYPE_ANNOTATION', message: 'Expected a supported named, nullable, or generic type annotation', line: contract[:line], column: 0 }
+            next
+          end
+          unknown = (params.map { |p| p[:type] } + [parsed_return[:type]]).find do |type|
+            !Analysis::Types.known_type?(type, known_types)
+          end
+          if unknown
+            errors << { code: 'UNKNOWN_TYPE', message: "Unknown method type #{unknown}", line: contract[:line], column: 0 }
             next
           end
           body = definition[:body]
@@ -504,7 +517,8 @@ module RubyVow
           end
           {
             mode: contract[:mode], target: definition[:target], name: definition[:name], class_name: definition[:class_name],
-            singleton: definition[:singleton], params: params, return_type: contract[:return_type], clauses: contract[:clauses],
+            singleton: definition[:singleton], params: params, return_type: parsed_return[:type], return_ownership: parsed_return[:ownership],
+            types: known_types, clauses: contract[:clauses],
             body: body.strip, body_line: definition[:line] + 1, header_line: contract[:line]
           }
         end
@@ -598,34 +612,51 @@ module RubyVow
       end
 
       def parse_type_annotation(text)
-        match = text.to_s.strip.match(/\A(?:(owned|readonly|immutable)\s+)?([A-Z]\w*(?:::[A-Z]\w*)*(?:\[.*\])?\??)\z/)
-        match && { ownership: match[1], type: match[2] }
+        match = text.to_s.strip.match(/\A(?:(owned|readonly|immutable)\s+)?(.+)\z/)
+        return nil unless match
+        type = match[2].strip
+        return nil unless Analysis::Types.parse_type(type)
+        { ownership: match[1], type: type }
+      end
+
+      def parse_contract_parameters(text, allow_ownership: false)
+        split_type_list(text).map do |item|
+          match = item.strip.match(/\A([a-z_]\w*)\s*:\s*(.+)\z/)
+          next nil unless match
+          annotation = parse_type_annotation(match[2])
+          next nil unless annotation
+          next nil if annotation[:ownership] && !allow_ownership
+          { name: match[1], type: annotation[:type], ownership: annotation[:ownership] }
+        end
+      end
+
+      def contract_type_declarations
+        known = (@types || {}).merge(@records || {})
+        Array(@verified_class_names).each { |name| known[name] ||= { kind: 'class' } }
+        known
       end
 
       def read_method(lines, start, header, klass)
         mode, singleton, name, params_text, return_type = header.captures
-        params = split_type_list(params_text).map do |item|
-          m = item.strip.match(/\A([a-z_]\w*)\s*:\s*(?:(owned|readonly|immutable)\s+)?([A-Z]\w*(?:::[A-Z]\w*)*(?:\[.*\])?\??)\z/)
-          return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
-          { name: m[1], type: m[3], ownership: m[2] }
-        end
+        params = parse_contract_parameters(params_text, allow_ownership: true)
+        return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless params.all?
         parsed_return = parse_type_annotation(return_type.strip)
+        return [nil, start, err('INVALID_TYPE_ANNOTATION', 'Return type annotation is malformed', start, 0)] unless parsed_return
         known_types = (@types || {}).merge(@records || {})
         Array(@verified_class_names).each { |name| known_types[name] ||= { kind: 'class' } }
-        supported = lambda do |type, ownership = nil|
+        all_types = params.map { |parameter| parameter[:type] } + [parsed_return&.dig(:type).to_s]
+        unknown = all_types.find { |type| !Analysis::Types.known_type?(type, known_types) }
+        if unknown
+          return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
+        end
+        supported_ownership = lambda do |type, ownership = nil|
           base = type.to_s.delete_suffix('?').split('[', 2).first
-          plain = Analysis::Types.known_type?(type, known_types)
-          return plain unless ownership
+          return true unless ownership
           DIALECT_LEVEL.fetch(@dialect, -1) >= DIALECT_LEVEL['1.2'] &&
             (%w[Integer Bool String Array Hash].include?(base) || @types&.key?(base) || @records&.key?(base) || @verified_class_names&.include?(base))
         end
-        if parsed_return.nil? || params.any? { |p| !supported.call(p[:type], p[:ownership]) } ||
-           !supported.call(parsed_return[:type], parsed_return[:ownership])
-          all_types = params.map { |p| p[:type] } + [parsed_return&.dig(:type).to_s]
-          unknown = all_types.find { |type| !Analysis::Types.known_type?(type, known_types) }
-          if unknown
-            return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
-          end
+        if params.any? { |p| !supported_ownership.call(p[:type], p[:ownership]) } ||
+           !supported_ownership.call(parsed_return[:type], parsed_return[:ownership])
           return [nil, start, err('UNSUPPORTED_TYPES', 'The verification kernel supports Integer and Bool parameters and results', start, 0)]
         end
         clauses = []

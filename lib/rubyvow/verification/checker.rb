@@ -30,6 +30,17 @@ module RubyVow
         end
         types = @method[:types] || {}
         nullable_guards = nullable_guard_names
+        return_sort = kernel_sort(@method[:return_type], types)
+        return unknown_result('TYPE_BACKEND_UNSUPPORTED', "The verification backend does not model #{@method[:return_type]} values") unless return_sort
+        unsupported_parameter = @method[:params].find do |parameter|
+          kernel_sort(parameter[:type], types, nullable: nullable_guards.include?(parameter[:name])).nil?
+        end
+        if unsupported_parameter
+          if unsupported_parameter[:type].to_s.end_with?('?') && !nullable_guards.include?(unsupported_parameter[:name])
+            return unknown_result('NULLABLE_NOT_NARROWED', "Nullable parameter #{unsupported_parameter[:name]} reaches the verification backend without a non-nil precondition")
+          end
+          return unknown_result('TYPE_BACKEND_UNSUPPORTED', "The verification backend does not model #{unsupported_parameter[:type]} parameter values")
+        end
         pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }.reject { |text| nullable_guard_text?(text) }
         @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
         declared_posts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| expand_specfuns(c[:text]) }
@@ -76,7 +87,9 @@ module RubyVow
         end
         raise IR::ParseError, 'Contract or body expression uses unsupported syntax' unless pre && posts.all?
 
-        declarations = @method[:params].map { |p| "(declare-const #{p[:name]} #{p[:type] == 'Bool' ? 'Bool' : 'Int'})" }.join("\n")
+        declarations = @method[:params].map do |parameter|
+          "(declare-const #{parameter[:name]} #{kernel_sort(parameter[:type], types, nullable: nullable_guards.include?(parameter[:name]))})"
+        end.join("\n")
         smt = Z3.new
         domain = smt.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})")
         witness = find_witness(params, pre)
@@ -331,6 +344,22 @@ module RubyVow
       end
 
       def parse(text) = IR::Expression.new(text)
+
+      def kernel_sort(type, declarations, nullable: false)
+        text = type.to_s
+        is_nullable = text.end_with?('?')
+        return nil if is_nullable && !nullable
+        current = text.delete_suffix('?')
+        seen = []
+        while (definition = declarations[current])
+          return nil if seen.include?(current)
+          seen << current
+          current = definition[:base].to_s
+        end
+        return 'Int' if current == 'Integer'
+        return 'Bool' if current == 'Bool'
+        nil
+      end
 
       # Support one straight-line if/else expression. Nested control flow,
       # additional statements, rescue, and ensure stay explicitly unsupported.
