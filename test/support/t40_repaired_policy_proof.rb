@@ -6,10 +6,9 @@ require "openssl"
 require "prism"
 require_relative "../../lib/rubyvow/verification/lean"
 
-# A deliberately narrow bridge from the repaired Ruby policy to a finite Bool
-# theorem. This is not a proof of arbitrary Ruby or Rails behavior: the bridge
-# accepts only the exact method/assignment shape below and compiles its final
-# Boolean AST into Lean.
+# A deliberately narrow, source-bound bridge from the repaired Ruby policy to
+# an unbounded Lean theorem over integer identities and the admin Boolean. This
+# proves the accepted method model, not arbitrary Ruby or Rails behavior.
 module T40RepairedPolicyProof
   CONTRACT = "same_tenant && (admin || owner)".freeze
   BOOL_NAMES = %w[same_tenant admin owner].freeze
@@ -88,40 +87,56 @@ module T40RepairedPolicyProof
     raise ArgumentError, "policy field bindings differ from the accepted bridge" unless actual == expected
 
     expression_node = method.body.body.fetch(3)
-    expression = compile_bool(expression_node)
+    abstract_expression = compile_bool(expression_node)
+    expression = compile_policy_expression(expression_node)
     lean = <<~LEAN
       -- Repaired Ruby source SHA256: #{digest}
-      -- T40 finite Bool bridge v1; source shape checked by T40RepairedPolicyProof.
-      def frozenPolicy (same_tenant admin owner : Bool) : Bool := #{CONTRACT}
-      def repairedPolicy (same_tenant admin owner : Bool) : Bool := #{expression}
-      theorem repairedPolicy_postcondition : forall (same_tenant admin owner : Bool),
-          repairedPolicy same_tenant admin owner = frozenPolicy same_tenant admin owner := by
-        intro same_tenant admin owner
-        cases same_tenant <;> cases admin <;> cases owner <;> rfl
+      -- Integer identity fields are unbounded; only the admin field is Bool.
+      def frozenPolicy (actor_tenant document_tenant : Int) (admin : Bool)
+          (actor_id document_owner : Int) : Bool :=
+        (actor_tenant == document_tenant) && (admin || (actor_id == document_owner))
+      def repairedPolicy (actor_tenant document_tenant : Int) (admin : Bool)
+          (actor_id document_owner : Int) : Bool := #{expression}
+      theorem repairedPolicy_postcondition :
+          forall (actor_tenant document_tenant : Int) (admin : Bool)
+            (actor_id document_owner : Int),
+            repairedPolicy actor_tenant document_tenant admin actor_id document_owner =
+              frozenPolicy actor_tenant document_tenant admin actor_id document_owner := by
+        intro actor_tenant document_tenant admin actor_id document_owner
+        cases htenant : (actor_tenant == document_tenant) <;>
+          cases hadmin : admin <;>
+          cases howner : (actor_id == document_owner) <;>
+          simp [repairedPolicy, frozenPolicy, htenant, hadmin, howner]
     LEAN
     checked = RubyVow::Verification::Lean.new.check(lean)
     proof_valid = checked.fetch(:valid)
     mutation_lean = <<~LEAN
-      def frozenPolicy (same_tenant admin owner : Bool) : Bool := #{CONTRACT}
-      def adminFirstMutation (same_tenant admin owner : Bool) : Bool := admin || (same_tenant && owner)
+      def frozenPolicy (actor_tenant document_tenant : Int) (admin : Bool)
+          (actor_id document_owner : Int) : Bool :=
+        (actor_tenant == document_tenant) && (admin || (actor_id == document_owner))
+      def adminFirstMutation (actor_tenant document_tenant : Int) (admin : Bool)
+          (actor_id document_owner : Int) : Bool :=
+        admin || ((actor_tenant == document_tenant) && (actor_id == document_owner))
       theorem adminFirst_mutation_violates_postcondition :
-          adminFirstMutation false true false != frozenPolicy false true false := by
+          adminFirstMutation 0 1 true 2 3 != frozenPolicy 0 1 true 2 3 := by
         decide
     LEAN
     mutation_checked = RubyVow::Verification::Lean.new.check(mutation_lean)
-    is_admin_first_source = expression.gsub(/[()\s]/, "") == "admin||same_tenant&&owner"
+    is_admin_first_source = abstract_expression.gsub(/[()\s]/, "") == "admin||same_tenant&&owner"
     {
       "status" => proof_valid ? "PROVED" : "NOT_PROVED",
       "source_sha256" => digest,
       "source_binding" => "Prism AST, exact receiver-field assignments, and compiled final Bool expression",
-      "postcondition" => "forall same_tenant admin owner : Bool, repairedPolicy = same_tenant && (admin || owner)",
+      "postcondition" => "forall actor_tenant document_tenant actor_id document_owner : Int, admin : Bool, repairedPolicy = (actor_tenant == document_tenant) && (admin || (actor_id == document_owner))",
       "domain_rows" => rows.length,
+      "proof_domain" => "unbounded Int tenant/owner ids and Bool admin; source AST compiled after exact field-binding checks",
       "lean_checked" => proof_valid,
+      "universal_theorem_checked" => proof_valid,
       "lean_output" => checked.fetch(:output).to_s.lines.last(12).join.strip,
       "admin_first_mutation" => { "lean_refutation_checked" => mutation_checked.fetch(:valid),
         "is_repaired_source" => is_admin_first_source,
         "witness" => { "same_tenant" => false, "admin" => true, "owner" => false } },
-      "scope" => "finite Boolean policy semantics only; no Rails authorization lifecycle or external approval",
+      "scope" => "universal arithmetic identity and Boolean policy semantics for the accepted method model; no Rails authorization lifecycle or external approval",
       "external_approval" => "NOT_PROVIDED"
     }
   rescue JSON::ParserError, KeyError, ArgumentError => e
@@ -162,5 +177,11 @@ module T40RepairedPolicyProof
     return "(#{compile_bool(node.left)} && #{compile_bool(node.right)})" if node.is_a?(Prism::AndNode)
     return "(#{compile_bool(node.left)} || #{compile_bool(node.right)})" if node.is_a?(Prism::OrNode)
     raise ArgumentError, "unsupported policy expression node #{node.class}"
+  end
+
+  def compile_policy_expression(node)
+    compile_bool(node)
+      .gsub(/\bsame_tenant\b/, "(actor_tenant == document_tenant)")
+      .gsub(/\bowner\b/, "(actor_id == document_owner)")
   end
 end
