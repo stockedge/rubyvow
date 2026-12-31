@@ -87,6 +87,13 @@ module RubyVow
       return 'CONDITIONAL' if %w[PROVED SMT_VALID].include?(status) && checks.any? { |check| check[:status] != 'PROVED' }
       status
     end
+
+    def apply_fetch_domain_status(status, checks)
+      return status unless %w[PROVED SMT_VALID].include?(status)
+      return 'REFUTED' if checks.any? { |check| check[:status] == 'REFUTED' }
+      return 'UNKNOWN' if checks.any? { |check| check[:status] != 'PROVED' }
+      status
+    end
     def environment_digest
       lean_command = ENV['RUBYVOW_LEAN'] || File.join(ENV.fetch('USERPROFILE', ''), '.elan', 'toolchains', 'leanprover--lean4---v4.37.1', 'bin', 'lean.exe')
       lean_command = 'lean' unless File.file?(lean_command)
@@ -191,6 +198,7 @@ module RubyVow
         obligations.concat(loop_result[:obligations] || [])
         errors.concat((loop_result[:errors] || []).map { |e| e.merge(file: File.expand_path(path)) })
       end
+      finite_collection_checks = source_fetch_domain_checks(input.methods, source, path, digest)
       invalid_type_graph = input.errors.any? { |e| %w[UNKNOWN_TYPE CYCLIC_TYPE DUPLICATE_TYPE].include?(e[:code]) }
       input.methods.each do |method|
         next if invalid_type_graph
@@ -259,6 +267,9 @@ module RubyVow
                else
                  'UNKNOWN'
                end
+      fetch_domain_refuted = finite_collection_checks.any? { |check| check[:status] == 'REFUTED' }
+      fetch_domain_unresolved = finite_collection_checks.any? { |check| check[:status] != 'PROVED' }
+      status = apply_fetch_domain_status(status, finite_collection_checks)
       if status == 'PROVED' && translation_checks.any? { |item| item[:status] != 'PROVED' }
         status = 'CONDITIONAL'
       end
@@ -285,6 +296,7 @@ module RubyVow
         goal_digest: Digest::SHA256.hexdigest(JSON.generate(goal_material)),
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },
         obligations: obligations, status: status, errors: errors,
+        finite_collection_checks: finite_collection_checks,
         translation_checks: translation_checks,
         source_ownership_checks: source_ownership_checks,
         translation_certificates: translation_certificates,
@@ -294,6 +306,8 @@ module RubyVow
         translation_complete: translation_proved,
         independent_checker: false, complete: false,
         reason_codes: (errors.map { |e| e[:code] } +
+          (fetch_domain_refuted ? ['RV14_FETCH_KEY_ABSENT'] : []) +
+          (fetch_domain_unresolved && !fetch_domain_refuted ? ['RV14_FETCH_DOMAIN_UNKNOWN'] : []) +
           (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : []) +
           source_ownership_checks.filter_map { |check| "RV17_OWNERSHIP_#{check[:status]}" if check[:status] != 'PROVED' }).uniq,
         environment_digest: environment_digest,
@@ -318,6 +332,59 @@ module RubyVow
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('INPUT_NOT_FOUND', e.message, nil, nil)], reason_codes: ['INPUT_NOT_FOUND'] }
     rescue StandardError => e
       { schema: 3, target: [], obligations: [], status: 'UNKNOWN', errors: [error('CHECKER_ERROR', "#{e.class}: #{e.message}", nil, nil)], reason_codes: ['CHECKER_ERROR'] }
+    end
+
+    # RV14 fetch-domain evidence is deliberately kept beside, not inside, the
+    # method-contract obligations. A local key-membership proof cannot prove
+    # the method's return value, effects, exceptions, or surrounding control flow.
+    def source_fetch_domain_checks(methods, source, path, source_digest)
+      return [] unless File.extname(path) == '.rbv'
+      dialect = Frontend::Source.version_marker(source)&.dig(:version)
+      return [] unless dialect && Frontend::Source::DIALECT_LEVEL.fetch(dialect, -1) >= Frontend::Source::DIALECT_LEVEL.fetch('1.1')
+
+      checker = Verification::Lean.new
+      Array(methods).flat_map do |method|
+        body = method[:body].to_s
+        parsed = Prism.parse(body)
+        next [] unless parsed.success?
+        fetch_nodes = []
+        visit = lambda do |node|
+          if node.is_a?(Prism::CallNode) && node.name == :fetch
+            fetch_nodes << node
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) }
+        end
+        parsed.value.child_nodes.compact.each { |node| visit.call(node) }
+        fetch_nodes.map do |node|
+          expression_source = node.location.slice
+          expression = Analysis::FiniteCollections::Expression.new(expression_source)
+          evidence = expression.fetch_domain_report(lean_checker: checker)
+          replay = expression.replay_fetch_domain_report(expression_source, evidence, lean_checker: checker)
+          {
+            target: method[:target], status: replay['status'],
+            scope: replay['scope'], complete: replay['complete'],
+            whole_contract_proved: false, promotion_eligible: false,
+            source_digest: source_digest,
+            method_body_digest: Digest::SHA256.hexdigest(body.b),
+            expression_digest: Digest::SHA256.hexdigest(expression_source.b),
+            location: { line: method[:body_line].to_i + node.location.start_line - 1,
+                        column: node.location.start_column },
+            evidence: replay
+          }
+        rescue StandardError => error
+          {
+            target: method[:target], status: 'UNKNOWN',
+            scope: 'source-derived literal Map key-domain membership', complete: false,
+            whole_contract_proved: false, promotion_eligible: false,
+            source_digest: source_digest,
+            method_body_digest: Digest::SHA256.hexdigest(body.b),
+            expression_digest: Digest::SHA256.hexdigest(node.location.slice.to_s.b),
+            location: { line: method[:body_line].to_i + node.location.start_line - 1,
+                        column: node.location.start_column },
+            errors: [{ code: 'FETCH_DOMAIN_ANALYSIS_FAILED', message: "#{error.class}: #{error.message}" }]
+          }
+        end
+      end
     end
 
     def candidate_replay_summary(independent_result)
@@ -455,40 +522,65 @@ module RubyVow
         errors: [{ code: 'K_CERTIFICATE_REPLAY_FAILED', message: "#{error.class}: #{error.message}" }] }
     end
 
-    # Compare two pure source methods after independent Prism lowering. SMT_VALID
-    # is kept distinct from a kernel-checked PROVED result.
+    # Compare two pure source methods on their common declared input domain.
+    # A changed domain stays CONDITIONAL even when bodies agree on the overlap.
     def equivalent(left_path, right_path, target_a:, target_b:)
-      left = IR::RubyFlow.from_file(left_path, target_a)
-      right = IR::RubyFlow.from_file(right_path, target_b)
+      left, left_pre = equivalence_input(left_path, target_a)
+      right, right_pre = equivalence_input(right_path, target_b)
       raise IR::ParseError, 'parameter lists differ' unless left.params == right.params
       declarations = left.params.map { |p| "(declare-const #{p} Int)" }.join("\n")
-      z3 = Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (not (= #{left.smt} #{right.smt})))")
+      old_only = Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{left_pre.smt})\n(assert (not #{right_pre.smt}))")
+      new_only = Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{right_pre.smt})\n(assert (not #{left_pre.smt}))")
+      common = "(and #{left_pre.smt} #{right_pre.smt})"
+      common_domain = Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{common})")
+      domain_kind = if old_only[:status] == :unsat && new_only[:status] == :unsat
+                      'same'
+                    elsif old_only[:status] == :sat && new_only[:status] == :unsat
+                      'narrowed'
+                    elsif old_only[:status] == :unsat && new_only[:status] == :sat
+                      'widened'
+                    elsif old_only[:status] == :sat && new_only[:status] == :sat
+                      'changed'
+                    else
+                      'unknown'
+                    end
       digest = Digest::SHA256.hexdigest(File.binread(left_path) + "\0" + File.binread(right_path))
       counterexample = nil
+      z3 = if common_domain[:status] == :sat
+             Verification::Z3.new.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{common})\n(assert (not (= #{left.smt} #{right.smt})))")
+           else
+             common_domain
+           end
       if z3[:status] == :sat
-        counterexample = find_equiv_counterexample(left, right)
+        counterexample = find_equiv_counterexample(left, right, left_pre, right_pre)
       end
-      lean_source = if z3[:status] == :unsat
-                      ['import Std', 'set_option autoImplicit false', "theorem rubyvow_equiv #{left.params.map { |p| "(#{p} : Int)" }.join(' ')} : #{left.lean} = #{right.lean} := by omega"].join("\n")
+      lean_source = if common_domain[:status] == :sat && z3[:status] == :unsat
+                      ['import Std', 'set_option autoImplicit false', "theorem rubyvow_equiv #{left.params.map { |p| "(#{p} : Int)" }.join(' ')} : (#{left_pre.lean}) ∧ (#{right_pre.lean}) → #{left.lean} = #{right.lean} := by omega"].join("\n")
                     end
       lean = lean_source ? Verification::Lean.new.check(lean_source) : { valid: false, output: 'Lean skipped because Z3 did not prove equivalence' }
-      status = if counterexample
+      status = if common_domain[:status] != :sat
+                 'UNKNOWN'
+               elsif counterexample
                  'REFUTED'
                elsif z3[:status] == :unsat
-                 'SMT_VALID'
+                 domain_kind == 'same' ? 'SMT_VALID' : %w[narrowed widened changed].include?(domain_kind) ? 'CONDITIONAL' : 'UNKNOWN'
                else
                  'UNKNOWN'
                end
       obligation = {
-        id: "#{target_a}<=>#{target_b}:equivalence", claim: 'source methods return the same value for every integer input',
+        id: "#{target_a}<=>#{target_b}:equivalence", claim: 'source methods return the same value for every integer input in their common declared input domain',
         status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
-        assurance: status == 'SMT_VALID' ? 'smt_valid' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+        assurance: status == 'SMT_VALID' ? 'smt_valid' : status == 'CONDITIONAL' ? 'common_domain_equivalence_with_domain_change' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
         basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [],
         trusted_components: ['Prism', 'RubyVow source lowering', 'Z3', 'Lean kernel', 'CRuby'], dependency_ids: [],
         source_digest: digest, spec_digest: Digest::SHA256.hexdigest("#{target_a}\0#{target_b}"),
         artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
-        evidence: { left_smt: left.smt, right_smt: right.smt, lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: z3[:detail] },
-        counterexample: counterexample, reason_codes: status == 'UNKNOWN' ? ['EQUIVALENCE_UNKNOWN'] : []
+        evidence: { left_smt: left.smt, right_smt: right.smt, left_precondition_smt: left_pre.smt, right_precondition_smt: right_pre.smt,
+                    input_domain: { comparison: domain_kind, left_only: old_only[:status].to_s, right_only: new_only[:status].to_s,
+                                    common: common_domain[:status].to_s }, lean_source: lean_source, lean_output: lean[:output],
+                    lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: z3[:detail] },
+        counterexample: counterexample,
+        reason_codes: status == 'UNKNOWN' ? [common_domain[:status] == :unsat ? 'NO_COMMON_INPUT_DOMAIN' : domain_kind == 'unknown' ? 'INPUT_DOMAIN_UNKNOWN' : 'EQUIVALENCE_UNKNOWN'] : status == 'CONDITIONAL' ? ['INPUT_DOMAIN_CHANGED'] : []
       }
       { schema: 3, target: [target_a, target_b], obligations: [obligation], status: status, errors: [], independent_checker: false, complete: false,
         source_digest: digest, reason_codes: obligation[:reason_codes], tcb: obligation[:trusted_components] }
@@ -496,9 +588,43 @@ module RubyVow
       { schema: 3, target: [target_a, target_b], obligations: [], status: 'UNKNOWN', errors: [{ code: 'EQUIVALENCE_UNSUPPORTED', message: e.message }], reason_codes: ['EQUIVALENCE_UNSUPPORTED'] }
     end
 
-    def find_equiv_counterexample(left, right)
+    def equivalence_input(path, target)
+      source = File.read(path, encoding: 'UTF-8')
+      parsed = Frontend::Source.new(path, source).parse
+      raise IR::ParseError, parsed.errors.map { |error| error[:message] }.join('; ') unless parsed.errors.empty?
+      method = parsed.methods.find { |candidate| candidate[:target] == target }
+      if method
+        raise IR::ParseError, 'equivalence supports only Integer parameters and results' unless
+          method[:return_type] == 'Integer' && method[:params].all? { |parameter| parameter[:type] == 'Integer' }
+        params = method[:params].map { |parameter| parameter[:name] }
+        raise IR::ParseError, 'equivalence requires at least one parameter' if params.empty?
+        method_name = '__rubyvow_equiv__'
+        definition = method[:singleton] ? "def self.#{method_name}(#{params.join(', ')})" : "def #{method_name}(#{params.join(', ')})"
+        class_name = method[:class_name] || 'RubyVowEquivalence'
+        ruby = "class #{class_name}\n#{definition}\n#{method[:body]}\nend\nend\n"
+        flow = IR::RubyFlow.from_source(ruby, "#{class_name}#{method[:singleton] ? '.' : '#'}#{method_name}")
+        requires = method[:clauses].select { |clause| clause[:kind] == 'requires' }.map { |clause| clause[:text] }
+        precondition = IR::Expression.new(requires.empty? ? 'true' : requires.map { |text| "(#{text})" }.join(' && '))
+        parameter_types = params.to_h { |name| [name, :integer] }
+        raise IR::ParseError, 'requires clauses must have Boolean type' unless precondition.inferred_type(precondition.tree, parameter_types) == :boolean
+        unknown_names = expression_variable_names(precondition.tree) - params - %w[true false]
+        raise IR::ParseError, "requires clause references unknown parameter(s): #{unknown_names.join(', ')}" unless unknown_names.empty?
+        return [flow, precondition]
+      end
+      [IR::RubyFlow.from_file(path, target), IR::Expression.new('true')]
+    end
+
+    def expression_variable_names(tree)
+      return [] unless tree.is_a?(Array)
+      (tree[0] == :var ? [tree[1]] : []) + tree.drop(1).flat_map do |child|
+        child.is_a?(Array) ? expression_variable_names(child) : []
+      end
+    end
+
+    def find_equiv_counterexample(left, right, left_pre = IR::Expression.new('true'), right_pre = IR::Expression.new('true'))
       recurse = lambda do |index, env|
         if index == left.params.length
+          return nil unless left_pre.evaluate(env) && right_pre.evaluate(env)
           l = left.evaluate(env)
           r = right.evaluate(env)
           return env.merge('left_result' => l, 'right_result' => r) unless l == r

@@ -2,6 +2,7 @@
 
 require 'objspace'
 require 'thread'
+require 'digest'
 
 module RubyVow
   module Analysis
@@ -230,6 +231,7 @@ module RubyVow
       # It never dispatches arbitrary Ruby methods or evaluates source text.
       class Expression
         def initialize(source)
+          @source = source
           parsed = Prism.parse(source)
           raise ArgumentError, parsed.errors.first.message unless parsed.success?
           body = parsed.value.statements.body
@@ -238,6 +240,123 @@ module RubyVow
         end
 
         def evaluate(environment = {}) = eval_node(@tree, environment)
+
+        # Produces a proof only for a literal finite Map and a supported literal
+        # fetch key. Dynamic maps, computed keys, and unknown Ruby syntax remain
+        # UNKNOWN. The theorem is bound to these exact source bytes.
+        def fetch_domain_report(lean_checker:, expected_source_digest: nil)
+          source_digest = Digest::SHA256.hexdigest(@source.b)
+          if expected_source_digest && expected_source_digest != source_digest
+            return fetch_domain_result('STALE', source_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_SOURCE_STALE', 'message' => 'source digest differs from the requested evidence digest' }])
+          end
+
+          call = @tree
+          unless call.is_a?(Prism::CallNode) && call.name == :fetch && call.receiver.is_a?(Prism::HashNode) &&
+              call.arguments&.arguments&.length == 1 && call.block.nil? &&
+              (!call.call_operator_loc || @source.byteslice(call.call_operator_loc.start_offset, call.call_operator_loc.length) == '.')
+            return fetch_domain_result('UNKNOWN', source_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_UNSUPPORTED', 'message' => 'fetch proof requires a direct literal Map.fetch(literal_key) expression' }])
+          end
+
+          entries = call.receiver.elements
+          unless entries.all? { |entry| entry.is_a?(Prism::AssocNode) }
+            return fetch_domain_result('UNKNOWN', source_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_UNSUPPORTED', 'message' => 'Map literal must contain only explicit key/value entries' }])
+          end
+          keys = entries.map { |entry| fetch_key_token(entry.key) }
+          requested_key = fetch_key_token(call.arguments.arguments.first)
+          if keys.any?(&:nil?) || requested_key.nil?
+            return fetch_domain_result('UNKNOWN', source_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_UNSUPPORTED', 'message' => 'Map keys and fetch key must be supported immutable literals' }])
+          end
+
+          proof_source = fetch_domain_lean_source(keys, requested_key)
+          common = { 'scope' => 'source-derived literal Map key-domain membership',
+            'complete' => false, 'source_digest' => source_digest,
+            'domain_keys' => keys, 'fetch_key' => requested_key,
+            'proof_source' => proof_source }
+          unless keys.include?(requested_key)
+            return common.merge('status' => 'REFUTED',
+              'counterexample' => { 'fetch_key' => requested_key, 'domain_keys' => keys },
+              'reason_codes' => ['FETCH_KEY_ABSENT'], 'errors' => [])
+          end
+
+          unless defined?(RubyVow::Verification::Lean) &&
+              Object.instance_method(:instance_of?).bind_call(lean_checker, RubyVow::Verification::Lean) &&
+              Object.instance_method(:singleton_methods).bind_call(lean_checker, false).empty?
+            return common.merge('status' => 'UNKNOWN', 'reason_codes' => ['FETCH_DOMAIN_CHECKER_UNTRUSTED'],
+              'errors' => [{ 'code' => 'FETCH_DOMAIN_CHECKER_UNTRUSTED', 'message' => 'fetch-domain proof requires the unmodified RubyVow Lean checker' }])
+          end
+          checked = lean_checker.check(proof_source)
+          used_axioms = checked[:used_axioms] || []
+          approved_axioms = RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+          if checked[:valid] && (used_axioms - approved_axioms).empty?
+            common.merge('status' => 'PROVED', 'complete' => true,
+              'backend' => 'lean', 'assurance' => 'kernel_checked',
+              'used_axioms' => used_axioms, 'approved_axioms' => approved_axioms, 'errors' => [])
+          else
+            common.merge('status' => 'UNKNOWN', 'reason_codes' => ['FETCH_DOMAIN_LEAN_UNAVAILABLE_OR_REJECTED'],
+              'errors' => [{ 'code' => 'FETCH_DOMAIN_LEAN_CHECK_FAILED', 'message' => checked[:output].to_s }])
+          end
+        rescue StandardError => error
+          fetch_domain_result('UNKNOWN', Digest::SHA256.hexdigest(@source.to_s.b),
+            errors: [{ 'code' => 'FETCH_DOMAIN_ANALYSIS_FAILED', 'message' => "#{error.class}: #{error.message}" }])
+        end
+
+        def replay_fetch_domain_report(source, report, lean_checker:)
+          current_digest = Digest::SHA256.hexdigest(source.to_s.b)
+          unless Object.instance_method(:instance_of?).bind_call(report, Hash) &&
+              Object.instance_method(:singleton_methods).bind_call(report, false).empty? &&
+              report.default_proc.nil? && report.default.nil? &&
+              report['source_digest'] == current_digest
+            return fetch_domain_result('STALE', current_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_SOURCE_STALE', 'message' => 'fetch-domain evidence does not match current source bytes' }])
+          end
+          current = self.class.new(source).fetch_domain_report(lean_checker: lean_checker,
+            expected_source_digest: current_digest)
+          binding_fields = %w[scope complete source_digest domain_keys fetch_key proof_source status]
+          unless binding_fields.all? { |field| report[field] == current[field] }
+            return fetch_domain_result('STALE', current_digest,
+              errors: [{ 'code' => 'FETCH_DOMAIN_EVIDENCE_MISMATCH', 'message' => 'fetch-domain evidence fields do not match source-derived replay' }])
+          end
+          current
+        end
+
+        private
+
+        def fetch_key_token(node)
+          case node
+          when Prism::IntegerNode then "i:#{node.value}"
+          when Prism::StringNode then "s:#{node.unescaped.b.unpack1('H*')}"
+          when Prism::SymbolNode then "y:#{node.unescaped.b.unpack1('H*')}"
+          when Prism::TrueNode then 'b:true'
+          when Prism::FalseNode then 'b:false'
+          when Prism::NilNode then 'n:nil'
+          end
+        end
+
+        def fetch_domain_lean_source(keys, requested_key)
+          encoded_keys = keys.map { |key| lean_codepoints(key) }.join(', ')
+          key = lean_codepoints(requested_key)
+          <<~LEAN
+            import Std
+            set_option autoImplicit false
+            def rubyvowMapDomain : List (List Nat) := [#{encoded_keys}]
+            def rubyvowFetchKey : List Nat := #{key}
+            theorem rubyvow_fetch_key_in_domain : rubyvowFetchKey ∈ rubyvowMapDomain := by decide
+          LEAN
+        end
+
+        def lean_codepoints(value) = "[#{value.b.bytes.join(', ')}]"
+
+        def fetch_domain_result(status, source_digest, errors:)
+          { 'schema' => 1, 'status' => status,
+            'scope' => 'source-derived literal Map key-domain membership',
+            'complete' => false, 'source_digest' => source_digest,
+            'reason_codes' => status == 'UNKNOWN' ? ['FETCH_DOMAIN_UNSUPPORTED'] : [],
+            'errors' => errors }
+        end
 
         private
 
@@ -426,7 +545,7 @@ module RubyVow
           return value if value == true || value == false
           raise TypeError, "#{operator} expects Bool values"
         end
-        public :lean_quantifier_source
+        public :lean_quantifier_source, :fetch_domain_report, :replay_fetch_domain_report
       end
 
       class FiniteMap

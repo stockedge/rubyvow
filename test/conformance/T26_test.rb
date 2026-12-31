@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 
 class T26FiniteCollectionsTest < Minitest::Test
@@ -217,5 +218,135 @@ class T26FiniteCollectionsTest < Minitest::Test
     rejected = RubyVow::Verification::Lean.new.check(mutated, timeout_seconds: 180)
     refute rejected[:valid]
     assert_match(/false|failed|unsolved/i, rejected[:output])
+  end
+
+  def test_map_fetch_domain_proof_is_bound_to_literal_source_and_lean
+    source = '{"a" => 7, "b" => 8}.fetch("a")'
+    expression = FC::Expression.new(source)
+    checker = RubyVow::Verification::Lean.new
+    report = expression.fetch_domain_report(lean_checker: checker)
+
+    assert_equal 'PROVED', report.fetch('status'), report.inspect
+    assert_equal 's:61', report.fetch('fetch_key')
+    assert_equal %w[s:61 s:62], report.fetch('domain_keys')
+    assert_equal Digest::SHA256.hexdigest(source.b), report.fetch('source_digest')
+    assert_equal 'kernel_checked', report.fetch('assurance')
+    assert_empty report.fetch('used_axioms') - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+    assert_equal 'PROVED', expression.replay_fetch_domain_report(source, report, lean_checker: checker).fetch('status')
+  end
+
+  def test_map_fetch_domain_absence_and_unsupported_domains_fail_closed
+    checker = RubyVow::Verification::Lean.new
+    absent = FC::Expression.new('{"a" => 7}.fetch("missing")').fetch_domain_report(lean_checker: checker)
+    assert_equal 'REFUTED', absent.fetch('status')
+    assert_equal 'FETCH_KEY_ABSENT', absent.fetch('reason_codes').first
+    assert_equal 's:6d697373696e67', absent.dig('counterexample', 'fetch_key')
+
+    empty_absent = FC::Expression.new('{}.fetch(1)').fetch_domain_report(lean_checker: checker)
+    assert_equal 'REFUTED', empty_absent.fetch('status')
+    assert_empty empty_absent.dig('counterexample', 'domain_keys')
+
+    dynamic_map = FC::Expression.new('mapping.fetch("a")').fetch_domain_report(lean_checker: checker)
+    computed_key = FC::Expression.new('{"a" => 7}.fetch(key)').fetch_domain_report(lean_checker: checker)
+    unsupported_key = FC::Expression.new('{1.5 => 7}.fetch(1.5)').fetch_domain_report(lean_checker: checker)
+    [dynamic_map, computed_key, unsupported_key].each do |report|
+      assert_equal 'UNKNOWN', report.fetch('status')
+      refute report.fetch('complete')
+    end
+  end
+
+  def test_map_fetch_domain_replay_rejects_stale_source_and_tampered_domain
+    checker = RubyVow::Verification::Lean.new
+    source = '{"a" => 7}.fetch("a")'
+    expression = FC::Expression.new(source)
+    report = expression.fetch_domain_report(lean_checker: checker)
+
+    stale = expression.replay_fetch_domain_report('{"b" => 7}.fetch("a")', report, lean_checker: checker)
+    assert_equal 'STALE', stale.fetch('status')
+
+    tampered = report.merge('domain_keys' => ['s:62'])
+    replayed = expression.replay_fetch_domain_report(source, tampered, lean_checker: checker)
+    assert_equal 'STALE', replayed.fetch('status')
+
+    digest_mismatch = expression.fetch_domain_report(lean_checker: checker, expected_source_digest: '0' * 64)
+    assert_equal 'STALE', digest_mismatch.fetch('status')
+
+    invoked = false
+    malicious_report = Hash.new { invoked = true; raise 'report default proc ran' }
+    assert_equal 'STALE', expression.replay_fetch_domain_report(source, malicious_report, lean_checker: checker).fetch('status')
+    refute invoked
+  end
+
+  def test_map_fetch_domain_does_not_trust_a_checker_double
+    fake_checker = Object.new
+    fake_checker.define_singleton_method(:check) { |_source| { valid: true, used_axioms: [] } }
+    report = FC::Expression.new('{"a" => 7}.fetch("a")').fetch_domain_report(lean_checker: fake_checker)
+    assert_equal 'UNKNOWN', report.fetch('status')
+    assert_equal 'FETCH_DOMAIN_CHECKER_UNTRUSTED', report.fetch('reason_codes').first
+  end
+
+  def test_core_reports_fetch_domain_separately_without_promoting_contract_proof
+    source = <<~RBV
+      # rubyvow: 1.1
+      verified def fetch_value() -> Integer
+        ensures result == 7
+        {"a" => 7}.fetch("a")
+      end
+    RBV
+    report = core_check_source(source)
+
+    check = report.fetch(:finite_collection_checks).fetch(0)
+    assert_equal 'PROVED', check.fetch(:status)
+    assert_equal 'source-derived literal Map key-domain membership', check.fetch(:scope)
+    assert_equal false, check.fetch(:whole_contract_proved)
+    assert_equal false, check.fetch(:promotion_eligible)
+    assert_equal report.fetch(:policy_digest), check.fetch(:source_digest)
+    refute_equal 'PROVED', report.fetch(:status)
+  end
+
+  def test_fetch_domain_status_blocks_overall_proved_and_smt_results
+    unknown = [{ status: 'UNKNOWN' }]
+    refuted = [{ status: 'REFUTED' }]
+    proved = [{ status: 'PROVED' }]
+
+    assert_equal 'UNKNOWN', RubyVow::Core.apply_fetch_domain_status('PROVED', unknown)
+    assert_equal 'UNKNOWN', RubyVow::Core.apply_fetch_domain_status('SMT_VALID', unknown)
+    assert_equal 'REFUTED', RubyVow::Core.apply_fetch_domain_status('PROVED', refuted)
+    assert_equal 'REFUTED', RubyVow::Core.apply_fetch_domain_status('SMT_VALID', refuted)
+    assert_equal 'PROVED', RubyVow::Core.apply_fetch_domain_status('PROVED', proved)
+    assert_equal 'UNKNOWN', RubyVow::Core.apply_fetch_domain_status('UNKNOWN', unknown)
+  end
+
+  def test_core_keeps_absent_and_unsupported_source_fetches_unproved
+    absent_source = <<~RBV
+      # rubyvow: 1.1
+      verified def absent() -> Integer
+        ensures result == 7
+        {"a" => 7}.fetch("missing")
+      end
+    RBV
+    absent = core_check_source(absent_source)
+    assert_equal 'REFUTED', absent.dig(:finite_collection_checks, 0, :status)
+    refute_equal 'PROVED', absent.fetch(:status)
+
+    dynamic_source = <<~RBV
+      # rubyvow: 1.1
+      verified def dynamic(key: String) -> Integer
+        ensures result == 7
+        {"a" => 7}.fetch(key)
+      end
+    RBV
+    dynamic = core_check_source(dynamic_source)
+    assert_equal 'UNKNOWN', dynamic.dig(:finite_collection_checks, 0, :status)
+    assert_equal false, dynamic.dig(:finite_collection_checks, 0, :promotion_eligible)
+    refute_equal 'PROVED', dynamic.fetch(:status)
+  end
+
+  def core_check_source(source)
+    Dir.mktmpdir('rubyvow-fetch-domain-') do |root|
+      path = File.join(root, 'fetch.rbv')
+      File.write(path, source)
+      RubyVow::Core.check(path)
+    end
   end
 end

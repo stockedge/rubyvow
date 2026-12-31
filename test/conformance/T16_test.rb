@@ -71,6 +71,32 @@ class T16SpecDiffTest < Minitest::Test
     end
   end
 
+  def test_precondition_strengthening_is_reported_without_mutating_lock
+    assert_contract_change(source('result == x', requires: 'x >= 0'), source('result == x', requires: 'x > 0'), 'x >= 0', 'x > 0')
+  end
+
+  def test_guarantee_weakening_and_return_reversal_are_contract_changes
+    assert_contract_change(source('result == x'), source('result >= x'), 'result == x', 'result >= x')
+    assert_contract_change(source('result == x'), source('result == -x'), 'result == x', 'result == -x')
+  end
+
+  def test_spec_diff_ignores_body_only_changes_for_equiv_to_check
+    Dir.mktmpdir('rubyvow-t16-body') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      old_source = source('result == x')
+      new_source = old_source.sub(/^(\s*)x$/, '\\1-x')
+      refute_equal old_source, new_source
+      File.write(old_path, old_source)
+      File.write(new_path, new_source)
+      require_relative '../../lib/rubyvow/spec_diff'
+      report = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: File.join(dir, 'approval.lock.json'))
+      assert_equal 'UNCHANGED', report[:status]
+      assert_empty report[:changes]
+      refute_equal report[:old_digest], report[:new_digest]
+    end
+  end
+
   private
 
   def source(claim, requires: nil)
@@ -86,5 +112,22 @@ class T16SpecDiffTest < Minitest::Test
         end
       end
     RUBY
+  end
+
+  def assert_contract_change(old_source, new_source, old_claim, new_claim)
+    Dir.mktmpdir('rubyvow-t16-change') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      lock_path = File.join(dir, 'approval.lock.json')
+      File.write(lock_path, JSON.generate({ schema: 1, approvals: [] }))
+      lock_before = Digest::SHA256.file(lock_path).hexdigest
+      File.write(old_path, old_source)
+      File.write(new_path, new_source)
+      require_relative '../../lib/rubyvow/spec_diff'
+      report = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: lock_path)
+      assert_equal 'UNAPPROVED_CHANGE', report[:status]
+      assert_equal [old_claim, new_claim], [report.dig(:changes, 0, 'old_claim'), report.dig(:changes, 0, 'new_claim')]
+      assert_equal lock_before, Digest::SHA256.file(lock_path).hexdigest
+    end
   end
 end
