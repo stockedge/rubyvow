@@ -10,6 +10,17 @@ require "rubygems/package"
 module RubyVow
   module SpecPackages
     FILE_FIELDS = %w[artifact rbs contracts effects].freeze
+    REAL_FAMILIES = {
+      "active_record" => "activerecord", "authorization" => "pundit",
+      "job" => "sidekiq", "native_extension" => "pg"
+    }.freeze
+    FAMILY_BY_GEM = REAL_FAMILIES.invert.freeze
+    REAL_FAMILY_TARGETS = {
+      "active_record" => "ActiveRecord::Type::Text#type",
+      "authorization" => "Pundit::Authorization#pundit_user",
+      "job" => "Sidekiq::Config#concurrency",
+      "native_extension" => "PG.library_version"
+    }.freeze
 
     module_function
 
@@ -40,6 +51,7 @@ module RubyVow
       normalized["trusted"] = false
       normalized["approved"] = false
       File.write(File.join(temporary, "package.json"), JSON.pretty_generate(normalized) + "\n")
+      validate_manifest!(normalized, temporary, stored: true)
       File.rename(temporary, destination)
       { "schema" => 1, "status" => "TESTED", "operation" => "install", "package_id" => package_id,
         "trusted" => false, "package_path" => destination }
@@ -86,7 +98,8 @@ module RubyVow
           raise ArgumentError, "package identity does not match directory" unless entry == expected_id && manifest["package_id"] == expected_id
           { "package_id" => manifest.fetch("package_id"), "family" => manifest["family"],
             "status" => "TESTED", "trusted" => false,
-            "verified" => false, "scope" => "file integrity and declared metadata only" }
+            "verified" => false,
+            "scope" => real_family?(manifest) ? "artifact identity and RBS/contract/effect compatibility; no contract trust or proof" : "file integrity and declared metadata only" }
         rescue StandardError => error
           { "package_id" => entry, "status" => "ERROR", "trusted" => false,
             "reason_codes" => ["PACKAGE_INTEGRITY_FAILED"], "message" => error.message }
@@ -193,7 +206,99 @@ module RubyVow
           raise ArgumentError, "gem runtime dependencies differ from manifest" unless actual_dependencies == dependencies
         end
       end
+      validate_real_family_compatibility!(manifest, root) if real_family?(manifest) || FAMILY_BY_GEM.key?(gem.fetch("name"))
       true
+    end
+
+    def real_family?(manifest)
+      REAL_FAMILIES.key?(manifest["family"])
+    end
+
+    def validate_real_family_compatibility!(manifest, root)
+      gem = manifest.fetch("gem")
+      family = manifest["family"]
+      expected_family = FAMILY_BY_GEM[gem.fetch("name")]
+      raise ArgumentError, "real family package name is not supported" unless expected_family
+      raise ArgumentError, "family does not match artifact gem name" unless family == expected_family
+      artifact_path = safe_child(root, manifest.dig("artifact", "path"))
+      raise ArgumentError, "real family artifact must be a .gem" unless File.extname(artifact_path) == ".gem"
+      artifact_spec = Gem::Package.new(artifact_path).spec
+      raise ArgumentError, "real family artifact identity mismatch" unless
+        artifact_spec.name == gem.fetch("name") && artifact_spec.version.to_s == gem.fetch("version") &&
+        artifact_spec.platform.to_s == gem.fetch("platform")
+
+      contracts = JSON.parse(File.read(safe_child(root, manifest.dig("contracts", "path"))), allow_duplicate_key: false)
+      unless contracts.is_a?(Hash) && contracts["schema"] == 1 && contracts["routes"].is_a?(Array) && !contracts["routes"].empty?
+        raise ArgumentError, "real family contracts must contain versioned routes"
+      end
+      targets = contracts.fetch("routes").map do |route|
+        raise ArgumentError, "contract routes must be objects" unless route.is_a?(Hash)
+        target = route["target"]
+        raise ArgumentError, "contract route target is invalid" unless target.is_a?(String) && target.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*(?:#|\.)[a-z_]\w*[!?=]?\z/)
+        target
+      end
+      raise ArgumentError, "contract route targets must be unique" unless targets.uniq.length == targets.length
+      unless targets == [REAL_FAMILY_TARGETS.fetch(family)]
+        raise ArgumentError, "required contract target is missing or substituted for #{family}"
+      end
+
+      expected_external = "#{gem.fetch('name')}@#{gem.fetch('version')}"
+      rbs = File.read(safe_child(root, manifest.dig("rbs", "path")))
+      effects = JSON.parse(File.read(safe_child(root, manifest.dig("effects", "path"))), allow_duplicate_key: false)
+      routes = contracts.fetch("routes")
+      routes.each do |route|
+        target = route.fetch("target")
+        unless route["external_spec"] == expected_external && rbs.include?("# @rubyvow-external-spec #{expected_external}") &&
+            rbs.include?("# @rubyvow-target #{target}")
+          raise ArgumentError, "contract route is not bound to the exact gem version and RBS target"
+        end
+        receiver, separator, method_name = target.rpartition(/#|\./)
+        raise ArgumentError, "contract target shape is unsupported" if separator.empty?
+        signature_prefix = route["rbs_signature"]
+        raise ArgumentError, "contract route needs an exact RBS signature prefix" unless signature_prefix == "def #{method_name}:"
+        declaration = rbs_declaration_for(rbs, receiver, method_name)
+        raise ArgumentError, "RBS declaration for #{target} is missing" unless declaration && declaration.start_with?(signature_prefix)
+        validate_monitor_compatibility!(route, declaration)
+        effect = effects[target]
+        unless effect.is_a?(Hash) && %w[reads writes fails].all? { |key| effect[key].is_a?(Array) && effect[key].all? { |item| item.is_a?(String) } }
+          raise ArgumentError, "effects metadata is missing or incompatible for #{target}"
+        end
+      end
+      true
+    end
+
+    def rbs_declaration_for(rbs, receiver, method_name)
+      stack = []
+      rbs.each_line do |line|
+        if (opening = line.match(/^\s*(?:class|module)\s+([A-Z]\w*)\b/))
+          stack << opening[1]
+        elsif line.match?(/^\s*end\s*$/)
+          stack.pop
+        elsif line.match?(/^\s*def\s+#{Regexp.escape(method_name)}\s*:/) && stack.join("::") == receiver
+          return line.strip
+        end
+      end
+      nil
+    end
+
+    def validate_monitor_compatibility!(route, declaration)
+      monitor = route["dynamic_monitor"]
+      unless monitor.is_a?(Hash) && monitor["parameters"].is_a?(Hash) &&
+          monitor["requires"].is_a?(Array) && monitor["ensures"].is_a?(Array) && !monitor["ensures"].empty? &&
+          monitor["requires"].all? { |item| item.is_a?(String) && !item.empty? } &&
+          monitor["ensures"].all? { |item| item.is_a?(String) && !item.empty? }
+        raise ArgumentError, "dynamic monitor clauses are missing or malformed"
+      end
+      parsed = declaration.match(/\Adef\s+[a-z_]\w*[!?=]?\s*:\s*\((.*?)\)\s*->\s*(.+)\z/)
+      raise ArgumentError, "RBS method type is unsupported for dynamic monitor validation" unless parsed
+      rbs_parameters = parsed[1].strip.empty? ? {} : parsed[1].split(",").to_h do |parameter|
+        match = parameter.strip.match(/\A\??([a-z_]\w*)\s*:\s*([A-Za-z0-9_:?\[\]|]+)\z/)
+        raise ArgumentError, "RBS parameter names and simple types are required for dynamic monitor validation" unless match
+        [match[1], match[2]]
+      end
+      raise ArgumentError, "dynamic monitor parameters differ from RBS" unless monitor.fetch("parameters") == rbs_parameters
+      rbs_return_type = parsed[2].strip
+      raise ArgumentError, "dynamic monitor return type differs from RBS" unless monitor["return_type"] == rbs_return_type
     end
 
     def safe_child(root, relative)

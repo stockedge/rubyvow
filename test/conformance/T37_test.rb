@@ -136,6 +136,78 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     end
   end
 
+  def test_real_family_install_rejects_omitted_and_incompatible_contract_metadata
+    fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
+    family = JSON.parse(File.read(File.join(fixture_root, "real_families.json"))).fetch("families").find do |entry|
+      entry.fetch("family") == "job"
+    end
+    Dir.mktmpdir("rubyvow-t37-contract-compatibility") do |root|
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      manifest = JSON.parse(File.read(source))
+      contract_path = File.join(root, manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contract_path))
+      contracts["routes"] = []
+      File.write(contract_path, JSON.generate(contracts))
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contract_path).hexdigest
+      omitted = File.join(root, "omitted.json")
+      File.write(omitted, JSON.pretty_generate(manifest))
+      assert_equal "ERROR", RubyVow::SpecPackages.install(omitted, store: File.join(root, "store")).fetch("status")
+
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      manifest = JSON.parse(File.read(source))
+      contract_path = File.join(root, manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contract_path))
+      contracts.dig("routes", 0, "dynamic_monitor")["return_type"] = "String"
+      File.write(contract_path, JSON.generate(contracts))
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contract_path).hexdigest
+      incompatible = File.join(root, "incompatible.json")
+      File.write(incompatible, JSON.pretty_generate(manifest))
+      assert_equal "ERROR", RubyVow::SpecPackages.install(incompatible, store: File.join(root, "bad-store")).fetch("status")
+
+      manifest = JSON.parse(File.read(source))
+      manifest["family"] = "authorization"
+      wrong_family = File.join(root, "wrong-family.json")
+      File.write(wrong_family, JSON.pretty_generate(manifest))
+      assert_equal "ERROR", RubyVow::SpecPackages.install(wrong_family, store: File.join(root, "family-store")).fetch("status")
+
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      manifest = JSON.parse(File.read(source))
+      effects_path = File.join(root, manifest.dig("effects", "path"))
+      File.write(effects_path, JSON.generate({}))
+      manifest.dig("effects")["sha256"] = Digest::SHA256.file(effects_path).hexdigest
+      omitted_effect = File.join(root, "omitted-effect.json")
+      File.write(omitted_effect, JSON.pretty_generate(manifest))
+      assert_equal "ERROR", RubyVow::SpecPackages.install(omitted_effect, store: File.join(root, "effect-store")).fetch("status")
+    end
+  end
+
+  def test_audit_rechecks_contract_compatibility_after_hashes_are_recomputed
+    fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
+    family = JSON.parse(File.read(File.join(fixture_root, "real_families.json"))).fetch("families").find do |entry|
+      entry.fetch("family") == "native_extension"
+    end
+    Dir.mktmpdir("rubyvow-t37-audit-contract") do |root|
+      source = real_family_manifest(t37_artifact_dir, family, root)
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      assert_equal "TESTED", installed.fetch("status")
+      package_path = installed.fetch("package_path")
+      manifest_path = File.join(package_path, "package.json")
+      manifest = JSON.parse(File.read(manifest_path))
+      contract_path = File.join(package_path, manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contract_path))
+      contracts.dig("routes", 0)["target"] = "PG.missing_method"
+      File.write(contract_path, JSON.generate(contracts))
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contract_path).hexdigest
+      File.write(manifest_path, JSON.pretty_generate(manifest))
+
+      audit = RubyVow::SpecPackages.audit(store: store)
+      assert_equal "ERROR", audit.fetch("status")
+      assert_includes audit.dig("packages", 0, "reason_codes"), "PACKAGE_INTEGRITY_FAILED"
+      refute audit.fetch("trusted")
+    end
+  end
+
   def test_contract_route_rejects_an_external_spec_version_substitution
     fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
     fixture = JSON.parse(File.read(File.join(fixture_root, "real_families.json")))
@@ -151,12 +223,10 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       File.write(source, JSON.pretty_generate(manifest))
       store = File.join(root, "store")
       installed = RubyVow::SpecPackages.install(source, store: store)
-      assert_equal "TESTED", installed.fetch("status")
+      assert_equal "ERROR", installed.fetch("status")
       route = RubyVow::SpecPackages.contract_route(store: store, package_id: "pundit-2.5.2", target: family.fetch("contract_target"))
       assert_equal "UNKNOWN", route.fetch("status")
-      assert_equal "EXTERNAL_SPEC_MISSING", route.dig("reason_codes", 0)
-      refute route.dig("trusted_contract", "trusted")
-      refute route.dig("individual_proof", "verified")
+      assert_equal "PACKAGE_NOT_INSTALLED", route.dig("reason_codes", 0)
 
       source = real_family_manifest(t37_artifact_dir, family, root)
       manifest = JSON.parse(File.read(source))
@@ -166,9 +236,9 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       File.write(source, JSON.pretty_generate(manifest))
       second_store = File.join(root, "missing-rbs-store")
       installed = RubyVow::SpecPackages.install(source, store: second_store)
-      assert_equal "TESTED", installed.fetch("status")
+      assert_equal "ERROR", installed.fetch("status")
       missing_rbs = RubyVow::SpecPackages.contract_route(store: second_store, package_id: "pundit-2.5.2", target: family.fetch("contract_target"))
-      assert_equal "EXTERNAL_SPEC_MISSING", missing_rbs.dig("reason_codes", 0)
+      assert_equal "PACKAGE_NOT_INSTALLED", missing_rbs.dig("reason_codes", 0)
     end
   end
 
@@ -432,7 +502,7 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       "contracts" => ["contracts.json", JSON.generate({ "schema" => 1, "routes" => [{
         "id" => "#{family.fetch('family')}.contract.v1", "target" => target, "external_spec" => external_spec,
         "rbs_signature" => "def #{method}:",
-        "dynamic_monitor" => { "parameters" => {}, "requires" => ["true"], "ensures" => [
+        "dynamic_monitor" => { "parameters" => {}, "return_type" => return_type, "requires" => ["true"], "ensures" => [
           family.fetch("family") == "authorization" ? "result != nil" :
             (family.fetch("family") == "active_record" ? "result != nil" : "result >= 1")
         ] },
