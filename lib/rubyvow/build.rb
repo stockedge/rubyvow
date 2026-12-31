@@ -95,13 +95,14 @@ module RubyVow
 
       lines = source.lines
       token_by_line = Prism.lex(source).value.map(&:first).group_by { |token| token.location.start_line }
+      data_end_line = token_by_line.values.flatten.find { |token| token.type == :__END__ }&.location&.start_line
       scope_by_line = scope_context_by_line(lines.length, token_by_line)
       remove = {}
       replace = {}
       diagnostics = []
       lines.each_with_index do |line, zero_index|
         line_number = zero_index + 1
-        if line.strip == "__END__"
+        if data_end_line && line_number >= data_end_line
           break
         end
         if line_number == marker.fetch(:line)
@@ -269,6 +270,8 @@ module RubyVow
 
     def location_diagnostic(source)
       tokens = Prism.lex(source).value.map(&:first)
+      data_end_line = tokens.find { |token| token.type == :__END__ }&.location&.start_line
+      tokens = tokens.take_while { |token| !data_end_line || token.location.start_line < data_end_line }
       if tokens.any? { |token| %w[__FILE__ __dir__].include?(token.value) && token.type.to_s.start_with?("KEYWORD") }
         [{ "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__ or __dir__ may change in the generated output" }]
       else

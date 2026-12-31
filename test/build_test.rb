@@ -203,6 +203,120 @@ class RubyVowBuildTest < Minitest::Test
     end
   end
 
+  def test_marked_extensions_inside_heredocs_and_end_data_remain_opaque
+    Dir.mktmpdir("rubyvow-build-lexical-boundaries") do |root|
+      input = File.join(root, "lexical.rbv")
+      output = File.join(root, "out")
+      source = <<~'RBV'
+        # rubyvow: 1
+        RUBYVOW_LEXICAL_TEXT = "verified def self.string_decoy() -> Integer; __FILE__; invariant false"
+        RUBYVOW_LEXICAL_REGEXP = /verified def self.regex_decoy|__dir__|record Fake\(/
+        class RubyVowLexicalBoundarySample
+          def self.message
+            <<~TEXT
+              __END__
+              verified def self.fake() -> Integer
+              invariant cache_is_valid
+              type Fake = Integer
+              __FILE__
+            TEXT
+          end
+          verified def self.live() -> Integer
+            ensures result == 7
+            7
+          end
+        end
+        __END__
+        verified def self.after_data() -> Integer
+          ensures result == 9
+          9
+        end
+        __FILE__
+      RBV
+      File.binwrite(input, source)
+
+      RubyVow::Build.build(inputs: [input], output: output)
+      generated = File.binread(File.join(output, "lexical.rb"))
+      assert_includes generated, "verified def self.fake() -> Integer"
+      assert_includes generated, "invariant cache_is_valid"
+      assert_includes generated, "type Fake = Integer"
+      assert_includes generated, "__FILE__"
+      assert_includes generated, "verified def self.after_data() -> Integer"
+      refute_includes generated, "ensures result == 7"
+      assert Prism.parse(generated).success?
+
+      map = JSON.parse(File.read(File.join(output, "rubyvow-map.json")))
+      assert_empty map.dig("files", 0, "diagnostics")
+      load File.join(output, "lexical.rb")
+      assert_match(/verified def self.fake/, RubyVowLexicalBoundarySample.message)
+      assert_equal 7, RubyVowLexicalBoundarySample.live
+    end
+  end
+
+  def test_frontend_ignores_declaration_shaped_heredoc_and_end_data
+    source = <<~'RBV'
+      # rubyvow: 1
+      lexical_payload = <<~TEXT
+        verified def self.fake() -> Integer
+        ensures result == 1
+        end
+      TEXT
+      class RubyVowFrontendLexicalBoundarySample
+        verified def self.live() -> Integer
+          ensures result == 2
+          2
+        end
+      end
+      __END__
+      verified def self.dead() -> Integer
+        ensures result == 3
+        3
+      end
+    RBV
+
+    result = RubyVow::Frontend::Source.new("lexical.rbv", source).parse
+    assert_empty result.errors
+    assert_equal ["RubyVowFrontendLexicalBoundarySample.live"], result.methods.map { |method| method.fetch(:target) }
+  end
+
+  def test_build_maps_multiple_files_deterministically_and_rejects_basename_collisions
+    Dir.mktmpdir("rubyvow-build-multifile") do |root|
+      first_dir = File.join(root, "first")
+      second_dir = File.join(root, "second")
+      Dir.mkdir(first_dir)
+      Dir.mkdir(second_dir)
+      first = File.join(first_dir, "alpha.rbv")
+      second = File.join(second_dir, "beta.rb")
+      File.binwrite(first, "# rubyvow: 1\nclass RubyVowMultiAlpha; def self.value; 4; end; end\n")
+      beta = "class RubyVowMultiBeta; def self.value; RubyVowMultiAlpha.value + 3; end; end\n"
+      File.binwrite(second, beta)
+      out_a = File.join(root, "out-a")
+      out_b = File.join(root, "out-b")
+
+      RubyVow::Build.build(inputs: [first, second], output: out_a)
+      RubyVow::Build.build(inputs: [second, first], output: out_b)
+      assert_equal File.binread(File.join(out_a, "alpha.rb")), File.binread(File.join(out_b, "alpha.rb"))
+      assert_equal beta, File.binread(File.join(out_a, "beta.rb"))
+      map_a = JSON.parse(File.read(File.join(out_a, "rubyvow-map.json")))
+      map_b = JSON.parse(File.read(File.join(out_b, "rubyvow-map.json")))
+      assert_equal map_a, map_b
+      assert_equal ["alpha.rb", "beta.rb"], map_a.fetch("files").map { |entry| entry.fetch("output") }
+      assert_equal map_a.dig("files", 0, "source_digest"), Digest::SHA256.file(first).hexdigest
+      assert_equal map_a.dig("files", 1, "source_digest"), Digest::SHA256.file(second).hexdigest
+
+      load File.join(out_a, "alpha.rb")
+      load File.join(out_a, "beta.rb")
+      assert_equal 7, RubyVowMultiBeta.value
+
+      collision = File.join(second_dir, "alpha.rb")
+      File.write(collision, "class RubyVowCollision; end\n")
+      error = assert_raises(ArgumentError) do
+        RubyVow::Build.build(inputs: [first, collision], output: File.join(root, "collision-out"))
+      end
+      assert_match(/paths collide/, error.message)
+    end
+  end
+
   def test_verified_build_rejects_a_marked_implement_hole_before_publication
     Dir.mktmpdir("rubyvow-verified-build-implement", Dir.pwd) do |root|
       source_path = File.join(root, "hole.rbv")

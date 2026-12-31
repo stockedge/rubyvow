@@ -31,6 +31,8 @@ module RubyVow
 
         required = []
         tokens = Prism.lex(source).value.map(&:first)
+        data_end = tokens.find { |token| token.type == :__END__ }&.location&.start_line
+        tokens = tokens.take_while { |token| !data_end || token.location.start_line < data_end }
         method_lines = method_body_lines(tokens)
         tokens.each_with_index do |token, index|
           next unless token.type == :IDENTIFIER
@@ -121,28 +123,31 @@ module RubyVow
         if (feature_error = self.class.dialect_feature_error(source, dialect))
           return Result.new([], [feature_error])
         end
+        @tokens_by_line = Prism.lex(source).value.map(&:first).group_by { |token| token.location.start_line }
+        @data_end_line = @tokens_by_line.values.flatten.find { |token| token.type == :__END__ }&.location&.start_line
         begin
-          enum_declarations = Analysis::Enums.parse(source)
+          enum_declarations = Analysis::Enums.parse(lexically_masked_source)
         rescue ArgumentError => e
           errors << { code: 'INVALID_ENUM', message: e.message, line: 1, column: 0 }
         end
         methods = []
         lines = source.lines
-        @types = parse_type_declarations(lines, errors)
-        records = parse_record_declarations(lines, errors, enum_declarations)
+        scan_lines = lexically_masked_lines(lines)
+        @types = parse_type_declarations(scan_lines, errors)
+        records = parse_record_declarations(scan_lines, errors, enum_declarations)
         @records = records
-        @verified_class_names = lines.filter_map do |line|
-          match = line.match(/^\s*verified\s+class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\b/)
+        @verified_class_names = scan_lines.filter_map do |line|
+          match = line.match(/^\s*verified\s+class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\b(?:\s*<\s*[A-Z]\w*(?:::[A-Z]\w*)*)?\s*(?:#.*)?$/)
           match && match[1]
         end.uniq
-        exceptions = parse_exception_declarations(lines, errors)
+        exceptions = parse_exception_declarations(scan_lines, errors)
         @exceptions = exceptions
-        @specfuns = parse_specfuns(lines, errors)
+        @specfuns = parse_specfuns(scan_lines, errors)
         i = 0
         klass = nil
-        while i < lines.length
-          line = lines[i]
-          if (m = line.match(/^\s*(?:verified\s+)?class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*(?:#.*)?$/))
+        while i < scan_lines.length
+          line = scan_lines[i]
+          if (m = line.match(/^\s*(?:verified\s+)?class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*(?:<\s*[A-Z]\w*(?:::[A-Z]\w*)*)?\s*(?:#.*)?$/))
             klass = m[1]
           elsif line.match?(/^\s*end\s*(?:#.*)?$/)
             klass = nil if klass
@@ -170,6 +175,38 @@ module RubyVow
       # Ruby source opaque and makes the opt-in unambiguous.
       def magic_comment?(line)
         self.class.magic_comment?(line)
+      end
+
+      # Keep line based extension grammars from treating heredoc, string,
+      # regular expression, and __END__ data as declarations. Prism supplies
+      # the lexical boundaries while preserving every original line number.
+      def lexically_masked_lines(lines)
+        Array.new(lines.length) do |index|
+          number = index + 1
+          if @data_end_line && number >= @data_end_line
+            "\n"
+          elsif opaque_lexical_line?(number)
+            "\n"
+          else
+            lines[index]
+          end
+        end
+      end
+
+      def lexically_masked_source
+        lexically_masked_lines(source.lines).join
+      end
+
+      def opaque_lexical_line?(number)
+        tokens = Array(@tokens_by_line && @tokens_by_line[number])
+        first = tokens.find do |token|
+          !%i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type)
+        end
+        first && %i[STRING_CONTENT HEREDOC_END].include?(first.type)
+      end
+
+      def source_code_line?(number)
+        !(@data_end_line && number >= @data_end_line) && !opaque_lexical_line?(number)
       end
 
       def unmarked_extension_syntax?
@@ -540,6 +577,16 @@ module RubyVow
         body_control_depth = 0
         i = start + 1
         while i < lines.length
+          if @data_end_line && i + 1 >= @data_end_line
+            break
+          end
+          unless source_code_line?(i + 1)
+            text = lines[i].strip
+            body << { text: text, line: i + 1,
+                      column: lines[i].bytesize - lines[i].lstrip.bytesize } unless text.empty?
+            i += 1
+            next
+          end
           text = lines[i].strip
           if text == 'end'
             if body_control_depth.positive?
