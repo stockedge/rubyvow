@@ -28,12 +28,14 @@ class AcceptanceSoundnessTest < Minitest::Test
     end
 
     %w[typed_accept_sound typed_accept_sound_no_extra_axioms
-      typed_accept_positive_example_is_accepted typed_accept_positive_example_is_sound].each do |theorem|
+      typed_accept_positive_example_is_accepted typed_accept_positive_example_is_sound
+      withdraw_postcondition_from_semantics withdraw_accept_positive withdraw_accept_sound
+      withdraw_rejects_wrong_value_of_right_type].each do |theorem|
       assert_match(/RubyVow\.Soundness\.#{theorem}.*(?:does not depend on any axioms|depends on axioms: \[[^\]]*\])/i,
         output)
     end
     refute_match(/sorryAx/, output)
-    axioms = output.scan(/depends on axioms: \[([^\]]*)\]/).flatten.flat_map { |list| list.split(", ") }.uniq
+    axioms = output.scan(/depends on axioms: \[([^\]]*)\]/).flatten.flat_map { |list| list.split(/,\s*/) }.uniq
     assert_empty axioms - %w[propext Classical.choice Quot.sound]
 
     source = File.read(LEAN_FILE)

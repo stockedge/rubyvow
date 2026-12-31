@@ -135,9 +135,135 @@ theorem typed_accept_positive_example_is_sound :
     positiveExampleEvidence typed_accept_positive_example_is_accepted [] environmentTyped trivial
   exact ⟨sound.1, sound.2.1⟩
 
+def semanticWithdrawContext : TypeContext :=
+  extendTypeContext (extendTypeContext emptyTypeContext "balance" .integer) "amount" .integer
+
+def semanticWithdrawSource : KExpr :=
+  .subtract (.variable "balance") (.variable "amount")
+
+def semanticWithdrawPre (environment : Environment) : Prop :=
+  ∃ balance amount : Int,
+    lookup environment "balance" = some (.integer balance) ∧
+    lookup environment "amount" = some (.integer amount) ∧
+    0 ≤ balance ∧ 0 < amount ∧ amount ≤ balance
+
+def semanticWithdrawAllowed (environment : Environment) (outcome : Outcome) : Prop :=
+  ∃ balance amount : Int,
+    lookup environment "balance" = some (.integer balance) ∧
+    lookup environment "amount" = some (.integer amount) ∧
+    outcome = .normal (.integer (balance - amount)) ∧ 0 ≤ balance - amount
+
+def semanticWithdrawPolicy : TypedAcceptancePolicy semanticWithdrawContext := {
+  requiredTargets := ["Account.withdraw"]
+  requiresTotal := true
+}
+
+def semanticWithdrawEvidence :
+    TypedAcceptanceEvidence semanticWithdrawPolicy semanticWithdrawSource (lower semanticWithdrawSource) := {
+  targetKeys := ["Account.withdraw"]
+}
+
+def semanticWithdrawFunctions : StaticCall := fun _ _ => .invalid
+
+theorem withdraw_environment_is_typed {environment : Environment} {balance amount : Int}
+    (balanceLookup : lookup environment "balance" = some (.integer balance))
+    (amountLookup : lookup environment "amount" = some (.integer amount)) :
+    HasTypedEnvironment environment semanticWithdrawContext := by
+  intro name type nameHasType
+  have named : name = "balance" ∨ name = "amount" := by
+    by_cases balanceName : name = "balance"
+    · exact Or.inl balanceName
+    · by_cases amountName : name = "amount"
+      · exact Or.inr amountName
+      · simp [semanticWithdrawContext, extendTypeContext, emptyTypeContext,
+          balanceName, amountName] at nameHasType
+  rcases named with balanceName | amountName
+  · subst name
+    have integerType : .integer = type := by
+      simpa [semanticWithdrawContext, extendTypeContext, emptyTypeContext] using nameHasType
+    subst type
+    exact ⟨.integer balance, balanceLookup, .integer balance⟩
+  · subst name
+    have integerType : .integer = type := by
+      simpa [semanticWithdrawContext, extendTypeContext, emptyTypeContext] using nameHasType
+    subst type
+    exact ⟨.integer amount, amountLookup, .integer amount⟩
+
+theorem withdraw_k_evaluates_to_contract_result {environment : Environment}
+    {balance amount : Int}
+    (balanceLookup : lookup environment "balance" = some (.integer balance))
+    (amountLookup : lookup environment "amount" = some (.integer amount)) :
+    evalK semanticWithdrawFunctions environment semanticWithdrawSource =
+      .normal (.integer (balance - amount)) := by
+  simp [evalK, semanticWithdrawSource, balanceLookup, amountLookup]
+
+theorem withdraw_postcondition_from_semantics {environment : Environment}
+    (precondition : semanticWithdrawPre environment) :
+    ∀ outcome, outcome ∈ observationsIR semanticWithdrawFunctions environment
+        (lower semanticWithdrawSource) → semanticWithdrawAllowed environment outcome := by
+  rcases precondition with ⟨balance, amount, balanceLookup, amountLookup, balanceNonnegative,
+    amountPositive, amountWithinBalance⟩
+  intro outcome observed
+  have evaluatedK := withdraw_k_evaluates_to_contract_result balanceLookup amountLookup
+  have evaluatedIR : evalIR semanticWithdrawFunctions environment (lower semanticWithdrawSource) =
+      .normal (.integer (balance - amount)) :=
+    (eval_preserved semanticWithdrawFunctions environment semanticWithdrawSource).symm.trans evaluatedK
+  have outcomeIsResult : outcome = .normal (.integer (balance - amount)) := by
+    have singleton := List.mem_singleton.mp observed
+    rw [evaluatedIR] at singleton
+    exact singleton
+  subst outcome
+  refine ⟨balance, amount, balanceLookup, amountLookup, rfl, ?_⟩
+  omega
+
+theorem withdraw_accept_positive :
+    typedAccept semanticWithdrawPolicy semanticWithdrawSource (lower semanticWithdrawSource)
+      semanticWithdrawEvidence = true := by
+  rfl
+
+theorem withdraw_accept_sound :
+    typedCovers semanticWithdrawPolicy semanticWithdrawEvidence ∧
+    (∃ environment, semanticWithdrawPre environment) ∧
+    (∀ environment, semanticWithdrawPre environment →
+      (observationsK semanticWithdrawFunctions environment semanticWithdrawSource =
+        observationsIR semanticWithdrawFunctions environment (lower semanticWithdrawSource) ∧
+       (∀ outcome, outcome ∈ observationsIR semanticWithdrawFunctions environment
+            (lower semanticWithdrawSource) → semanticWithdrawAllowed environment outcome) ∧
+       (semanticWithdrawPolicy.requiresTotal = true →
+         terminates semanticWithdrawFunctions environment (lower semanticWithdrawSource)))) := by
+  have concretePre : semanticWithdrawPre [("balance", .integer 9), ("amount", .integer 4)] := by
+    refine ⟨9, 4, ?_, ?_, by omega, by omega, by omega⟩ <;> simp [lookup]
+  refine ⟨?_, ⟨_, concretePre⟩, ?_⟩
+  · exact ⟨rfl, by decide, by decide⟩
+  · intro environment precondition
+    refine ⟨k_ir_observations_correspond semanticWithdrawFunctions environment semanticWithdrawSource,
+      ?_, ?_⟩
+    · exact withdraw_postcondition_from_semantics precondition
+    · intro _
+      rcases precondition with ⟨balance, amount, balanceLookup, amountLookup, _, _, _⟩
+      exact ⟨.normal (.integer (balance - amount)),
+        (eval_preserved semanticWithdrawFunctions environment semanticWithdrawSource).symm.trans
+          (withdraw_k_evaluates_to_contract_result balanceLookup amountLookup)⟩
+
+theorem withdraw_rejects_wrong_value_of_right_type :
+    ¬ semanticWithdrawAllowed [("balance", .integer 9), ("amount", .integer 4)]
+      (.normal (.integer 6)) := by
+  intro allowed
+  rcases allowed with ⟨balance, amount, balanceLookup, amountLookup, resultIsExpected, _⟩
+  simp [lookup] at balanceLookup amountLookup
+  rcases balanceLookup with ⟨rfl, rfl⟩
+  rcases amountLookup with ⟨rfl, rfl⟩
+  injection resultIsExpected with resultValues
+  injection resultValues with valueMismatch
+  omega
+
 end RubyVow.Soundness
 
 #print axioms RubyVow.Soundness.typed_accept_sound
 #print axioms RubyVow.Soundness.typed_accept_sound_no_extra_axioms
 #print axioms RubyVow.Soundness.typed_accept_positive_example_is_accepted
 #print axioms RubyVow.Soundness.typed_accept_positive_example_is_sound
+#print axioms RubyVow.Soundness.withdraw_postcondition_from_semantics
+#print axioms RubyVow.Soundness.withdraw_accept_positive
+#print axioms RubyVow.Soundness.withdraw_accept_sound
+#print axioms RubyVow.Soundness.withdraw_rejects_wrong_value_of_right_type
