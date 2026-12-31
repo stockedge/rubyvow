@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
+require 'digest'
+require 'json'
 require 'prism'
 
 module RubyVow
   module Verification
-    # Parses a closed RV15 sum-loop family and lowers each iteration to one
-    # structural list step. Local names and harmless layout changes do not
-    # define the theorem; source outside the recognized family is rejected.
+    # Parses the RV15 while/each_with_index sum fragment and records a
+    # source-derived structural-list lowering. The result remains conditional:
+    # Prism-to-list correspondence and Ruby iteration semantics stay in the TCB.
     class LoopChecker
       def check(source)
         raw_lines = source.lines
@@ -43,18 +45,26 @@ module RubyVow
           value = loop[:initial_acc]
           return { status: 'REFUTED', obligations: [{ id: 'sum:loop_post', claim: 'loop accumulator starts at the empty-prefix sum', status: 'REFUTED', backend: 'independent_ir_replay', assurance: 'bounded_concrete_replay', counterexample: { sequence: [0], actual_result: value, expected_result: 0 }, reason_codes: ['LOOP_INITIAL_VALUE'] }], errors: [] }
         end
-        lean_src = proof_source
+        lean_src = proof_source(loop)
         lean = Lean.new.check(lean_src)
-        status = lean[:valid] ? 'CONDITIONAL' : 'UNKNOWN'
+        used_axioms = lean[:used_axioms] || []
+        unapproved_axioms = used_axioms - Lean::APPROVED_AXIOM_TYPES.keys
+        kernel_valid = lean[:valid] && unapproved_axioms.empty?
+        status = kernel_valid ? 'CONDITIONAL' : 'UNKNOWN'
         evidence = { parsed_source: loop, lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid],
-                     used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {} }
+                     kernel_valid: kernel_valid, used_axioms: used_axioms,
+                     unapproved_axioms: unapproved_axioms, approved_axiom_types: lean[:approved_axiom_types] || {},
+                     source_digest: Digest::SHA256.hexdigest(source.b),
+                     lowered_model: source_lowering_model(loop),
+                     lowering_digest: Digest::SHA256.hexdigest(JSON.generate(source_lowering_model(loop))),
+                     proof_source_digest: Digest::SHA256.hexdigest(lean_src.b) }
         obligations = loop_obligation_specs.map do |id, claim, theorem_name|
           { id: id, claim: claim, status: status, scope: 'translated_ir', requested_scope: 'source',
-            backend: 'lean', assurance: lean[:valid] ? 'kernel_checked_generated_model' : 'unknown',
+            backend: 'lean', assurance: kernel_valid ? 'kernel_checked_generated_model' : 'unknown',
             assumptions: ['recognized source-to-structural-loop lowering'],
             trusted_components: ['RubyVow RV15 parser/lowering', 'Lean kernel'],
             evidence: evidence.merge(theorem_name: theorem_name), counterexample: nil,
-            reason_codes: lean[:valid] ? ['TRANSLATION_TCB'] : ['LEAN_LOOP_PROOF_FAILED'] }
+            reason_codes: kernel_valid ? ['TRANSLATION_TCB'] : ['LEAN_LOOP_PROOF_FAILED'] }
         end
         { status: status, obligations: obligations, errors: [] }
       end
@@ -100,6 +110,7 @@ module RubyVow
       end
 
       def parse_while_loop(body, cursor, sequence, ghost, index, accumulator, initial_acc)
+        return nil unless [sequence, ghost, index, accumulator].uniq.length == 4
         loop_end = matching_loop_end(body, cursor)
         return nil unless loop_end
         loop_lines = body[(cursor + 1)...loop_end]
@@ -111,10 +122,13 @@ module RubyVow
         expected_accumulator = "invariant #{accumulator} == #{ghost}.take(#{index}).sum"
         update = executable[0] && normalize(executable[0])
         increment = executable[1] && normalize(executable[1])
-        expected_update = ["#{accumulator}=#{accumulator}+#{sequence}[#{index}]", "#{accumulator}+=#{sequence}[#{index}]"]
+        expected_update = ["#{accumulator}=#{accumulator}+#{sequence}[#{index}]", "#{accumulator}+=#{sequence}[#{index}]",
+          "#{accumulator}=#{sequence}[#{index}]+#{accumulator}"]
         expected_increment = ["#{index}=#{index}+1", "#{index}+=1"]
         return nil unless measures.length == 1
-        return nil unless invariants.map { |line| normalize(line) } == [normalize(expected_index), normalize(expected_accumulator)]
+        expected = [normalize(expected_index), normalize(expected_accumulator)]
+        actual = invariants.map { |line| normalize(line) }
+        return nil unless actual.length == expected.length && actual.uniq.length == expected.length && actual.sort == expected.sort
         return nil unless measure && normalize(measure.delete_prefix('decreases ')) == "#{ghost}.size-#{index}"
         return nil unless expected_update.include?(update) && expected_increment.include?(increment)
         return nil unless body[(loop_end + 1)..] == [accumulator]
@@ -124,6 +138,7 @@ module RubyVow
       end
 
       def parse_each_loop(body, cursor, sequence, ghost, accumulator, initial_acc, item, index)
+        return nil unless [sequence, ghost, index, accumulator, item].uniq.length == 5
         loop_end = matching_loop_end(body, cursor)
         return nil unless loop_end
         loop_lines = body[(cursor + 1)...loop_end]
@@ -134,9 +149,11 @@ module RubyVow
         expected_index = "invariant 0 <= #{index} && #{index} < #{ghost}.size"
         expected_accumulator = "invariant #{accumulator} == #{ghost}.take(#{index}).sum"
         update = executable[0] && normalize(executable[0])
-        expected_update = ["#{accumulator}=#{accumulator}+#{item}", "#{accumulator}+=#{item}"]
+        expected_update = ["#{accumulator}=#{accumulator}+#{item}", "#{accumulator}+=#{item}", "#{accumulator}=#{item}+#{accumulator}"]
         return nil unless measures.length == 1
-        return nil unless invariants.map { |line| normalize(line) } == [normalize(expected_index), normalize(expected_accumulator)]
+        expected = [normalize(expected_index), normalize(expected_accumulator)]
+        actual = invariants.map { |line| normalize(line) }
+        return nil unless actual.length == expected.length && actual.uniq.length == expected.length && actual.sort == expected.sort
         return nil unless measure && normalize(measure.delete_prefix('decreases ')) == "#{ghost}.size-#{index}"
         return nil unless executable.length == 1 && expected_update.include?(update)
         return nil unless body[(loop_end + 1)..] == [accumulator]
@@ -171,6 +188,19 @@ module RubyVow
           ['sum:loop_index_safety', 'the current index is within the sequence before element access', 'rubyvow_loop_index_safe'],
           ['sum:loop_total_decrease', 'the natural loop measure decreases on every iteration', 'rubyvow_loop_measure_decreases']
         ]
+      end
+
+      def source_lowering_model(loop)
+        {
+          kind: loop.fetch(:kind), sequence: loop.fetch(:sequence), ghost: loop.fetch(:ghost),
+          index: loop.fetch(:index), accumulator: loop.fetch(:accumulator),
+          item: loop[:item], initial_accumulator: loop.fetch(:initial_acc),
+          update_order: normalize(loop.fetch(:updates).first).include?("#{loop.fetch(:accumulator)}+") ? :right : :left,
+          invariants: loop.fetch(:invariants).map { |line| normalize(line) }.sort,
+          decreases: normalize(loop.fetch(:measure).delete_prefix('decreases ')),
+          updates: loop.fetch(:updates).map { |line| normalize(line) },
+          loop_span: loop.fetch(:loop_span)
+        }
       end
 
       def method_body(lines, index, tokens_by_line)
@@ -239,10 +269,43 @@ module RubyVow
         { status: 'ERROR', obligations: [], errors: [{ code: code, message: message }] }
       end
 
-      def proof_source
+      def proof_source(loop)
+        source_model = source_lowering_model(loop)
+        accumulator_step = if source_model.fetch(:update_order) == :left
+                             <<~LEAN.chomp
+                               theorem rubyvow_accumulator_invariant_step (preList : List Int) (x acc : Int)
+                                   (hacc : acc = rubyvowSum preList) :
+                                   x + acc = rubyvowSum (preList ++ [x]) ∧
+                                   (preList ++ [x]).length = preList.length + 1 := by
+                                 constructor
+                                 · calc
+                                     x + acc = acc + x := Int.add_comm x acc
+                                     _ = rubyvowSum (preList ++ [x]) := by rw [hacc, ← rubyvow_sum_append_one]
+                                 · simp
+                             LEAN
+                           else
+                             <<~LEAN.chomp
+                               theorem rubyvow_accumulator_invariant_step (preList : List Int) (acc x : Int)
+                                   (hacc : acc = rubyvowSum preList) :
+                                   acc + x = rubyvowSum (preList ++ [x]) ∧
+                                   (preList ++ [x]).length = preList.length + 1 := by
+                                 constructor
+                                 · rw [hacc, ← rubyvow_sum_append_one]
+                                 · simp
+                             LEAN
+                           end
         <<~LEAN
           import Std
           set_option autoImplicit false
+          def rubyvowSourceLoopKind : String := "#{source_model.fetch(:kind)}"
+          def rubyvowSourceSequenceName : String := "#{source_model.fetch(:sequence)}"
+          def rubyvowSourceGhostName : String := "#{source_model.fetch(:ghost)}"
+          def rubyvowSourceIndexName : String := "#{source_model.fetch(:index)}"
+          def rubyvowSourceAccumulatorName : String := "#{source_model.fetch(:accumulator)}"
+          def rubyvowSourceItemName : String := "#{source_model[:item]}"
+          def rubyvowSourceInvariants : List String := [#{source_model.fetch(:invariants).map { |item| lean_string(item) }.join(', ')}]
+          def rubyvowSourceDecreases : String := #{lean_string(source_model.fetch(:decreases))}
+          def rubyvowSourceUpdates : List String := [#{source_model.fetch(:updates).map { |item| lean_string(item) }.join(', ')}]
           def rubyvowSum : List Int → Int
             | [] => 0
             | x :: rest => x + rubyvowSum rest
@@ -257,29 +320,35 @@ module RubyVow
           theorem rubyvow_loop_sum (xs : List Int) : rubyvowLoop 0 xs 0 = rubyvowSum xs := by
             simpa using rubyvow_loop_general 0 xs 0
           theorem rubyvow_loop_invariant_initial (xs : List Int) :
-              (0 : Nat) ≤ 0 ∧ 0 ≤ xs.length ∧ (0 : Int) = rubyvowSum ([] : List Int) := by
-            constructor
-            · exact Nat.le_refl 0
-            · constructor
-              · exact Nat.zero_le _
-              · rfl
+              (0 : Nat) ≤ xs.length ∧ (0 : Int) = rubyvowSum ([] : List Int) := by
+            simp [rubyvowSum]
           theorem rubyvow_loop_exit_full_prefix (xs : List Int) (acc : Int)
               (hacc : acc = rubyvowSum (xs.take xs.length)) : acc = rubyvowSum xs := by
             simpa using hacc
-          theorem rubyvow_loop_index_safe (index size : Nat) (hindex : index < size) : index < size := hindex
+          theorem rubyvow_loop_index_safe (index size : Nat)
+              (hbound : index ≤ size) (hguard : index < size) : index < size := by omega
           theorem rubyvow_sum_append_one (preList : List Int) (x : Int) :
               rubyvowSum (preList ++ [x]) = rubyvowSum preList + x := by
             induction preList with
             | nil => simp [rubyvowSum]
             | cons head tail ih => simp [rubyvowSum, ih, Int.add_assoc]
-          theorem rubyvow_accumulator_invariant_step (preList : List Int) (acc x : Int)
-              (hacc : acc = rubyvowSum preList) : acc + x = rubyvowSum (preList ++ [x]) := by
-            rw [hacc, rubyvow_sum_append_one]
+          #{accumulator_step}
           theorem rubyvow_index_invariant_step (preList : List Int) (x : Int) :
               (preList ++ [x]).length = preList.length + 1 := by simp
-          theorem rubyvow_loop_measure_decreases (x : Int) (rest : List Int) :
-              rest.length < (x :: rest).length := by simp
+          theorem rubyvow_loop_measure_decreases (size index : Nat) (hindex : index < size) :
+              size - (index + 1) < size - index := by omega
         LEAN
+      end
+
+      def lean_string(value)
+        escaped = value.each_char.map do |character|
+          case character
+          when '"' then '\\"'
+          when '\\' then '\\\\'
+          else character
+          end
+        end.join
+        "\"#{escaped}\""
       end
     end
   end

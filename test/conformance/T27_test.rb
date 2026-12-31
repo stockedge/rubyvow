@@ -13,6 +13,14 @@ class T27LoopInvariantTest < Minitest::Test
     assert_equal %w[sum:loop_invariant_init sum:loop_invariant_step sum:loop_exit_post sum:loop_index_safety sum:loop_total_decrease],
       result[:obligations].map { |obligation| obligation[:id] }
     assert result[:obligations].all? { |obligation| obligation[:evidence][:theorem_name] && obligation[:status] == 'CONDITIONAL' }
+    lowering = result.dig(:obligations, 0, :evidence, :lowered_model)
+    assert_equal :while, lowering.fetch(:kind)
+    assert_equal 'original', lowering.fetch(:ghost)
+    assert_equal 'i', lowering.fetch(:index)
+    assert_equal 'acc', lowering.fetch(:accumulator)
+    assert_equal Digest::SHA256.hexdigest(JSON.generate(lowering)), result.dig(:obligations, 0, :evidence, :lowering_digest)
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'rubyvowSourceGhostName : String := "original"'
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'size - (index + 1) < size - index'
     refute_includes result[:obligations].first.dig(:evidence, :used_axioms), 'sorryAx'
   end
 
@@ -52,6 +60,28 @@ class T27LoopInvariantTest < Minitest::Test
     result = RubyVow::Verification::LoopChecker.new.check(source)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
+    assert_equal :each, result.dig(:obligations, 0, :evidence, :lowered_model, :kind)
+    assert_equal 'x', result.dig(:obligations, 0, :evidence, :lowered_model, :item)
+  end
+
+  def test_source_invariant_order_is_irrelevant_but_each_obligation_is_bound
+    reversed = loop_source.sub(
+      "    invariant 0 <= i && i <= original.size\n    invariant acc == original.take(i).sum",
+      "    invariant acc == original.take(i).sum\n    invariant 0 <= i && i <= original.size"
+    )
+    result = RubyVow::Verification::LoopChecker.new.check(reversed)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal [:while, 'xs', 'original', 'i', 'acc'], result.dig(:obligations, 0, :evidence, :lowered_model).values_at(
+      :kind, :sequence, :ghost, :index, :accumulator
+    )
+    assert result[:obligations].all? { |item| item.dig(:evidence, :kernel_valid) }
+  end
+
+  def test_decrease_mutation_is_rejected_even_when_other_loop_text_is_unchanged
+    mutant = loop_source.sub('decreases original.size - i', 'decreases original.size - i - 1')
+    result = RubyVow::Verification::LoopChecker.new.check(mutant)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.fetch(:errors).map { |error| error[:code] }, 'INVALID_DECREASES'
   end
 
   def test_loop_locals_are_derived_from_source_not_hard_coded_names
@@ -75,6 +105,15 @@ class T27LoopInvariantTest < Minitest::Test
     assert_equal 'total', result.dig(:obligations, 0, :evidence, :parsed_source, :accumulator)
   end
 
+  def test_commutative_accumulator_update_is_lowered_from_the_observed_source_order
+    left_first = loop_source.sub('acc = acc + xs[i]', 'acc = xs[i] + acc')
+    result = RubyVow::Verification::LoopChecker.new.check(left_first)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal :left, result.dig(:obligations, 0, :evidence, :lowered_model, :update_order)
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'x + acc = rubyvowSum (preList ++ [x])'
+    assert result.dig(:obligations, 0, :evidence, :kernel_valid)
+  end
+
   def test_source_binding_requires_the_loop_input_and_ghost_not_to_escape
     wrong_parameter = loop_source.sub('sum(xs: Seq[Integer])', 'sum(values: Seq[Integer])')
     assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(wrong_parameter)[:status]
@@ -86,6 +125,15 @@ class T27LoopInvariantTest < Minitest::Test
     rejected = RubyVow::Verification::LoopChecker.new.check(ghost_in_io)
     assert_equal 'ERROR', rejected[:status]
     assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'GHOST_ESCAPE'
+
+    ghost_alias = loop_source.sub('ghost original = xs', 'ghost xs = xs')
+      .gsub('original.size', 'xs.size').gsub('original.take', 'xs.take')
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(ghost_alias)[:status]
+
+    duplicate_each_binder = loop_source.sub(/^  i = 0\n/, '').sub(/^  while i < xs.size\n/, "  xs.each_with_index do |i, i|\n")
+      .sub('invariant 0 <= i && i <= original.size', 'invariant 0 <= i && i < original.size')
+      .sub('acc = acc + xs[i]', 'acc = acc + i').sub("i = i + 1\n", '')
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(duplicate_each_binder)[:status]
   end
 
   def test_additional_method_heredoc_decoy_and_empty_fragment_fail_closed
