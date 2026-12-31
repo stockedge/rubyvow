@@ -59,8 +59,11 @@ module RubyVow
           end
           case event["op"]
           when "construct" then construct(event, path)
+          when "owned_parameter" then owned_parameter(event, path)
+          when "readonly_parameter" then readonly_parameter(event, path)
           when "alias" then alias_ref(event, path)
           when "move" then move(event, path)
+          when "move_out" then move_out(event, path)
           when "deep_copy" then deep_copy(event, path)
           when "borrow" then borrow(event, path)
           when "end_borrow" then end_borrow(event, path)
@@ -95,9 +98,35 @@ module RubyVow
           @obligations << obligation("construct:#{name}", "fresh graph establishes unique ownership", "TESTED", path)
         end
 
+        def owned_parameter(event, path)
+          name = event["name"]
+          value = event["value"]
+          unless event["declared_owned"] == true && fresh_binding?(name) && (value.is_a?(Hash) || value.is_a?(Array))
+            return issue("OWNED_PARAMETER_UNVERIFIED", "owned parameter needs a declared owned type and supported graph shape", "UNKNOWN", path)
+          end
+          object = build_object(value)
+          @bindings[name] = { object: object, owner: true, opaque_shape: event["opaque_shape"] == true,
+                              path: path, assumption: "owned parameter type" }
+          @obligations << obligation("owned_parameter:#{name}", "declared owned parameter grants exclusive graph authority", "TESTED", path)
+        end
+
+        def readonly_parameter(event, path)
+          name = event["name"]
+          value = event["value"]
+          unless %w[readonly immutable].include?(event["mode"]) && fresh_binding?(name) && (value.is_a?(Hash) || value.is_a?(Array))
+            return issue("READONLY_PARAMETER_SHAPE", "readonly parameter needs a supported graph shape", "UNKNOWN", path)
+          end
+          object = build_object(value)
+          @bindings[name] = { object: object, owner: false, readonly: true, immutable: event["mode"] == "immutable",
+                              opaque_shape: event["opaque_shape"] == true, path: path,
+                              assumption: "#{event['mode']} parameter type" }
+          @obligations << obligation("readonly_parameter:#{name}", "#{event['mode']} parameter cannot mutate its reachable graph", "TESTED", path)
+        end
+
         def alias_ref(event, path)
           source = binding(event["from"], path)
           return unless source
+          return issue("OWNERSHIP_GRAPH_SHAPE_UNKNOWN", "nested alias shape is not known for this typed parameter", "UNKNOWN", path) if source[:opaque_shape]
           return issue("UNBORROWED_ALIAS", "alias creation requires an active loan view", "REFUTED", path) unless source[:loan] && @loans.key?(source[:loan])
           target = event["name"]
           return issue("OWNERSHIP_BINDING", "alias needs an unused binding", "REFUTED", path) unless fresh_binding?(target)
@@ -120,9 +149,20 @@ module RubyVow
           @obligations << obligation("move:#{from}->#{target}", "ownership transfers and source binding is invalidated", "TESTED", path)
         end
 
+        def move_out(event, path)
+          from = event["from"]
+          source = binding(from, path)
+          return unless source
+          return issue("MOVE_REQUIRES_OWNER", "#{from} does not own the reference graph", "REFUTED", path) unless source[:owner]
+          return issue("MOVE_WITH_ACTIVE_LOAN", "cannot move #{from} while a loan is active", "REFUTED", path) if active_loans_for(source[:object]).any?
+          @bindings.delete(from)
+          @obligations << obligation("move_out:#{from}", "ownership transfers to a checked owned parameter and the source is invalidated", "TESTED", path)
+        end
+
         def deep_copy(event, path)
           source = binding(event["from"], path)
           return unless source
+          return issue("DEEP_COPY_SHAPE_UNKNOWN", "cannot validate a deep copy of an opaque typed parameter graph", "UNKNOWN", path) if source[:opaque_shape]
           target = event["to"]
           return issue("OWNERSHIP_BINDING", "deep copy needs an unused target binding", "REFUTED", path) unless fresh_binding?(target)
           cloned, mapping = clone_object(source[:object], {})
@@ -142,6 +182,7 @@ module RubyVow
           loan_id = event["loan"]
           view = event["as"]
           return issue("LOAN_MODE", "borrow mode must be shared or mutable", "REFUTED", path) unless %w[shared mutable].include?(mode)
+          return issue("READONLY_MUTABLE_BORROW", "readonly and immutable bindings cannot create a mutable loan", "REFUTED", path) if source[:readonly] && mode == "mutable"
           return issue("LOAN_BINDING", "loan id or view binding is invalid", "REFUTED", path) unless loan_id.is_a?(String) && !loan_id.empty? && !@loans.key?(loan_id) && fresh_binding?(view)
           if source[:borrow_mode] == "shared" && mode == "mutable"
             return issue("LOAN_UPGRADE", "shared loan cannot be upgraded to mutable", "REFUTED", path)
@@ -190,6 +231,7 @@ module RubyVow
         def write(event, path)
           ref = binding(event["name"], path)
           return unless ref
+          return issue("IMMUTABLE_WRITE", "cannot mutate a transitively immutable value", "REFUTED", path) if ref[:immutable]
           loans = active_loans_for(ref[:object])
           permitted = ref[:borrow_mode] == "mutable" && ref[:loan] && loans.any? { |loan| loan[:id] == ref[:loan] && loan[:mode] == "mutable" } && loans.length == 1
           if loans.any? && !permitted

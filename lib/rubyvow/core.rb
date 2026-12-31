@@ -23,6 +23,7 @@ require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
 require_relative 'analysis/enums'
 require_relative 'analysis/finite_collections'
+require_relative 'analysis/source_ownership'
 require_relative 'analysis/effectful_equivalence'
 require_relative 'analysis/offline_synthesis'
 require_relative 'verification/k_correspondence'
@@ -47,6 +48,7 @@ module RubyVow
       lib/rubyvow/frontend/source.rb
       lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
+      lib/rubyvow/analysis/source_ownership.rb
       lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
@@ -77,6 +79,12 @@ module RubyVow
         "#{rel}:#{Digest::SHA256.file(File.join(root, rel)).hexdigest}"
       end
       Digest::SHA256.hexdigest(([dispatch] + material).join("\n"))
+    end
+
+    def apply_source_ownership_status(status, checks)
+      return 'REFUTED' if checks.any? { |check| check[:status] == 'REFUTED' }
+      return 'CONDITIONAL' if %w[PROVED SMT_VALID].include?(status) && checks.any? { |check| check[:status] != 'PROVED' }
+      status
     end
     def environment_digest
       lean_command = ENV['RUBYVOW_LEAN'] || File.join(ENV.fetch('USERPROFILE', ''), '.elan', 'toolchains', 'leanprover--lean4---v4.37.1', 'bin', 'lean.exe')
@@ -196,8 +204,15 @@ module RubyVow
       # evidence for every target in the supported K subset. A target outside
       # K is recorded explicitly and never receives a translation proof.
       translation_checks = []
+      source_ownership_checks = []
       if File.extname(path) == '.rbv' && !invalid_type_graph
+        ownership_dialect = Frontend::Source.version_marker(source)&.dig(:version)
         input.methods.each do |method|
+          if %w[1.2 2.0].include?(ownership_dialect) &&
+             Analysis::SourceOwnership.applicable?(method: method, source: source, path: path)
+            ownership_check = Analysis::SourceOwnership.analyze(method: method, source: source, path: path)
+            source_ownership_checks << ownership_check.transform_keys(&:to_sym).merge(target: method[:target])
+          end
           next unless method[:mode] == 'verified' || method[:mode] == 'total'
           translated = Verification::KCorrespondence.new.check_frontend(source, target: method[:target], path: path)
           if translated[:obligations].empty?
@@ -226,7 +241,7 @@ module RubyVow
                  'REFUTED'
                elsif state_result&.dig(:status) == 'ERROR' || loop_result&.dig(:status) == 'ERROR'
                  'ERROR'
-                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION NO_RAISE_VIOLATION CONTRADICTORY_EXIT_DECLARATION].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_') }
+                 elsif errors.any? { |e| %w[NO_VERIFIED_TARGET DUPLICATE_TARGET DUPLICATE_TYPE CYCLIC_TYPE ORPHAN_ANNOTATION UNKNOWN_CLAUSE INVALID_UTF8 RUBY_SYNTAX SOURCE_NOT_FOUND TARGET_NOT_FOUND UNKNOWN_TYPE INVALID_SIDECAR INVALID_ENUM CONTRADICTORY_PRECONDITION NO_NORMAL_EXIT TYPE_MISMATCH NULLABLE_NOT_NARROWED MISSING_EXCEPTION_POST UNDECLARED_EXCEPTION NO_RAISE_VIOLATION CONTRADICTORY_EXIT_DECLARATION RUBYVOW_DIALECT_REQUIRED RUBYVOW_DIALECT_UNSUPPORTED RUBYVOW_VERSION_REQUIRED].include?(e[:code]) || e[:code].to_s.start_with?('STATE_', 'MODIFIES_', 'UNSUPPORTED_STATE_') }
                  'ERROR'
                elsif errors.any? || obligations.empty?
                  'UNKNOWN'
@@ -242,6 +257,7 @@ module RubyVow
       if status == 'PROVED' && translation_checks.any? { |item| item[:status] != 'PROVED' }
         status = 'CONDITIONAL'
       end
+      status = apply_source_ownership_status(status, source_ownership_checks)
       translation_coverage_targets = input.methods.filter_map do |method|
         method[:target] if %w[verified total].include?(method[:mode])
       end.sort
@@ -265,13 +281,16 @@ module RubyVow
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },
         obligations: obligations, status: status, errors: errors,
         translation_checks: translation_checks,
+        source_ownership_checks: source_ownership_checks,
         translation_certificates: translation_certificates,
         translation_coverage_targets: translation_coverage_targets,
         translation_coverage_complete: translation_coverage_complete,
         translation_proved: translation_proved,
         translation_complete: translation_proved,
         independent_checker: false, complete: false,
-        reason_codes: (errors.map { |e| e[:code] } + (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : [])).uniq,
+        reason_codes: (errors.map { |e| e[:code] } +
+          (translation_checks.any? { |item| item[:status] == 'OUTSIDE_K' } ? ['K_TRANSLATION_OUTSIDE_SCOPE'] : []) +
+          source_ownership_checks.filter_map { |check| "RV17_OWNERSHIP_#{check[:status]}" if check[:status] != 'PROVED' }).uniq,
         environment_digest: environment_digest,
         checker_digest: checker_digest,
         tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'] +

@@ -42,11 +42,13 @@ module RubyVowAggregateEvidenceCapture
       replay_path = replay_paths[path] || replay_paths[File.expand_path(path)]
       capture_report(path, replay_path: replay_path, root: root, output_dir: output_dir, plan_items: plan_items)
     end
-    ids = results.select { |row| row["status"] == "CAPTURED_UNREVIEWED" }.flat_map { |row| row.fetch("items").map { |item| item.fetch("item_id") } }
+    capturable_statuses = %w[CAPTURED_UNREVIEWED PARTIAL_CAPTURE]
+    ids = results.select { |row| capturable_statuses.include?(row["status"]) }
+      .flat_map { |row| row.fetch("items").map { |item| item.fetch("item_id") } }
     duplicate_ids = ids.tally.select { |_id, count| count > 1 }.keys
     unless duplicate_ids.empty?
       results.each do |row|
-        next unless row["status"] == "CAPTURED_UNREVIEWED"
+        next unless capturable_statuses.include?(row["status"])
         row["items"].each do |item|
           if duplicate_ids.include?(item.fetch("item_id"))
             item["status"] = "REJECTED"
@@ -57,11 +59,12 @@ module RubyVowAggregateEvidenceCapture
         end
         row["items"].reject! { |item| item["status"] == "REJECTED" }
         row["status"] = "REJECTED" if row.fetch("items").empty?
+        row["status"] = "PARTIAL_CAPTURE" unless row.fetch("items").empty?
       end
     end
     direct_plan_ids = plan.fetch("items").select { |item| item["kind"] == "test" && item["id"].match?(/\AT\d{2}\z/) }
       .map { |item| item.fetch("id") }.sort
-    captured_ids = results.select { |row| row["status"] == "CAPTURED_UNREVIEWED" }
+    captured_ids = results.select { |row| capturable_statuses.include?(row["status"]) }
       .flat_map { |row| row.fetch("items").map { |item| item.fetch("item_id") } }.uniq.sort
     milestone_candidates = capture_milestones(plan.fetch("items"), results, root: root, output_dir: output_dir)
     captured_v_ids = milestone_candidates.map { |entry| entry.fetch("item_id") }.sort
@@ -105,27 +108,38 @@ module RubyVowAggregateEvidenceCapture
     reject!("suite_list_empty_or_totals_missing") unless suites.is_a?(Array) && !suites.empty? && report["totals"].is_a?(Hash)
     validate_totals!(report.fetch("totals"), suites)
     direct = suites.select { |suite| /\At\d{2}\z/.match?(suite["name"].to_s) }
-    direct.each do |suite|
-      item = plan_items[suite.fetch("name").upcase]
-      reject!("direct_suite_not_in_current_plan") unless item && item["kind"] == "test"
-      validate_suite!(suite, report, root)
-      validate_clean_replay!(replay, replay_bytes, report_bytes, suite)
+    excluded = []
+    candidates = direct.filter_map do |suite|
+      begin
+        item_id = suite.fetch("name").upcase
+        item = plan_items[item_id]
+        reject!("direct_suite_not_in_current_plan") unless item && item["kind"] == "test"
+        validate_suite!(suite, report, root)
+        validate_clean_replay!(replay, replay_bytes, report_bytes, suite)
+        evidence = evidence_record(item, suite, report, report_bytes, replay_bytes, root)
+        path_out = File.join(output_root, "#{item_id}.json")
+        relative = relative_path(path_out, root)
+        FileUtils.mkdir_p(File.dirname(path_out))
+        write_atomic_lf(path_out, JSON.pretty_generate(evidence) + "\n")
+        { "item_id" => item_id, "status" => "CAPTURED_UNREVIEWED", "evidence_path" => relative,
+          "evidence_sha256" => Digest::SHA256.file(path_out).hexdigest,
+          "independent_review_status" => "NOT_REVIEWED", "approved" => false }
+      rescue CaptureRejected => error
+        excluded << { "item_id" => suite["name"].to_s.upcase, "saved_status" => suite["status"].to_s,
+          "reason" => error.message }
+        nil
+      end
     end
-    candidates = direct.map do |suite|
-      item_id = suite.fetch("name").upcase
-      item = plan_items[item_id]
-      evidence = evidence_record(item, suite, report, report_bytes, replay_bytes, root)
-      path_out = File.join(output_root, "#{item_id}.json")
-      relative = relative_path(path_out, root)
-      FileUtils.mkdir_p(File.dirname(path_out))
-      write_atomic_lf(path_out, JSON.pretty_generate(evidence) + "\n")
-      { "item_id" => item_id, "status" => "CAPTURED_UNREVIEWED", "evidence_path" => relative,
-        "evidence_sha256" => Digest::SHA256.file(path_out).hexdigest,
-        "independent_review_status" => "NOT_REVIEWED", "approved" => false }
+    if candidates.empty?
+      return { "source_label" => safe_label(path, root), "report_sha256" => Digest::SHA256.hexdigest(report_bytes),
+        "run_id" => report["run_id"], "status" => "REJECTED", "reason" => "no_passing_replay_matched_direct_T_suite",
+        "items" => [], "excluded_suites" => excluded }
     end
-    reject!("no_direct_T_suite") if candidates.empty?
     { "source_label" => safe_label(path, root), "report_sha256" => Digest::SHA256.hexdigest(report_bytes),
-      "run_id" => report.fetch("run_id"), "status" => "CAPTURED_UNREVIEWED", "items" => candidates }
+      "run_id" => report.fetch("run_id"), "aggregate_status" => report.fetch("status"),
+      "aggregate_complete" => report.fetch("complete"),
+      "status" => excluded.empty? ? "CAPTURED_UNREVIEWED" : "PARTIAL_CAPTURE",
+      "items" => candidates, "excluded_suites" => excluded }
   rescue CaptureRejected => e
     { "source_label" => safe_label(path, root), "status" => "REJECTED", "reason" => e.message,
       "items" => [] }
@@ -136,7 +150,7 @@ module RubyVowAggregateEvidenceCapture
 
   def capture_milestones(items, report_results, root:, output_dir:)
     output_root = File.expand_path(output_dir, root)
-    test_evidence = report_results.select { |report| report["status"] == "CAPTURED_UNREVIEWED" }
+    test_evidence = report_results.select { |report| %w[CAPTURED_UNREVIEWED PARTIAL_CAPTURE].include?(report["status"]) }
       .flat_map { |report| report.fetch("items") }.to_h do |entry|
         [entry.fetch("item_id"), entry]
       end

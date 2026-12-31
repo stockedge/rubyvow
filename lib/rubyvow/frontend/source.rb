@@ -131,6 +131,10 @@ module RubyVow
         @types = parse_type_declarations(lines, errors)
         records = parse_record_declarations(lines, errors, enum_declarations)
         @records = records
+        @verified_class_names = lines.filter_map do |line|
+          match = line.match(/^\s*verified\s+class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\b/)
+          match && match[1]
+        end.uniq
         exceptions = parse_exception_declarations(lines, errors)
         @exceptions = exceptions
         @specfuns = parse_specfuns(lines, errors)
@@ -138,7 +142,7 @@ module RubyVow
         klass = nil
         while i < lines.length
           line = lines[i]
-          if (m = line.match(/^\s*class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*(?:#.*)?$/))
+          if (m = line.match(/^\s*(?:verified\s+)?class\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*(?:#.*)?$/))
             klass = m[1]
           elsif line.match?(/^\s*end\s*(?:#.*)?$/)
             klass = nil if klass
@@ -485,18 +489,47 @@ module RubyVow
         node.child_nodes.compact.each { |child| walk_defs(child, current, out) }
       end
 
+      def split_type_list(text)
+        parts = []
+        depth = 0
+        start = 0
+        text.to_s.each_char.with_index do |char, index|
+          depth += 1 if char == '['
+          depth -= 1 if char == ']'
+          if char == ',' && depth.zero?
+            parts << text[start...index]
+            start = index + 1
+          end
+        end
+        parts << text[start..]
+        parts.reject { |part| part.strip.empty? }
+      end
+
+      def parse_type_annotation(text)
+        match = text.to_s.strip.match(/\A(?:(owned|readonly|immutable)\s+)?([A-Z]\w*(?:::[A-Z]\w*)*(?:\[.*\])?\??)\z/)
+        match && { ownership: match[1], type: match[2] }
+      end
+
       def read_method(lines, start, header, klass)
         mode, singleton, name, params_text, return_type = header.captures
-        params = params_text.split(',').map do |item|
-          m = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
+        params = split_type_list(params_text).map do |item|
+          m = item.strip.match(/\A([a-z_]\w*)\s*:\s*(?:(owned|readonly|immutable)\s+)?([A-Z]\w*(?:::[A-Z]\w*)*(?:\[.*\])?\??)\z/)
           return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless m
-          { name: m[1], type: m[2] }
+          { name: m[1], type: m[3], ownership: m[2] }
         end
-        supported = ->(type) { %w[Integer Integer? Bool].include?(type) || @types&.key?(type.delete_suffix('?')) || @records&.key?(type.delete_suffix('?')) }
-        if params.any? { |p| !supported.call(p[:type]) } || !supported.call(return_type.strip)
-          declared_names = @types&.keys || []
-          all_names = params.map { |p| p[:type].delete_suffix('?') } + [return_type.strip.delete_suffix('?')]
-          unknown = all_names.find { |type| type != 'Integer' && !declared_names.include?(type) }
+        parsed_return = parse_type_annotation(return_type.strip)
+        supported = lambda do |type, ownership = nil|
+          base = type.to_s.delete_suffix('?').split('[', 2).first
+          plain = %w[Integer Integer? Bool].include?(type) || @types&.key?(base) || @records&.key?(base)
+          return plain unless ownership
+          DIALECT_LEVEL.fetch(@dialect, -1) >= DIALECT_LEVEL['1.2'] &&
+            (%w[Integer Bool Array Hash].include?(base) || @types&.key?(base) || @records&.key?(base) || @verified_class_names&.include?(base))
+        end
+        if parsed_return.nil? || params.any? { |p| !supported.call(p[:type], p[:ownership]) } ||
+           !supported.call(parsed_return[:type], parsed_return[:ownership])
+          declared_names = (@types&.keys || []) + (@records&.keys || []) + (@verified_class_names || []) + %w[Integer Bool Array Hash]
+          all_names = params.map { |p| p[:type].delete_suffix('?').split('[', 2).first } + [parsed_return&.dig(:type).to_s.delete_suffix('?').split('[', 2).first]
+          unknown = all_names.find { |type| !declared_names.include?(type) }
           if unknown
             return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
           end
@@ -545,7 +578,7 @@ module RubyVow
                 if body.length != 1
           target = [klass, singleton ? '.' : '#', name].compact.join
           method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-                     params: params, return_type: return_type.strip, types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
+                     params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
                      clauses: clauses, body: body.map { |part| part[:text] }.join("\n"), body_line: body.first&.dig(:line),
                      header_line: start + 1, unsupported_body: true }
           return [method, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)]
@@ -561,7 +594,7 @@ module RubyVow
         target = [klass, singleton ? '.' : '#', name].compact.join
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
-            params: params, return_type: return_type.strip, types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
+            params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1 }, i, nil
         ]
       end

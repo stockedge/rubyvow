@@ -70,7 +70,12 @@ class AggregateEvidenceCaptureTest < Minitest::Test
           output_dir: File.join(dir, "out-#{name}"))
         rejected = result.fetch("reports").first
         assert_equal "REJECTED", rejected.fetch("status"), name
-        assert_equal expected_reason, rejected.fetch("reason"), name
+        if %w[stale-plan stale-source].include?(name)
+          assert_equal expected_reason, rejected.fetch("reason"), name
+        else
+          assert_equal "no_passing_replay_matched_direct_T_suite", rejected.fetch("reason"), name
+          assert_equal expected_reason, rejected.fetch("excluded_suites").first.fetch("reason"), name
+        end
         refute File.exist?(File.join(dir, "out-#{name}", "T32.json")), name
       end
     end
@@ -92,6 +97,38 @@ class AggregateEvidenceCaptureTest < Minitest::Test
       assert_equal false, evidence.fetch("aggregate_complete")
       refute evidence.fetch("approved")
       assert_equal "INCOMPLETE_CAPTURE", result.fetch("coverage_status")
+    end
+  end
+
+  def test_partial_aggregate_retains_replayed_passes_and_excludes_unsupported_direct_suites
+    Dir.mktmpdir("aggregate-evidence-partial", File.join(ROOT, "work")) do |directory|
+      report_path = File.join(directory, "partial.json")
+      report = valid_report
+      unsupported = valid_report("t15").fetch("suites").first
+      unsupported.merge!("status" => "UNSUPPORTED", "executed" => 0, "unexecuted_suites" => 1,
+        "unexecuted_tests" => 1, "skipped" => 1, "output" => "", "error" => "")
+      unsupported["evidence_digest"] = Digest::SHA256.hexdigest("")
+      log = %w[command output error exit_code expected executed failed skipped].to_h { |key| [key, unsupported.fetch(key)] }
+      unsupported["execution_log_digest"] = Digest::SHA256.hexdigest(JSON.generate(log))
+      report["suites"] << unsupported
+      report["status"] = "UNKNOWN"
+      report["complete"] = false
+      report["totals"].merge!("suites_expected" => 2, "suites_executed" => 1, "suites_unexecuted" => 1,
+        "tests_expected_known" => 2, "tests_executed" => 1, "tests_unexecuted_known" => 1,
+        "unknown_test_count_suites" => 0)
+      write_report_and_replay(report_path, report)
+      output_dir = File.join(directory, "out")
+      result = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
+        replay_paths: { report_path => replay_path_for(report_path) }, root: ROOT, output_dir: output_dir)
+      row = result.fetch("reports").first
+      assert_equal "PARTIAL_CAPTURE", row.fetch("status")
+      assert_equal "UNKNOWN", row.fetch("aggregate_status")
+      assert_equal false, row.fetch("aggregate_complete")
+      assert_equal ["T32"], row.fetch("items").map { |entry| entry.fetch("item_id") }
+      assert_equal "T15", row.fetch("excluded_suites").first.fetch("item_id")
+      assert_equal "suite_failed_incomplete_or_skipped", row.fetch("excluded_suites").first.fetch("reason")
+      assert_equal ["T32"], result.fetch("captured_direct_T_ids")
+      refute File.exist?(File.join(output_dir, "T15.json"))
     end
   end
 
@@ -149,7 +186,7 @@ class AggregateEvidenceCaptureTest < Minitest::Test
       File.write(replay_path, JSON.generate(replay))
       stale = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
         replay_paths: { report_path => replay_path }, root: ROOT, output_dir: File.join(directory, "stale"))
-      assert_equal "clean_replay_invalid", stale.dig("reports", 0, "reason")
+      assert_equal "clean_replay_invalid", stale.dig("reports", 0, "excluded_suites", 0, "reason")
 
       write_report_and_replay(report_path, valid_report)
       replay_path = replay_path_for(report_path)
@@ -158,7 +195,7 @@ class AggregateEvidenceCaptureTest < Minitest::Test
       File.write(replay_path, JSON.generate(replay))
       mismatch = RubyVowAggregateEvidenceCapture.capture(report_paths: [report_path],
         replay_paths: { report_path => replay_path }, root: ROOT, output_dir: File.join(directory, "mismatch"))
-      assert_equal "clean_replay_mismatch", mismatch.dig("reports", 0, "reason")
+      assert_equal "clean_replay_mismatch", mismatch.dig("reports", 0, "excluded_suites", 0, "reason")
       refute File.exist?(File.join(directory, "mismatch", "T32.json"))
     end
   end
@@ -201,7 +238,7 @@ class AggregateEvidenceCaptureTest < Minitest::Test
   def write_report_and_replay(report_path, report)
     bytes = JSON.generate(report)
     File.write(report_path, bytes)
-    suites = report.fetch("suites").map do |suite|
+    suites = report.fetch("suites").select { |suite| suite.fetch("status") == "TESTED" }.map do |suite|
       { "name" => suite.fetch("name"), "saved_status" => suite.fetch("status"), "rerun_status" => suite.fetch("status"),
         "saved_expected" => suite.fetch("expected"), "rerun_expected" => suite.fetch("expected"),
         "saved_executed" => suite.fetch("executed"), "rerun_executed" => suite.fetch("executed"),

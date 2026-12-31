@@ -10,6 +10,23 @@ parent conflicts with an overlapping child loan.
 `test/conformance/T29_test.rb` covers shared reads, a later read loan after an
 exceptional scope exit, deep-copy separation, use after move, nested alias
 conflicts, duplicate mutable borrowing, closure escape, and an uncontracted
-external alias. The checker reports `TESTED` only for those normalized IR
-events. The ordinary Ruby frontend does not infer or prove ownership from
-arbitrary Ruby source, and dynamic external alias behavior remains `UNKNOWN`.
+external alias. It also exercises `RubyVow::Analysis::SourceOwnership` on
+actual parsed methods in dialect 1.2 or 2.0. That adapter independently recovers
+the full method body from the source, reparses it with Prism, and derives graph
+events for literal Hash/Array construction, typed `owned`/`readonly`/`immutable`
+parameters, local moves, `move x` arguments to a same-source verified owned
+parameter, `deep_copy`, explicit `drop`, `borrow`/`borrow mut` blocks, nested
+verified-class constructors, nested reads/writes, and bounded `if` branches.
+Each feasible branch is checked separately; loan scopes end on exceptional
+exit. A returned or closure-captured view is refuted. Dynamic calls, moves to
+unverified sinks, unknown conditions, and syntax outside this subset return
+`UNKNOWN`.
+
+`TESTED` is bounded ownership analysis evidence. It is not a kernel proof or a
+claim about ordinary Ruby runtime aliasing. An `owned` method parameter is an
+explicit boundary assumption, recorded in the result; the adapter does not
+prove that every caller satisfies that type. Array and Hash parameters have
+opaque contents, so nested alias and deep-copy claims on them remain `UNKNOWN`.
+The verified-class constructor subset requires every declared field and only
+checks literal field values. The lower-level IR checker remains available for
+explicit reference-graph tests.
