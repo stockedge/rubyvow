@@ -93,7 +93,7 @@ class T38LspConsumerTest < Minitest::Test
 
   def test_hover_shows_contract_effect_counterexample_scope_and_expiry_reason
     report = {
-      "schema" => 3, "status" => "UNKNOWN", "target" => ["Account#withdraw"],
+      "schema" => 2, "status" => "UNKNOWN", "target" => ["Account#withdraw"],
       "contracts" => [{ "target" => "Account#withdraw", "ensures" => "result >= 0" }],
       "declared_effects" => { "writes" => ["accounts"] },
       "observed_effects" => { "writes" => ["accounts", "audit"] },
@@ -116,7 +116,7 @@ class T38LspConsumerTest < Minitest::Test
     source = "日本語😀 value\n"
     byte_column = "日本語😀 ".bytesize
     analyzer = lambda do |_path, _text|
-      { "schema" => 3, "status" => "ERROR", "errors" => [{ "code" => "FIXTURE_POSITION", "line" => 1, "byte_column" => byte_column }] }
+      { "schema" => 2, "status" => "ERROR", "errors" => [{ "code" => "FIXTURE_POSITION", "line" => 1, "byte_column" => byte_column }] }
     end
     %w[rb rbv rbvs].each do |extension|
       server = RubyVow::LSP::Server.new(analyzer: analyzer)
@@ -136,7 +136,7 @@ class T38LspConsumerTest < Minitest::Test
         entered << true
         release.pop
       end
-      { "schema" => 3, "status" => text == "old" ? "UNKNOWN" : "TESTED", "errors" => [] }
+      { "schema" => 2, "status" => text == "old" ? "UNKNOWN" : "TESTED", "errors" => [] }
     end
     server = RubyVow::LSP::Server.new(analyzer: analyzer)
     uri = "file:///tmp/race.rbv"
@@ -161,7 +161,7 @@ class T38LspConsumerTest < Minitest::Test
         release_old << true
         code = "CURRENT_BUFFER"
       end
-      { "schema" => 3, "status" => "ERROR", "errors" => [{ "code" => code, "line" => 1, "byte_column" => 0 }] }
+      { "schema" => 2, "status" => "ERROR", "errors" => [{ "code" => code, "line" => 1, "byte_column" => 0 }] }
     end
     server = RubyVow::LSP::Server.new(analyzer: analyzer)
     messages = [

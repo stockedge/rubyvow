@@ -13,12 +13,15 @@ require_relative "consumers"
 module RubyVow
   module LSP
     class Server
+      LOCK_FILES = %w[Gemfile Gemfile.lock upstream.lock.json bootstrap.lock.json rubyvow.lock.json
+                      .rubyvow/specs.lock.json .rubyvow/assumptions.json].freeze
+
       def initialize(analyzer: nil)
         @documents = {}
         @versions = {}
         @roots = []
         @lock = Mutex.new
-        @analyzer = analyzer || ->(path, _text) { RubyVow::Core.check(path) }
+        @analyzer = analyzer
       end
 
       def handle(method, params = {})
@@ -29,6 +32,7 @@ module RubyVow
           { "capabilities" => { "textDocumentSync" => { "openClose" => true, "change" => 1 },
                                 "hoverProvider" => true, "definitionProvider" => true,
                                 "codeActionProvider" => true,
+                                "workspace" => { "workspaceFolders" => { "supported" => true, "changeNotifications" => true } },
                                 "executeCommandProvider" => { "commands" => ["rubyvow.inspectEvidence"] } },
             "serverInfo" => { "name" => "RubyVow" } }
         when "initialized", "exit", "$/cancelRequest"
@@ -50,17 +54,22 @@ module RubyVow
           publish(item.fetch("uri"), text, item.fetch("version", 0))
         when "textDocument/didClose"
           uri = params.fetch("textDocument").fetch("uri")
-          @documents.delete(uri)
-          @versions.delete(uri)
+          @lock.synchronize do
+            @documents.delete(uri)
+            @versions.delete(uri)
+          end
           { "method" => "textDocument/publishDiagnostics", "params" => { "uri" => uri, "diagnostics" => [] } }
+        when "workspace/didChangeWatchedFiles", "workspace/didChangeConfiguration"
+          refresh_open_documents
         when "textDocument/hover"
-          doc = @documents[params.dig("textDocument", "uri")]
+          doc = current_document(params.dig("textDocument", "uri"))
           return nil unless doc
           { "contents" => { "kind" => "markdown", "value" => hover_content(doc) } }
         when "textDocument/definition"
+          current_document(params.dig("textDocument", "uri"))
           definition(params)
         when "textDocument/codeAction"
-          document = @documents[params.dig("textDocument", "uri")]
+          document = current_document(params.dig("textDocument", "uri"))
           return [] unless document
           uri = params.dig("textDocument", "uri")
           actions = []
@@ -72,7 +81,7 @@ module RubyVow
           actions
         when "workspace/executeCommand"
           return nil unless params["command"] == "rubyvow.inspectEvidence"
-          document = @documents[Array(params["arguments"]).first]
+          document = current_document(Array(params["arguments"]).first)
           return nil unless document
           { "contents" => { "kind" => "markdown", "value" => document.fetch(:inspection) } }
         else
@@ -82,6 +91,94 @@ module RubyVow
 
       private
 
+      def analyze(path, text, uri)
+        return @analyzer.call(path, text) if @analyzer
+        RubyVow::Core.check(path, source_path: linked_source_path(uri))
+      end
+
+      def linked_source_path(uri)
+        source_path = uri_path(uri).to_s
+        return nil unless source_path.end_with?('.rbvs')
+        candidate = source_path.sub(/\.rbvs\z/, '.rb')
+        return nil unless File.file?(candidate)
+        absolute = File.realpath(candidate)
+        roots = @roots.empty? ? [File.dirname(File.expand_path(source_path))] : @roots
+        return nil unless roots.any? do |root|
+          real_root = File.realpath(root)
+          absolute == real_root || absolute.start_with?(real_root + File::SEPARATOR)
+        rescue SystemCallError
+          false
+        end
+        absolute
+      rescue SystemCallError
+        nil
+      end
+
+      def workspace_fingerprint(uri)
+        roots = @roots.empty? ? [File.dirname(File.expand_path(uri_path(uri).to_s))] : @roots
+        lockfiles = roots.map { |root| File.expand_path(root) }.uniq.sort.flat_map do |root|
+          LOCK_FILES.map do |relative|
+            path = File.join(root, relative)
+            digest = File.file?(path) ? Digest::SHA256.file(path).hexdigest : nil
+            { 'path' => relative, 'root' => root, 'digest' => digest }
+          end
+        end
+        linked = linked_source_path(uri)
+        source_dependency = linked && Digest::SHA256.file(linked).hexdigest
+        material = {
+          'checker_digest' => RubyVow::Core.checker_digest,
+          'environment_digest' => RubyVow::Core.environment_digest,
+          'lockfiles' => lockfiles,
+          'linked_source_digest' => source_dependency
+        }
+        Digest::SHA256.hexdigest(JSON.generate(material))
+      rescue StandardError
+        nil
+      end
+
+      def current_document(uri)
+        document = @lock.synchronize { @documents[uri] }
+        return nil unless document
+        return document if document[:status] == 'STALE'
+        current = workspace_fingerprint(uri)
+        return document if current && current == document[:freshness]
+        @lock.synchronize do
+          stored = @documents[uri]
+          if stored && stored[:version] == document[:version] && stored[:status] != 'STALE'
+            stale = stale_report('ANALYSIS_INPUTS_CHANGED', 'source dependencies, lockfiles, checker, or verification environment changed; reanalyze this document')
+            stored[:status] = stale.fetch('status')
+            stored[:message] = stale.fetch('errors').first.fetch('message')
+            stored[:report] = stale
+            stored[:diagnostics] = [stale_diagnostic(stored[:message])]
+            stored[:inspection] = JSON.pretty_generate(stale)
+          end
+          @documents[uri]
+        end
+      end
+
+      def refresh_open_documents
+        uris = @lock.synchronize { @documents.keys.dup }
+        prior = @lock.synchronize { @documents.transform_values { |document| document[:status] } }
+        notifications = uris.filter_map do |uri|
+          document = current_document(uri)
+          next unless document && prior[uri] != 'STALE' && document[:status] == 'STALE'
+          { 'method' => 'textDocument/publishDiagnostics',
+            'params' => { 'uri' => uri, 'diagnostics' => document[:diagnostics] } }
+        end
+        notifications
+      end
+
+      def stale_report(code, message)
+        { 'schema' => 3, 'status' => 'STALE', 'complete' => false,
+          'reason_codes' => [code], 'errors' => [{ 'code' => code, 'message' => message }] }
+      end
+
+      def stale_diagnostic(message)
+        { 'range' => { 'start' => { 'line' => 0, 'character' => 0 },
+                       'end' => { 'line' => 0, 'character' => 1 } },
+          'severity' => 2, 'source' => 'rubyvow', 'code' => 'STALE', 'message' => message }
+      end
+
       def publish(uri, text, version)
         accepted = @lock.synchronize do
           current = @versions[uri]
@@ -90,16 +187,26 @@ module RubyVow
           true
         end
         return nil unless accepted
+        freshness_before = workspace_fingerprint(uri)
         status = "UNKNOWN"
         message = "analysis incomplete"
         diagnostics = []
         report = {}
+        freshness_after = nil
         Dir.mktmpdir("rubyvow-lsp") do |dir|
           path = File.join(dir, File.extname(uri_path(uri).to_s).match?(/\.rb(?:v|vs)?\z/) ? File.basename(uri_path(uri)) : "buffer.rbv")
           File.binwrite(path, text)
-          report = @analyzer.call(path, text)
+          report = analyze(path, text, uri)
           coverage = RubyVow::Consumers.verify_source_report(path, report)
           report = coverage.fetch("report")
+          freshness_after = workspace_fingerprint(uri)
+          if freshness_before.nil? || freshness_after.nil? || freshness_before != freshness_after
+            report = stale_report('ANALYSIS_INPUTS_CHANGED', 'source dependencies, lockfiles, checker, or verification environment changed during analysis')
+            status = 'STALE'
+            message = report.fetch('errors').first.fetch('message')
+            diagnostics = [stale_diagnostic(message)]
+            next
+          end
           status = report[:status].to_s
           status = report["status"].to_s if status.empty?
           errors = report["errors"] || report[:errors]
@@ -129,6 +236,7 @@ module RubyVow
             @documents[uri] = { text: text, version: version, status: status, message: message,
                                 report: RubyVow::Consumers.stringify(report),
                                 diagnostics: diagnostics,
+                                freshness: freshness_after,
                                 inspection: JSON.pretty_generate(RubyVow::Consumers.stringify(report)) }
             true
           else
@@ -181,15 +289,18 @@ module RubyVow
 
       def recheck_buffer(uri, text)
         report = nil
+        freshness_before = workspace_fingerprint(uri)
         Dir.mktmpdir("rubyvow-lsp-fix") do |directory|
           name = File.basename(URI(uri).path.to_s)
           name = "buffer.rbv" unless name.match?(/\.(?:rb|rbv|rbvs)\z/)
           path = File.join(directory, name)
           File.binwrite(path, text)
-          report = @analyzer.call(path, text)
+          report = analyze(path, text, uri)
         end
         return nil unless report.is_a?(Hash)
-        normalized = RubyVow::Consumers.stringify(report)
+        coverage = RubyVow::Consumers.verify_source_report(path, report)
+        return nil unless coverage.fetch('valid') && freshness_before && freshness_before == workspace_fingerprint(uri)
+        normalized = coverage.fetch('report')
         errors = Array(normalized["errors"])
         return nil if errors.any? { |error| error.is_a?(Hash) && error["code"].to_s == "RUBY_SYNTAX" }
         return nil if defined?(Prism) && !Prism.parse(text).success?
@@ -352,7 +463,7 @@ module RubyVow
             workers.each(&:join)
             workers.clear
           end
-          if %w[textDocument/hover textDocument/definition textDocument/codeAction workspace/executeCommand].include?(request.fetch("method"))
+          if %w[textDocument/hover textDocument/definition textDocument/codeAction workspace/executeCommand workspace/didChangeWatchedFiles workspace/didChangeConfiguration].include?(request.fetch("method"))
             workers.each(&:join)
             workers.clear
           end
@@ -364,6 +475,10 @@ module RubyVow
             next
           end
           result = server.handle(request.fetch("method"), request["params"] || {})
+          if result.is_a?(Array)
+            result.each { |notification| write_frame(output, output_lock, notification) }
+            next
+          end
           if result == :exit_success || result == :exit_failure
             exit_code = result == :exit_success ? 0 : 1
             break
