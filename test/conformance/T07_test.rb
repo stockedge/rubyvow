@@ -6,13 +6,17 @@ require_relative '../../lib/rubyvow/core'
 
 class T07ControlFlowBoundaryTest < Minitest::Test
   CASES = {
-    'if' => ["if n > 0\n  n\nelse\n  0\nend", 'UNSUPPORTED_BODY'],
     'short circuit' => ['n > 0 && true', 'RETURN_TYPE_MISMATCH'],
     'nil' => ['nil', 'RETURN_TYPE_MISMATCH'],
     'false' => ['false', 'RETURN_TYPE_MISMATCH'],
     'early return' => ['return n', 'UNSUPPORTED_EXPRESSION'],
     'rescue' => ["begin\n n\nrescue RuntimeError\n 0\nend", 'UNSUPPORTED_BODY'],
-    'ensure' => ["begin\n n\nensure\n n\nend", 'UNSUPPORTED_BODY']
+    'ensure' => ["begin\n n\nensure\n n\nend", 'UNSUPPORTED_BODY'],
+    'multiple statements in a branch' => ["if n > 0\n n\n n + 1\nelse\n 0\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
+    'nested conditional' => ["if n > 0\n if n > 1\n  n\n else\n  1\n end\nelse\n 0\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
+    'missing else branch' => ["if n > 0\n n\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
+    'inline conditional body' => ['if n > 0 then n else 0 end', %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
+    'modifier if' => ['n if n > 0', %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]]
   }.freeze
 
   def test_unmodeled_control_and_non_integer_values_are_explicitly_refused
@@ -20,7 +24,8 @@ class T07ControlFlowBoundaryTest < Minitest::Test
       report = check(body)
       refute_equal 'SMT_VALID', report[:status], "#{label} must not be promoted by the integer-expression checker"
       codes = report[:errors].map { |e| e[:code] } + report[:obligations].flat_map { |o| o[:reason_codes] }
-      assert_includes codes, refusal, label
+      assert_includes %w[UNKNOWN ERROR], report[:status], "#{label} must remain unresolved or be rejected at input"
+      assert !(Array(refusal) & codes).empty?, "#{label}: #{codes.inspect}"
     end
   end
 
@@ -38,15 +43,48 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     assert_raises(RubyVow::IR::ParseError) { ir.smt }
   end
 
+  def test_single_if_else_expression_preserves_both_branches
+    ir = RubyVow::IR::Expression.new("if n > 0\n  n\nelse\n  0\nend")
+    assert_equal 3, ir.evaluate('n' => 3)
+    assert_equal 0, ir.evaluate('n' => -1)
+    assert_equal '(ite (> n 0) n 0)', ir.smt
+    assert_equal '(if (n > 0) then n else 0)', ir.lean
+    assert_equal :integer, ir.inferred_type(ir.tree, 'n' => :integer)
+    post = RubyVow::IR::Expression.new("(if n > 0\n  n\nelse\n  0\nend) >= 0")
+    assert_equal true, post.evaluate('n' => 0)
+    assert_equal '(>= (ite (> n 0) n 0) 0)', post.smt
+    assert_raises(RubyVow::IR::ParseError) do
+      RubyVow::IR::Expression.new("\"if n > 0\nn\nelse\n0\nend\"")
+    end
+  end
+
+  def test_inline_if_expression_matches_cruby_keyword_precedence
+    expression = 'if n > 0 && n < 5 then n + 1 else 0 end'
+    ir = RubyVow::IR::Expression.new(expression)
+    [-1, 0, 1, 4, 5].each do |n|
+      assert_equal eval(expression), ir.evaluate('n' => n), "n=#{n}"
+    end
+  end
+
+  def test_checker_proves_each_if_else_outcome_and_finds_bad_branch
+    flunk 'T07 branch proof requires RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
+    valid = check("if n > 0\n  n\nelse\n  0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', valid[:status], valid.inspect
+
+    invalid = check("if n > 0\n  n\nelse\n  -1\nend", 'result >= 0')
+    assert_equal 'REFUTED', invalid[:status], invalid.inspect
+    assert_equal(-1, invalid.dig(:obligations, 0, :counterexample, 'result'))
+  end
+
   private
 
-  def check(body)
+  def check(body, postcondition = 'result == n')
     source = <<~RBV
       # rubyvow: 1
       class T07Boundary
         verified def self.value(n: Integer) -> Integer
           requires n >= 0
-          ensures result == n
+          ensures #{postcondition}
           #{body.lines.map { |line| "    #{line}" }.join.rstrip}
         end
       end

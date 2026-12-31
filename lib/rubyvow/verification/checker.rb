@@ -33,16 +33,22 @@ module RubyVow
         pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }.reject { |text| nullable_guard_text?(text) }
         @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
         declared_posts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| expand_specfuns(c[:text]) }
+        body_text = supported_conditional_body(@method[:body]) || @method[:body]
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
-        post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{@method[:body]})") }
+        post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{body_text})") }
         if nullable_operation_in_source?(@method[:body], nullable_guards) || declared_posts.any? { |text| nullable_operation_in_source?(text, nullable_guards) }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
         end
-        return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset') if @method[:unsupported_body]
+        if @method[:unsupported_body] && body_text == @method[:body]
+          return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset')
+        end
+        if body_text == @method[:body] && @method[:body].to_s.lines.any? { |line| line.strip.start_with?('if ') }
+          return unknown_result('UNSUPPORTED_BODY', 'Conditional body shape is outside the supported single if/else subset')
+        end
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
-        body_expression = parse(@method[:body])
+        body_expression = parse(body_text)
         parameter_types = @method[:params].to_h do |p|
           type = p[:type] == 'Integer?' && nullable_guards.include?(p[:name]) ? 'Integer' : p[:type]
           [p[:name], type == 'Bool' ? :boolean : type == 'Integer' ? :integer : type]
@@ -325,6 +331,20 @@ module RubyVow
       end
 
       def parse(text) = IR::Expression.new(text)
+
+      # Support one straight-line if/else expression. Nested control flow,
+      # additional statements, rescue, and ensure stay explicitly unsupported.
+      def supported_conditional_body(body)
+        lines = body.to_s.lines.map(&:strip).reject(&:empty?)
+        return nil unless lines.length == 5 && lines.first.start_with?('if ') && lines[2] == 'else' && lines.last == 'end'
+        condition = lines[0].delete_prefix('if ').strip
+        yes = lines[1]
+        no = lines[3]
+        return nil if [condition, yes, no].any?(&:empty?)
+        "if #{condition} then #{yes} else #{no} end"
+      rescue StandardError
+        nil
+      end
 
       def nullable_guard_names
         @method[:clauses].select { |clause| clause[:kind] == 'requires' }.filter_map do |clause|
