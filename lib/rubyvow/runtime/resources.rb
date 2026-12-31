@@ -1,7 +1,31 @@
 # frozen_string_literal: true
 
+require "weakref"
+
 module RubyVow
   module Runtime
+    # Integer IDs preserve object identity even when an exception overrides
+    # eql?. Weak references avoid retaining exceptions; ordinary keys also get
+    # finalizers, and frozen-key records are pruned on later registry access.
+    RESOURCE_RELEASE_ERRORS = {}
+    RESOURCE_RELEASE_ERRORS_LOCK = Mutex.new
+
+    def self.release_error_finalizer(object_id, token)
+      proc do
+        if RESOURCE_RELEASE_ERRORS_LOCK.try_lock
+          begin
+            record = RESOURCE_RELEASE_ERRORS[object_id]
+            RESOURCE_RELEASE_ERRORS.delete(object_id) if record && record[2].equal?(token)
+          ensure
+            RESOURCE_RELEASE_ERRORS_LOCK.unlock
+          end
+        end
+      rescue StandardError
+        # Finalizers must not surface bookkeeping failures.
+      end
+    end
+    private_class_method :release_error_finalizer
+
     class ResourceReleaseError < StandardError
       attr_reader :failures, :primary_error
 
@@ -50,17 +74,23 @@ module RubyVow
             end
           end
           yield self
-        rescue StandardError => error
+        rescue Exception => error
+          # Re-raise every exception, including SystemExit. Recording the
+          # locally raised object lets ensure distinguish it from an exception
+          # already being handled by the caller.
           primary = error
           raise
         ensure
-          failures = release_all
+          begin
+            failures = release_all
+          rescue Exception => cleanup_error
+            # Preserve fatal/non-StandardError exits from cleanup. The original
+            # body exception remains their cause when one was already active.
+            raise cleanup_error, cause: primary if primary && !cleanup_error.equal?(primary)
+            raise
+          end
           if primary
-            release_errors = failures.map { |failure| failure.reject { |key, _| key == "exception" }.freeze }
-            unless failures.empty?
-              prior = primary.instance_variable_get(:@rubyvow_resource_release_errors) || []
-              primary.instance_variable_set(:@rubyvow_resource_release_errors, (prior + release_errors).freeze)
-            end
+            record_release_errors(primary, failures) unless failures.empty?
           elsif !failures.empty?
             raise ResourceReleaseError.new(failures), cause: failures.first.fetch("exception")
           end
@@ -85,7 +115,14 @@ module RubyVow
       end
 
       def release_errors_for(error)
-        error.instance_variable_get(:@rubyvow_resource_release_errors) || []
+        id = error.object_id
+        RESOURCE_RELEASE_ERRORS_LOCK.synchronize do
+          prune_release_error_records
+          record = RESOURCE_RELEASE_ERRORS[id]
+          record && record[0].__getobj__.equal?(error) ? record[1] : []
+        end
+      rescue WeakRef::RefError
+        []
       end
 
       private
@@ -155,12 +192,48 @@ module RubyVow
           begin
             definition.release.call(@instances.fetch(definition.name))
           rescue StandardError => error
+            # Keep going after ordinary Ruby failures. Non-StandardError exits
+            # (including SystemExit, signals and VM-fatal exceptions) propagate;
+            # forced termination and VM failure are outside the RV30 guarantee.
             failures << { "name" => definition.name, "class" => error.class.name,
               "message" => error.message, "exception" => error }
           end
         end
         @instances.clear
         failures
+      end
+
+      def record_release_errors(error, failures)
+        details = failures.map { |failure| failure.reject { |key, _| key == "exception" }.freeze }
+        id = error.object_id
+        RESOURCE_RELEASE_ERRORS_LOCK.synchronize do
+          prune_release_error_records
+          record = RESOURCE_RELEASE_ERRORS[id]
+          prior = []
+          token = Object.new
+          register_finalizer = true
+          if record
+            begin
+              if record[0].__getobj__.equal?(error)
+                prior = record[1]
+                token = record[2]
+                register_finalizer = false
+              end
+            rescue WeakRef::RefError
+              prior = []
+            end
+          end
+          RESOURCE_RELEASE_ERRORS[id] = [WeakRef.new(error), (prior + details).freeze, token]
+          if register_finalizer && !error.frozen?
+            ObjectSpace.define_finalizer(error, RubyVow::Runtime.send(:release_error_finalizer, id, token))
+          end
+        end
+      end
+
+      def prune_release_error_records
+        RESOURCE_RELEASE_ERRORS.delete_if do |_id, record|
+          !record[0].weakref_alive?
+        end
       end
     end
   end

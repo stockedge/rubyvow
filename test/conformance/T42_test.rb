@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "weakref"
 require "rubyvow/runtime/resources"
 require "rubyvow/analysis/services"
 
@@ -149,7 +150,98 @@ class T42LinearCleanupTest < Minitest::Test
     assert_equal ["inner cleanup", "outer cleanup"], outer.release_errors_for(error).map { |item| item.fetch("message") }
   end
 
+  def test_system_exit_is_not_replaced_by_ordinary_cleanup_failures
+    events = []
+    scope = Runtime::ResourceScope.new([
+      { name: "App::A", needs: [], acquire: ->(_) { :a },
+        release: ->(_) { events << :release_a; raise "cleanup A" } },
+      { name: "App::B", needs: ["App::A"], acquire: ->(_) { :b },
+        release: ->(_) { events << :release_b; raise "cleanup B" } }
+    ])
+
+    exit_error = assert_raises(SystemExit) do
+      scope.run { raise SystemExit.new(17, "stop requested") }
+    end
+    assert_equal 17, exit_error.status
+    assert_equal "stop requested", exit_error.message
+    assert_equal [:release_b, :release_a], events
+    assert_equal %w[App::B App::A], scope.release_errors_for(exit_error).map { |item| item.fetch("name") }
+  end
+
+  def test_fatal_cleanup_exit_propagates_and_keeps_body_failure_as_cause
+    events = []
+    scope = Runtime::ResourceScope.new([
+      { name: "App::A", needs: [], acquire: ->(_) { :a },
+        release: ->(_) { events << :release_a } },
+      { name: "App::B", needs: ["App::A"], acquire: ->(_) { :b },
+        release: ->(_) { events << :release_b; raise SystemExit.new(23, "cleanup exit") } }
+    ])
+
+    fatal = assert_raises(SystemExit) { scope.run { raise "body failure" } }
+    assert_equal 23, fatal.status
+    assert_equal "cleanup exit", fatal.message
+    assert_equal "body failure", fatal.cause.message
+    assert_equal [:release_b], events
+  end
+
+  def test_cleanup_failure_is_not_mistaken_for_a_callers_active_exception
+    scope = Runtime::ResourceScope.new([
+      { name: "App::Cleanup", needs: [], acquire: ->(_) { :resource },
+        release: ->(_) { raise "cleanup failure" } }
+    ])
+
+    begin
+      raise "outer handled error"
+    rescue RuntimeError => outer
+      cleanup = assert_raises(Runtime::ResourceReleaseError) { scope.run { :normal } }
+      assert_equal "outer handled error", outer.message
+      assert_equal "cleanup failure", cleanup.primary_error.message
+    end
+  end
+
+  def test_nested_cleanup_evidence_survives_gc_for_frozen_errors_without_cross_talk_or_leaks
+    inner_scope = Runtime::ResourceScope.new([])
+    outer_scope = Runtime::ResourceScope.new([])
+    unrelated_scope = Runtime::ResourceScope.new([])
+    equal_error_class = Class.new(RuntimeError) do
+      def eql?(other)
+        other.instance_of?(self.class) && other.message == message
+      end
+
+      def hash = message.hash
+    end
+    primary = equal_error_class.new("same message").freeze
+    unrelated = equal_error_class.new("same message").freeze
+    refute_same primary, unrelated
+    assert primary.eql?(unrelated)
+
+    inner_scope.send(:record_release_errors, primary, [release_failure("Inner")])
+    unrelated_scope.send(:record_release_errors, unrelated, [release_failure("Unrelated")])
+    GC.start(full_mark: true, immediate_sweep: true)
+    outer_scope.send(:record_release_errors, primary, [release_failure("Outer")])
+    GC.start(full_mark: true, immediate_sweep: true)
+
+    assert_equal %w[Inner Outer], outer_scope.release_errors_for(primary).map { |item| item.fetch("name") }
+    assert_equal ["Unrelated"], unrelated_scope.release_errors_for(unrelated).map { |item| item.fetch("name") }
+
+    weak_error, weak_details = record_temporary_cleanup_error(Runtime::ResourceScope.new([]))
+    GC.start(full_mark: true, immediate_sweep: true)
+    GC.start(full_mark: true, immediate_sweep: true)
+    assert_raises(WeakRef::RefError) { weak_error.__getobj__ }
+    assert_raises(WeakRef::RefError) { weak_details.__getobj__ }
+  end
+
   private
+
+  def release_failure(name)
+    { "name" => name, "class" => "RuntimeError", "message" => name, "exception" => RuntimeError.new(name) }
+  end
+
+  def record_temporary_cleanup_error(scope)
+    error = RuntimeError.new("temporary")
+    scope.send(:record_release_errors, error, [release_failure("Temporary")])
+    [WeakRef.new(error), WeakRef.new(scope.release_errors_for(error))]
+  end
 
   def return_from_scope(scope)
     scope.run { return :returned }
