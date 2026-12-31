@@ -229,6 +229,14 @@ class T42LinearCleanupTest < Minitest::Test
     GC.start(full_mark: true, immediate_sweep: true)
     assert_raises(WeakRef::RefError) { weak_error.__getobj__ }
     assert_raises(WeakRef::RefError) { weak_details.__getobj__ }
+
+    frozen_error, frozen_details = record_temporary_cleanup_error(Runtime::ResourceScope.new([]), frozen: true)
+    GC.start(full_mark: true, immediate_sweep: true)
+    assert_raises(WeakRef::RefError) { frozen_error.__getobj__ }
+    assert_equal "Temporary", frozen_details.__getobj__.first.fetch("name")
+    outer_scope.release_errors_for(primary)
+    GC.start(full_mark: true, immediate_sweep: true)
+    assert_raises(WeakRef::RefError) { frozen_details.__getobj__ }
   end
 
   private
@@ -237,8 +245,9 @@ class T42LinearCleanupTest < Minitest::Test
     { "name" => name, "class" => "RuntimeError", "message" => name, "exception" => RuntimeError.new(name) }
   end
 
-  def record_temporary_cleanup_error(scope)
+  def record_temporary_cleanup_error(scope, frozen: false)
     error = RuntimeError.new("temporary")
+    error.freeze if frozen
     scope.send(:record_release_errors, error, [release_failure("Temporary")])
     [WeakRef.new(error), WeakRef.new(scope.release_errors_for(error))]
   end
