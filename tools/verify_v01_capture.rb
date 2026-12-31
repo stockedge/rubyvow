@@ -60,8 +60,9 @@ module RubyVowV01CaptureChecker
     if replay && valid_names && names.sort == CRITERIA.sort && names.uniq.length == names.length
       fresh = capture_components(root)
       components.zip(fresh).each do |saved, current|
-        errors << "V01_INDEPENDENT_REPLAY_MISMATCH" unless saved.is_a?(Hash) &&
-          %w[criterion status exit_code expected executed assertions failed skipped source_sha256].all? { |key| saved[key] == current[key] }
+        keys = %w[criterion status exit_code expected executed assertions failed skipped source_sha256]
+        differing = saved.is_a?(Hash) && current.is_a?(Hash) ? keys.select { |key| saved[key] != current[key] } : ["malformed"]
+        errors << "V01_INDEPENDENT_REPLAY_MISMATCH:#{saved.is_a?(Hash) ? saved['criterion'] : 'malformed'}:#{differing.join(',')}" unless differing.empty?
       end
     end
     errors << "V01_REPLAY_REQUIRED" unless replay
