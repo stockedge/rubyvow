@@ -943,11 +943,16 @@ inductive KOutcomeTyped (context : TypeContext) (signatures : KCallContext) : KE
       KTypedIn context source valueType → KOutcomeTyped context signatures source (.normal valueType)
   | raise (exception : String) :
       KOutcomeTyped context signatures (.raise exception) (.raised exception)
-  | call (name : String) {argument : KExpr} {argumentType : KType} {outcomeType : KOutcomeType} :
+  | call (name : String) (argument : KExpr) {argumentType : KType} {outcomeType : KOutcomeType} :
       KTypedIn context argument argumentType →
       signatures name = some ⟨argumentType, outcomeType⟩ →
       KOutcomeTyped context signatures (.call name argument) outcomeType
-
+  | bindRaised {name : String} {value body : KExpr} {exception : String} :
+      KOutcomeTyped context signatures value (.raised exception) →
+      KOutcomeTyped context signatures (.bind name value body) (.raised exception)
+  | callArgumentRaised (name : String) {argument : KExpr} {exception : String} :
+      KOutcomeTyped context signatures argument (.raised exception) →
+      KOutcomeTyped context signatures (.call name argument) (.raised exception)
 theorem typed_call_or_raise_evaluation_total_unique (functions : StaticCall) (signatures : KCallContext)
     (callsTyped : CallsRespectTypes functions signatures) {context : TypeContext}
     {source : KExpr} {outcomeType : KOutcomeType}
@@ -955,7 +960,7 @@ theorem typed_call_or_raise_evaluation_total_unique (functions : StaticCall) (si
     (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
     ∃ outcome, evalK functions environment source = outcome ∧ HasTypedOutcome outcome outcomeType ∧
       ∀ other, evalK functions environment source = other → other = outcome := by
-  cases typed with
+  induction typed with
   | normal expressionTyped =>
       rcases typed_k_evaluation_is_normal_in functions expressionTyped environment environmentTyped with
         ⟨value, evaluated, valueTyped⟩
@@ -973,8 +978,8 @@ theorem typed_call_or_raise_evaluation_total_unique (functions : StaticCall) (si
       refine ⟨.raised exception, rfl, .raised exception, ?_⟩
       intro other otherEvaluation
       exact otherEvaluation.symm
-  | call name argumentTyped signatureTyped =>
-      rename_i argumentExpr argumentType
+
+  | call name argumentExpr argumentTyped signatureTyped =>
       rcases typed_k_evaluation_is_normal_in functions argumentTyped environment environmentTyped with
         ⟨argument, argumentEval, argumentValueTyped⟩
       have resultTyped := callsTyped name _ argument signatureTyped argumentValueTyped
@@ -984,6 +989,62 @@ theorem typed_call_or_raise_evaluation_total_unique (functions : StaticCall) (si
       intro other otherEvaluation
       rw [callEvaluation] at otherEvaluation
       exact otherEvaluation.symm
+  | bindRaised inner innerIH =>
+      rcases innerIH with
+        ⟨outcome, evaluated, outcomeTyped, unique⟩
+      cases outcomeTyped with
+      | raised =>
+          rename_i exception
+          refine ⟨.raised exception, ?_, .raised exception, ?_⟩
+          · simp [evalK, evaluated]
+          · intro other otherEvaluation
+            simp [evalK, evaluated] at otherEvaluation
+            exact otherEvaluation.symm
+  | callArgumentRaised name inner innerIH =>
+      rcases innerIH with
+        ⟨outcome, evaluated, outcomeTyped, unique⟩
+      cases outcomeTyped with
+      | raised =>
+          rename_i exception
+          refine ⟨.raised exception, ?_, .raised exception, ?_⟩
+          · simp [evalK, evaluated]
+          · intro other otherEvaluation
+            simp [evalK, evaluated] at otherEvaluation
+            exact otherEvaluation.symm
+
+/-- Lowering preserves exact normal and exceptional outcomes for the typed
+    compositional fragment (and, by the same evaluator equation, all K terms). -/
+theorem typed_k_ir_outcome_correspond (functions : StaticCall) (environment : Environment)
+    (source : KExpr) (outcome : Outcome) :
+    evalK functions environment source = outcome ↔
+      evalIR functions environment (lower source) = outcome := by
+  rw [eval_preserved]
+
+/-- Exceptions from a bind's value expression propagate without evaluating the body. -/
+theorem typed_bind_raised_propagates (functions : StaticCall) (signatures : KCallContext)
+    (callsTyped : CallsRespectTypes functions signatures) {context : TypeContext}
+    {name : String} {value body : KExpr} {exception : String}
+    (typed : KOutcomeTyped context signatures value (.raised exception))
+    (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
+    evalK functions environment (.bind name value body) = .raised exception := by
+  have bindTyped := KOutcomeTyped.bindRaised (name := name) (body := body) typed
+  rcases typed_call_or_raise_evaluation_total_unique functions signatures callsTyped
+      bindTyped environment environmentTyped with ⟨outcome, evaluated, outcomeTyped, _⟩
+  cases outcomeTyped with
+  | raised _ => exact evaluated
+
+/-- A call propagates an exception raised while evaluating its argument. -/
+theorem typed_call_argument_raised_propagates (functions : StaticCall) (signatures : KCallContext)
+    (callsTyped : CallsRespectTypes functions signatures) {context : TypeContext}
+    (name : String) {argument : KExpr} {exception : String}
+    (typed : KOutcomeTyped context signatures argument (.raised exception))
+    (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
+    evalK functions environment (.call name argument) = .raised exception := by
+  have callTyped := KOutcomeTyped.callArgumentRaised name typed
+  rcases typed_call_or_raise_evaluation_total_unique functions signatures callsTyped
+      callTyped environment environmentTyped with ⟨outcome, evaluated, outcomeTyped, _⟩
+  cases outcomeTyped with
+  | raised _ => exact evaluated
 
 def typedEchoContext : KCallContext := fun name =>
   if name = "echo_int" then some ⟨.integer, .normal .integer⟩ else none
@@ -1009,7 +1070,7 @@ theorem typed_echo_call_has_a_unique_typed_result :
       (.variable "input") .integer := KTypedIn.var _ _ _ rfl
   have callTyped : KOutcomeTyped (extendTypeContext emptyTypeContext "input" .integer)
       typedEchoContext (.call "echo_int" (.variable "input")) (.normal .integer) :=
-    KOutcomeTyped.call "echo_int" argumentTyped rfl
+    KOutcomeTyped.call "echo_int" (.variable "input") argumentTyped rfl
   have environmentTyped : HasTypedEnvironment [("input", .integer 8)]
       (extendTypeContext emptyTypeContext "input" .integer) := by
     intro name type htype
@@ -1046,7 +1107,7 @@ theorem typed_exceptional_call_has_a_unique_typed_exception :
       (.variable "input") .integer := KTypedIn.var _ _ _ rfl
   have callTyped : KOutcomeTyped (extendTypeContext emptyTypeContext "input" .integer)
       typedFailureContext (.call "fail_int" (.variable "input")) (.raised "DomainError") :=
-    KOutcomeTyped.call "fail_int" argumentTyped rfl
+    KOutcomeTyped.call "fail_int" (.variable "input") argumentTyped rfl
   have environmentTyped : HasTypedEnvironment [("input", .integer 8)]
       (extendTypeContext emptyTypeContext "input" .integer) := by
     intro name type htype
