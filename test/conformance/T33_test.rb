@@ -29,7 +29,7 @@ class T33EffectfulEquivalenceTest < Minitest::Test
 
     one_yield = "class Rule\n def self.left(x)\n yield x\n x\n end\nend"
     two_yields = "class Rule\n def self.right(x)\n yield x\n yield x\n x\n end\nend"
-    result = compare(one_yield, two_yields)
+    result = compare(one_yield, two_yields, inputs: [{ 'x' => 1, 'responses' => { 'yield' => { 'value' => 0 } } }])
     assert_equal 'REFUTED', result[:status]
     assert_equal 1, result.dig(:obligations, 0, :counterexample, :left, :events).length
     assert_equal 2, result.dig(:obligations, 0, :counterexample, :right, :events).length
@@ -60,10 +60,54 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     result = compare(left, right, inputs: (-2..2).map { |x| { 'x' => x } })
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result.dig(:obligations, 0, :evidence, :lean_valid)
+    lean_source = result.dig(:obligations, 0, :evidence, :lean_source)
+    assert_includes lean_source, 'inductive Observation where'
+    assert_includes lean_source, '| call'
+    assert_includes lean_source, 'theorem rubyvow_trace_equivalent'
+    assert_includes lean_source, 'theorem rubyvow_left_paths_cover'
+    assert_includes lean_source, 'theorem rubyvow_right_paths_cover'
+    refute_includes lean_source, 'trace_structural : True'
+    assert_equal 'complete deterministic path partitions; source-derived observation lists proved equal for every input',
+                 result.dig(:obligations, 0, :evidence, :history_relation)
 
     result = compare(left, right, inputs: [])
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert_equal 2, result.dig(:obligations, 0, :evidence, :path_pairs)
+  end
+
+  def test_call_arguments_and_state_writes_are_observable
+    call_left = "class Rule\n def self.left(x)\n mailer.send(x)\n x\n end\nend"
+    call_right = "class Rule\n def self.right(x)\n mailer.send(x + 1)\n x\n end\nend"
+    assert_equal 'REFUTED', compare(call_left, call_right, inputs: [{ 'x' => 1 }])[:status]
+
+    write_left = "class Rule\n def self.left(x)\n @balance = x\n x\n end\nend"
+    write_right = "class Rule\n def self.right(x)\n @balance = x + 1\n x\n end\nend"
+    assert_equal 'REFUTED', compare(write_left, write_right, inputs: [{ 'x' => 1 }])[:status]
+  end
+
+  def test_block_exception_and_nonlocal_return_are_separate_observable_exits
+    yielded = "class Rule\n def self.left(x)\n yield x\n x\n end\nend"
+    raised = "class Rule\n def self.right(x)\n raise TypeError\n end\nend"
+    exception = compare(yielded, raised, inputs: [{ 'x' => 1, 'responses' => { 'yield' => { 'exception' => 'TypeError' } } }])
+    assert_equal 'REFUTED', exception[:status]
+    assert_equal 'TypeError', exception.dig(:obligations, 0, :counterexample, :left, :result, :exception)
+
+    returned = compare(yielded, "class Rule\n def self.right(x)\n x\n end\nend",
+                       inputs: [{ 'x' => 1, 'responses' => { 'yield' => { 'nonlocal_return' => 9 } } }])
+    assert_equal 'REFUTED', returned[:status]
+    assert_includes returned.dig(:obligations, 0, :counterexample, :left, :events), ['nonlocal_return', 9]
+
+    broken = compare(yielded, "class Rule\n def self.right(x)\n x\n end\nend",
+                     inputs: [{ 'x' => 1, 'responses' => { 'yield' => { 'nonlocal_break' => 8 } } }])
+    assert_equal 'REFUTED', broken[:status]
+    assert_includes broken.dig(:obligations, 0, :counterexample, :left, :events), ['nonlocal_break', 8]
+  end
+
+  def test_yield_without_block_outcome_model_is_unknown
+    yielded = "class Rule\n def self.left(x)\n yield x\n x\n end\nend"
+    result = compare(yielded, yielded.sub('left', 'right'), inputs: [{ 'x' => 1 }])
+    assert_equal 'UNKNOWN', result[:status]
+    assert_includes result[:reason_codes], 'MISSING_EXTERNAL_OBSERVATION'
   end
 
   def test_empty_fallback_and_unobserved_external_result_remain_unknown

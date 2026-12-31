@@ -60,10 +60,14 @@ module RubyVow
       def symbolic_compare(left, right, target_a, target_b, replay_inputs)
         left_paths = trace_paths(left[:body])
         right_paths = trace_paths(right[:body])
+        if (left_paths + right_paths).any? { |path| path[:events].any? { |event| event[:kind] == 'yield' } } && !yield_responses_supplied?(replay_inputs)
+          return nil
+        end
         declarations = left[:params].map { |name| "(declare-const #{name} Int)" }.join("\n")
         z3 = Verification::Z3.new
-        theorems = []
         pairs = []
+        return nil unless path_family_complete?(left_paths, left[:params], declarations, z3)
+        return nil unless path_family_complete?(right_paths, right[:params], declarations, z3)
         left_paths.each do |lp|
           right_paths.each do |rp|
             conditions = lp[:conditions] + rp[:conditions]
@@ -71,7 +75,10 @@ module RubyVow
             overlap = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{pre}))")
             next if overlap[:status] == :unsat
             return nil if overlap[:status] != :sat
-            if [lp[:result], rp[:result]].include?('__shared_external_result__') && !external_responses_supplied?(lp, rp, replay_inputs)
+            if [lp[:result], rp[:result]].include?('__shared_external_result__')
+              return nil unless external_responses_supplied?(lp, rp, replay_inputs)
+              # The observation relation below does not model arbitrary external
+              # response values. Keep those outcomes in the independent replay path.
               return nil
             end
             equal = path_observations_equal?(lp, rp, conditions, declarations, z3)
@@ -82,26 +89,184 @@ module RubyVow
               return { schema: 3, target: [target_a, target_b], status: 'REFUTED', scope: 'source-derived path trace', complete: false, obligations: [obligation], reason_codes: obligation[:reason_codes] }
             end
             pairs << [lp, rp, conditions]
-            if lp[:result] && rp[:result] && lp[:result] != rp[:result]
-              names = left[:params].map { |name| "(#{name} : Int)" }.join(' ')
-              hypotheses = conditions.each_with_index.map { |condition, i| "(h#{i} : #{IR::Expression.new(condition).lean})" }.join(' ')
-              body = "(#{IR::Expression.new(lp[:result]).lean} = #{IR::Expression.new(rp[:result]).lean})"
-              theorems << "theorem trace_pair_#{theorems.length + 1} #{names} #{hypotheses} : #{body} := by omega"
-            end
           end
         end
         return nil if pairs.empty?
-        lean_source = (['import Std', 'set_option autoImplicit false'] + (theorems.empty? ? ['theorem trace_structural : True := by trivial'] : theorems)).join("\n")
+        lean_source = trace_equivalence_lean(left, right, left_paths, right_paths)
+        return nil unless lean_source
         lean = Verification::Lean.new.check(lean_source)
         return nil unless lean[:valid]
         obligation = { id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'for every integer input, both methods have the same return, exception, state, yield, and external call trace',
                        status: 'CONDITIONAL', backend: 'lean', assurance: 'kernel_checked_generated_trace_model', scope: 'translated source-derived symbolic path trace',
-                       evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], path_pairs: pairs.length },
-                       assumptions: ['Prism trace extraction and pure path-condition lowering', 'matching external calls receive the same response'], counterexample: nil, reason_codes: ['TRACE_TRANSLATION_TCB'] }
+                       evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: true, used_axioms: lean[:used_axioms] || [], path_pairs: pairs.length,
+                                   left_path_count: left_paths.length, right_path_count: right_paths.length,
+                                   history_relation: 'complete deterministic path partitions; source-derived observation lists proved equal for every input' },
+                       assumptions: ['Prism trace extraction and pure path-condition lowering', 'external responses are shared between matching call sites'], counterexample: nil, reason_codes: ['TRACE_TRANSLATION_TCB'] }
         obligation[:reason_codes] = ['TRACE_TRANSLATION_TCB']
         { schema: 3, target: [target_a, target_b], status: 'CONDITIONAL', scope: 'translated source-derived symbolic path trace', complete: false, obligations: [obligation], reason_codes: obligation[:reason_codes] }
       rescue IR::ParseError, ArgumentError
         nil
+      end
+
+      def path_family_complete?(paths, params, declarations, z3)
+        return false if paths.empty?
+        formulas = paths.map { |path| path_condition_smt(path[:conditions]) }
+        covered = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (not (or #{formulas.join(' ')})))")
+        return false unless covered[:status] == :unsat
+        paths.each_with_index do |path, index|
+          ((index + 1)...paths.length).each do |other_index|
+            overlap = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{formulas[index]} #{formulas[other_index]}))")
+            return false unless overlap[:status] == :unsat
+          end
+        end
+        true
+      rescue IR::ParseError
+        false
+      end
+
+      def path_condition_smt(conditions)
+        return 'true' if conditions.empty?
+        return IR::Expression.new(conditions.first).smt if conditions.length == 1
+        "(and #{conditions.map { |condition| IR::Expression.new(condition).smt }.join(' ')})"
+      end
+
+      def trace_equivalence_lean(left, right, left_paths, right_paths)
+        params = left[:params]
+        return nil if (left_paths + right_paths).any? { |path| path[:result] == '__shared_external_result__' }
+        return nil unless (left_paths + right_paths).all? { |path| supported_trace_path?(path, params) }
+
+        param_binders = params.map { |name| "(#{name} : Int)" }.join(' ')
+        args = params.join(' ')
+        left_body = lean_path_dispatch(left_paths)
+        right_body = lean_path_dispatch(right_paths)
+        return nil unless left_body && right_body
+        conditions = (left_paths + right_paths).flat_map { |path| path[:conditions] }.map { |condition| base_path_condition(condition) }.uniq
+        return nil if conditions.length > 8
+        theorem = if params.empty?
+                    'theorem rubyvow_trace_equivalent : rubyvow_left = rubyvow_right := by simp [rubyvow_left, rubyvow_right]'
+                  else
+                    vars = params.map { |name| "(#{name} : Int)" }.join(' ')
+                    tactics = lean_case_tactics(conditions, params)
+                    return nil unless tactics
+                    "theorem rubyvow_trace_equivalent : ∀ #{vars}, rubyvow_left #{args} = rubyvow_right #{args} := by\n  intro #{args}\n#{tactics}"
+                  end
+        partition_theorems = lean_partition_theorems('left', left_paths, params) +
+          lean_partition_theorems('right', right_paths, params)
+        (['import Std', 'set_option autoImplicit false',
+          'inductive Observation where',
+          '  | returned (value : Int)',
+          '  | returnedNil',
+          '  | raised (name : String)',
+          '  | call (receiver : String) (name : String) (arguments : List Int)',
+          '  | yielded (arguments : List Int)',
+          '  | stateWrite (name : String) (value : Int)',
+          'deriving DecidableEq',
+          "def rubyvow_left #{param_binders} : List Observation := #{left_body}",
+          "def rubyvow_right #{param_binders} : List Observation := #{right_body}",
+          *partition_theorems,
+          theorem]).join("\n")
+      rescue IR::ParseError, ArgumentError
+        nil
+      end
+
+      def supported_trace_path?(path, params)
+        return false if path[:result] == '__shared_external_result__' || path[:result] == '__shared_yield_result__'
+        environment = params.to_h { |name| [name, :integer] }
+        path[:events].all? do |event|
+          event[:args].all? do |argument|
+            expression = IR::Expression.new(argument)
+            expression.inferred_type(expression.tree, environment) == :integer
+          end
+        end && (path[:result].nil? || begin
+          expression = IR::Expression.new(path[:result])
+          expression.inferred_type(expression.tree, environment) == :integer
+        end)
+      rescue IR::ParseError
+        false
+      end
+
+      def lean_path_dispatch(paths)
+        fallback = '[]'
+        paths.reverse_each do |path|
+          observation = lean_path_observation(path)
+          condition = path[:conditions].empty? ? 'True' : path[:conditions].map { |item| IR::Expression.new(item).lean }.join(' ∧ ')
+          fallback = "if #{condition} then #{observation} else #{fallback}"
+        end
+        fallback
+      end
+
+      def lean_path_observation(path)
+        observations = path[:events].map do |event|
+          args = event[:args].map { |argument| IR::Expression.new(argument).lean }.join(', ')
+          case event[:kind]
+          when 'call' then ".call #{JSON.generate(event[:receiver])} #{JSON.generate(event[:name])} [#{args}]"
+          when 'yield' then ".yielded [#{args}]"
+          when 'state_write' then ".stateWrite #{JSON.generate(event[:name])} #{args}"
+          else raise ArgumentError, 'unsupported observable event'
+          end
+        end
+        if path[:exception]
+          observations << ".raised #{JSON.generate(path[:exception])}"
+        elsif path[:result].nil?
+          observations << '.returnedNil'
+        else
+          observations << ".returned #{IR::Expression.new(path[:result]).lean}"
+        end
+        "[#{observations.join(', ')}]"
+      end
+
+      def base_path_condition(condition)
+        text = condition.to_s.strip
+        text.start_with?('!(') && text.end_with?(')') ? text[2...-1] : text
+      end
+
+      def lean_partition_theorems(side, paths, params)
+        args = params.join(' ')
+        binder = params.map { |name| "(#{name} : Int)" }.join(' ')
+        quantifier = params.empty? ? '' : "∀ #{binder}, "
+        conditions = paths.map { |path| lean_path_condition(path[:conditions]) }
+        cover = conditions.join(' ∨ ')
+        intro = if params.empty?
+                  '  trivial'
+                elsif cover == 'True'
+                  "  intro #{args}\n  trivial"
+                else
+                  "  intro #{args}\n  omega"
+                end
+        theorems = ["theorem rubyvow_#{side}_paths_cover : #{quantifier}#{cover} := by\n#{intro}"]
+        paths.each_with_index do |left, index|
+          ((index + 1)...paths.length).each do |other_index|
+            first = conditions[index]
+            second = conditions[other_index]
+            proof = params.empty? ? '  omega' : "  intro #{args}\n  omega"
+            theorems << "theorem rubyvow_#{side}_paths_disjoint_#{index}_#{other_index} : #{quantifier}¬ (#{first} ∧ #{second}) := by\n#{proof}"
+          end
+        end
+        theorems
+      end
+
+      def lean_path_condition(conditions)
+        return 'True' if conditions.empty?
+        conditions.map { |condition| IR::Expression.new(condition).lean }.join(' ∧ ')
+      end
+
+      def lean_case_tactics(conditions, params)
+        return "  simp [rubyvow_left, rubyvow_right] <;> omega" if conditions.empty?
+        build = lambda do |index, indent, hypotheses|
+          if index == conditions.length
+            "#{indent}simp [rubyvow_left, rubyvow_right, #{hypotheses.join(', ')}] <;> omega\n"
+          else
+            name = "h#{index}"
+            condition = IR::Expression.new(conditions[index]).lean
+            branch = lambda do |next_hypotheses|
+              child = build.call(index + 1, "#{indent}  ", next_hypotheses)
+              child_lines = child.lines
+              "#{indent}· #{child_lines.first.lstrip}" + child_lines.drop(1).map { |line| "#{indent}  #{line}" }.join
+            end
+            "#{indent}by_cases #{name} : #{condition}\n" + branch.call(hypotheses + [name]) + branch.call(hypotheses + [name])
+          end
+        end
+        build.call(0, '  ', [])
       end
 
       def trace_paths(body)
@@ -117,6 +282,7 @@ module RubyVow
             if path[:terminated]
               next_paths << path
             elsif node.is_a?(Prism::IfNode)
+              raise ArgumentError, 'elsif chains are outside symbolic trace subset' if node.subsequent.is_a?(Prism::IfNode)
               condition = node.predicate.location.slice
               yes = path.merge(conditions: path[:conditions] + [condition], events: path[:events].dup)
               no = path.merge(conditions: path[:conditions] + ["!(#{condition})"], events: path[:events].dup)
@@ -185,6 +351,13 @@ module RubyVow
         end
       end
 
+      def yield_responses_supplied?(inputs)
+        !inputs.empty? && inputs.all? do |input|
+          responses = input[:responses] || input['responses'] || {}
+          responses.key?('yield') || responses.key?(:yield)
+        end
+      end
+
       # A satisfiable path pair with different traces is only a counterexample
       # after the independent Prism interpreter reproduces it. Prefer supplied
       # inputs, then search a bounded, constant-aware domain; if that cannot
@@ -192,8 +365,9 @@ module RubyVow
       def replay_mismatch(left, right, left_path, right_path, conditions, supplied)
         candidates = supplied.filter_map do |input|
           next unless input.respond_to?(:to_h)
-          values = input.to_h.reject { |key, _| key.to_s == 'responses' }.transform_keys(&:to_s)
-          values if values.keys.sort == left[:params].sort
+          values = input.to_h.transform_keys(&:to_s)
+          method_values = values.reject { |key, _| key == 'responses' }
+          values if method_values.keys.sort == left[:params].sort
         end
         constants = conditions.flat_map { |condition| condition.scan(/\b\d+\b/).map(&:to_i) }
         domain = ([-2, -1, 0, 1, 2] + constants.flat_map { |value| [value - 1, value, value + 1] }).uniq
@@ -208,7 +382,8 @@ module RubyVow
         build.call(0, {})
         candidates.each do |input|
           begin
-            next unless conditions.all? { |condition| IR::Expression.new(condition).evaluate(input) == true }
+            values = input.to_h.reject { |key, _| key.to_s == 'responses' }.transform_keys(&:to_s)
+            next unless conditions.all? { |condition| IR::Expression.new(condition).evaluate(values) == true }
             ltrace = execute(left, input)
             rtrace = execute(right, input)
             next if ltrace == rtrace
@@ -246,7 +421,7 @@ module RubyVow
         events = []
         responses = supplied[:responses] || supplied['responses'] || {}
         result = begin
-          value = execute_nodes(method[:body], env, events, responses)
+          value = execute_nodes(method[:body], env, events, responses, { yield_index: 0 })
           { value: value, exception: nil }
         rescue Return => returned
           { value: returned.value, exception: nil }
@@ -257,33 +432,61 @@ module RubyVow
         { result: result, events: events }
       end
 
-      def execute_nodes(node, env, events, responses)
+      def execute_nodes(node, env, events, responses, yield_state)
         nodes = node.is_a?(Prism::StatementsNode) ? node.body : [node].compact
         value = nil
         nodes.each do |statement|
           value = case statement
                   when Prism::LocalVariableWriteNode
-                    env[statement.name.to_s] = evaluate(statement.value, env, events, responses)
+                    env[statement.name.to_s] = evaluate(statement.value, env, events, responses, yield_state)
                   when Prism::IfNode
-                    condition = evaluate(statement.predicate, env, events, responses)
+                    raise ArgumentError, 'elsif chains are outside trace replay subset' if statement.subsequent.is_a?(Prism::IfNode)
+                    condition = evaluate(statement.predicate, env, events, responses, yield_state)
                     raise MissingObservation, 'external call result controls a branch but has no supplied response' if condition.is_a?(ExternalRef)
                     branch = condition ? statement.statements : statement.subsequent&.statements
-                    execute_nodes(branch, env, events, responses) if branch
+                    execute_nodes(branch, env, events, responses, yield_state) if branch
                   when Prism::ReturnNode
                     args = statement.arguments&.arguments || []
                     raise ArgumentError, 'return requires one value' unless args.length == 1
-                    raise Return, evaluate(args.first, env, events, responses)
+                    raise Return, evaluate(args.first, env, events, responses, yield_state)
                   when Prism::YieldNode
                     arguments = statement.arguments&.arguments || []
-                    events << ['yield', arguments.map { |arg| evaluate(arg, env, events, responses) }]
+                    values = arguments.map { |arg| evaluate(arg, env, events, responses, yield_state) }
+                    events << ['yield', values]
+                    consume_yield_reply(responses, yield_state, events)
                   else
-                    evaluate(statement, env, events, responses)
+                    evaluate(statement, env, events, responses, yield_state)
                   end
         end
         value
       end
 
-      def evaluate(node, env, events, responses)
+      def consume_yield_reply(responses, state, events)
+        replies = responses['yield'] || responses[:yield]
+        raise MissingObservation, 'block response is required to observe yield exits' if replies.nil?
+        reply = replies.is_a?(Array) ? replies[state[:yield_index]] : replies
+        raise MissingObservation, 'yield response sequence is incomplete' if reply.nil?
+        state[:yield_index] += 1
+        reply = reply.transform_keys(&:to_s) if reply.is_a?(Hash)
+        unless reply.is_a?(Hash) && reply.keys.one?
+          raise MissingObservation, 'yield response must select one value, exception, or non-local return'
+        end
+        if reply.key?('value')
+          reply['value']
+        elsif reply.key?('exception') && reply['exception'].is_a?(String)
+          raise Raised, reply['exception']
+        elsif reply.key?('nonlocal_return')
+          events << ['nonlocal_return', reply['nonlocal_return']]
+          raise Return, reply['nonlocal_return']
+        elsif reply.key?('nonlocal_break')
+          events << ['nonlocal_break', reply['nonlocal_break']]
+          raise Return, reply['nonlocal_break']
+        else
+          raise MissingObservation, 'unsupported yield response'
+        end
+      end
+
+      def evaluate(node, env, events, responses, yield_state)
         case node
         when Prism::IntegerNode then node.value
         when Prism::StringNode then node.unescaped
@@ -291,12 +494,12 @@ module RubyVow
         when Prism::FalseNode then false
         when Prism::NilNode then nil
         when Prism::LocalVariableReadNode then env.fetch(node.name.to_s)
-        when Prism::IfNode then execute_nodes(node, env, events, responses)
-        when Prism::CallNode then evaluate_call(node, env, events, responses)
+        when Prism::IfNode then execute_nodes(node, env, events, responses, yield_state)
+        when Prism::CallNode then evaluate_call(node, env, events, responses, yield_state)
         when Prism::InstanceVariableReadNode
           env.fetch(node.name.to_s)
         when Prism::InstanceVariableWriteNode
-          value = evaluate(node.value, env, events, responses)
+          value = evaluate(node.value, env, events, responses, yield_state)
           env[node.name.to_s] = value
           events << ['state_write', node.name.to_s, value]
           value
@@ -304,7 +507,7 @@ module RubyVow
         end
       end
 
-      def evaluate_call(node, env, events, responses)
+      def evaluate_call(node, env, events, responses, yield_state)
         name = node.name.to_s
         args = node.arguments&.arguments || []
         if node.receiver.nil?
@@ -317,9 +520,9 @@ module RubyVow
         receiver = if node.receiver.is_a?(Prism::CallNode) && node.receiver.receiver.nil? && node.receiver.arguments.nil? && !env.key?(node.receiver.name.to_s)
                      ExternalRef.new(node.receiver.name.to_s)
                    else
-                     evaluate(node.receiver, env, events, responses)
+                     evaluate(node.receiver, env, events, responses, yield_state)
                    end
-        values = args.map { |arg| evaluate(arg, env, events, responses) }
+        values = args.map { |arg| evaluate(arg, env, events, responses, yield_state) }
         raise MissingObservation, 'external call argument depends on an unobserved response' if values.any? { |value| value.is_a?(ExternalRef) }
         if %w[+ - * == != < <= > >= && ||].include?(name)
           raise MissingObservation, 'external call result used by an operator without a supplied response' if receiver.is_a?(ExternalRef)
