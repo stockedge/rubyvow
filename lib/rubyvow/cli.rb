@@ -220,7 +220,15 @@ module RubyVow
         coverage = RubyVow::Consumers.verify_source_report(path, result)
         result = coverage.fetch("report")
         result["command"] = command
-        return emit(result, 4, opts[:format]) unless coverage.fetch("valid")
+        unless coverage.fetch("valid")
+          # Missing, stale, or rejected evidence is an unknown result. Reserve
+          # exit 4 for a failure of the independent checker itself; malformed
+          # producer evidence must never be promoted to an internal error just
+          # because it cannot satisfy the schema-3 gate.
+          codes = Array(coverage["errors"])
+          internal_failure = codes.include?("INDEPENDENT_CHECK_FAILED")
+          return emit(result, internal_failure ? 4 : 3, opts[:format])
+        end
         if command == "report"
           result["contract_report"] = contract_report(result, before_path: opts[:before],
             current_path: path, approval_lock: opts[:approval_lock])
