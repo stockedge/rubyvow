@@ -27,7 +27,7 @@ def lookup (environment : Environment) (name : String) : Option Value :=
   (environment.find? (fun binding => binding.1 == name)).map Prod.snd
 
 def assign (environment : Environment) (name : String) (value : Value) : Environment :=
-  (name, value) :: environment.filter (fun binding => binding.1 != name)
+  (name, value) :: environment
 
 inductive KExpr where
   | integer : Int → KExpr
@@ -645,6 +645,305 @@ theorem typed_k_evaluation_is_normal (functions : StaticCall) {source : KExpr} {
       rcases ihRight with ⟨rightValue, rightEval, rightType⟩
       exact ⟨.pair leftValue rightValue, by simp [evalK, leftEval, rightEval], .pair leftType rightType⟩
   | returned _ ih => exact ih
+
+abbrev TypeContext := String → Option KType
+
+def emptyTypeContext : TypeContext := fun _ => none
+
+def extendTypeContext (context : TypeContext) (name : String) (type : KType) : TypeContext :=
+  fun candidate => if candidate = name then some type else context candidate
+
+def HasTypedEnvironment (environment : Environment) (context : TypeContext) : Prop :=
+  ∀ name type, context name = some type →
+    ∃ value, lookup environment name = some value ∧ HasValueType value type
+
+theorem lookup_assign_same (environment : Environment) (name : String) (value : Value) :
+    lookup (assign environment name value) name = some value := by
+  simp [lookup, assign]
+
+theorem lookup_assign_ne (environment : Environment) (name candidate : String) (value : Value)
+    (different : candidate ≠ name) :
+    lookup (assign environment name value) candidate = lookup environment candidate := by
+  have nameDifferent : name ≠ candidate := Ne.symm different
+  simp [lookup, assign, nameDifferent]
+
+theorem hasTypedEnvironment_assign (environment : Environment) (context : TypeContext)
+    (name : String) (value : Value) (type : KType)
+    (environmentTyped : HasTypedEnvironment environment context)
+    (valueTyped : HasValueType value type) :
+    HasTypedEnvironment (assign environment name value) (extendTypeContext context name type) := by
+  intro candidate candidateType contextTyped
+  by_cases sameName : candidate = name
+  · subst candidate
+    simp [extendTypeContext] at contextTyped
+    subst candidateType
+    exact ⟨value, lookup_assign_same environment name value, valueTyped⟩
+  · have oldType : context candidate = some candidateType := by
+      simpa [extendTypeContext, sameName] using contextTyped
+    rcases environmentTyped candidate candidateType oldType with ⟨oldValue, oldLookup, oldTyped⟩
+    exact ⟨oldValue, (lookup_assign_ne environment name candidate value sameName).trans oldLookup, oldTyped⟩
+
+-- Contextual typing for the closed first-order K fragment. Calls and raises
+-- remain outside this relation because they need explicit call signatures and
+-- exceptional result typing. The context is independent of the evaluator.
+inductive KTypedIn : TypeContext → KExpr → KType → Prop where
+  | integer (context : TypeContext) (value : Int) : KTypedIn context (.integer value) .integer
+  | boolean (context : TypeContext) (value : Bool) : KTypedIn context (.boolean value) .boolean
+  | nil (context : TypeContext) : KTypedIn context .nil .nil
+  | var (context : TypeContext) (name : String) (type : KType) :
+      context name = some type → KTypedIn context (.variable name) type
+  | bind (context : TypeContext) (name : String) (value body : KExpr) (valueType bodyType : KType) :
+      KTypedIn context value valueType →
+      KTypedIn (extendTypeContext context name valueType) body bodyType →
+      KTypedIn context (.bind name value body) bodyType
+  | add {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.add left right) .integer
+  | subtract {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.subtract left right) .integer
+  | multiply {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.multiply left right) .integer
+  | negate {context : TypeContext} {value : KExpr} :
+      KTypedIn context value .integer → KTypedIn context (.negate value) .integer
+  | equal {context : TypeContext} {left right : KExpr} {leftType rightType : KType} :
+      KTypedIn context left leftType → KTypedIn context right rightType →
+      KTypedIn context (.equal left right) .boolean
+  | notEqual {context : TypeContext} {left right : KExpr} {leftType rightType : KType} :
+      KTypedIn context left leftType → KTypedIn context right rightType →
+      KTypedIn context (.notEqual left right) .boolean
+  | less {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.less left right) .boolean
+  | lessEqual {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.lessEqual left right) .boolean
+  | greater {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.greater left right) .boolean
+  | greaterEqual {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .integer → KTypedIn context right .integer →
+      KTypedIn context (.greaterEqual left right) .boolean
+  | not {context : TypeContext} {value : KExpr} :
+      KTypedIn context value .boolean → KTypedIn context (.not value) .boolean
+  | andThen {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .boolean → KTypedIn context right .boolean →
+      KTypedIn context (.andThen left right) .boolean
+  | orElse {context : TypeContext} {left right : KExpr} :
+      KTypedIn context left .boolean → KTypedIn context right .boolean →
+      KTypedIn context (.orElse left right) .boolean
+  | branch {context : TypeContext} {condition yes no : KExpr} {type : KType} :
+      KTypedIn context condition .boolean → KTypedIn context yes type → KTypedIn context no type →
+      KTypedIn context (.branch condition yes no) type
+  | pair {context : TypeContext} {left right : KExpr} {leftType rightType : KType} :
+      KTypedIn context left leftType → KTypedIn context right rightType →
+      KTypedIn context (.pair left right) (.pair leftType rightType)
+  | first {context : TypeContext} {value : KExpr} {leftType rightType : KType} :
+      KTypedIn context value (.pair leftType rightType) → KTypedIn context (.first value) leftType
+  | second {context : TypeContext} {value : KExpr} {leftType rightType : KType} :
+      KTypedIn context value (.pair leftType rightType) → KTypedIn context (.second value) rightType
+  | returned {context : TypeContext} {value : KExpr} {type : KType} :
+      KTypedIn context value type → KTypedIn context (.return value) type
+
+theorem typed_k_evaluation_is_normal_in (functions : StaticCall) {context : TypeContext}
+    {source : KExpr} {type : KType} (typed : KTypedIn context source type) :
+    ∀ environment, HasTypedEnvironment environment context →
+      ∃ value, evalK functions environment source = .normal value ∧ HasValueType value type := by
+  induction typed with
+  | integer context value =>
+      intro environment _
+      exact ⟨.integer value, rfl, .integer value⟩
+  | boolean context value =>
+      intro environment _
+      exact ⟨.boolean value, rfl, .boolean value⟩
+  | nil context =>
+      intro environment _
+      exact ⟨.nil, rfl, .nil⟩
+  | var context name type typeBound =>
+      intro environment environmentTyped
+      rcases environmentTyped name type typeBound with ⟨value, lookupValue, valueTyped⟩
+      exact ⟨value, by simp [evalK, lookupValue], valueTyped⟩
+  | bind context name value body valueType bodyType valueTyped bodyTyped valueIH bodyIH =>
+      intro environment environmentTyped
+      rcases valueIH environment environmentTyped with ⟨boundValue, valueEval, boundType⟩
+      have extendedTyped := hasTypedEnvironment_assign environment context name boundValue valueType environmentTyped boundType
+      rcases bodyIH (assign environment name boundValue) extendedTyped with ⟨result, bodyEval, resultType⟩
+      exact ⟨result, by simp [evalK, valueEval, bodyEval], resultType⟩
+  | add leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left + right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | subtract leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left - right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | multiply leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left * right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | negate valueTyped valueIH =>
+      intro environment environmentTyped
+      rcases valueIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | integer number => exact ⟨.integer (-number), by simp [evalK, valueEval], .integer _⟩
+  | equal leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.boolean (leftValue == rightValue), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | notEqual leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.boolean (leftValue != rightValue), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | less leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left < right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | lessEqual leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left ≤ right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | greater leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left > right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | greaterEqual leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left ≥ right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | not valueTyped valueIH =>
+      intro environment environmentTyped
+      rcases valueIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | boolean booleanValue =>
+        refine ⟨.boolean (!booleanValue), ?_, .boolean _⟩
+        by_cases booleanIsTrue : booleanValue <;> simp [evalK, valueEval, rubyTruthy, booleanIsTrue]
+  | andThen leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | boolean left => cases rightType with
+        | boolean right =>
+          refine ⟨.boolean (left && right), ?_, .boolean _⟩
+          by_cases leftIsTrue : left <;> by_cases rightIsTrue : right <;>
+            simp [evalK, leftEval, rightEval, rubyTruthy, leftIsTrue, rightIsTrue]
+  | orElse leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | boolean left => cases rightType with
+        | boolean right =>
+          refine ⟨.boolean (left || right), ?_, .boolean _⟩
+          by_cases leftIsTrue : left <;> by_cases rightIsTrue : right <;>
+            simp [evalK, leftEval, rightEval, rubyTruthy, leftIsTrue, rightIsTrue]
+  | branch conditionTyped yesTyped noTyped conditionIH yesIH noIH =>
+      intro environment environmentTyped
+      rcases conditionIH environment environmentTyped with ⟨conditionValue, conditionEval, conditionType⟩
+      cases conditionType with
+      | boolean condition =>
+        by_cases conditionIsTrue : condition
+        · rcases yesIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+          exact ⟨value, by simp [evalK, conditionEval, rubyTruthy, conditionIsTrue, valueEval], valueType⟩
+        · rcases noIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+          exact ⟨value, by simp [evalK, conditionEval, rubyTruthy, conditionIsTrue, valueEval], valueType⟩
+  | pair leftTyped rightTyped leftIH rightIH =>
+      intro environment environmentTyped
+      rcases leftIH environment environmentTyped with ⟨leftValue, leftEval, leftType⟩
+      rcases rightIH environment environmentTyped with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.pair leftValue rightValue, by simp [evalK, leftEval, rightEval], .pair leftType rightType⟩
+  | first valueTyped valueIH =>
+      intro environment environmentTyped
+      rcases valueIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | pair leftType rightType => exact ⟨_, by simp [evalK, valueEval], leftType⟩
+  | second valueTyped valueIH =>
+      intro environment environmentTyped
+      rcases valueIH environment environmentTyped with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | pair leftType rightType => exact ⟨_, by simp [evalK, valueEval], rightType⟩
+  | returned valueTyped valueIH =>
+      intro environment environmentTyped
+      exact valueIH environment environmentTyped
+
+theorem typed_k_observation_total_unique (functions : StaticCall) {context : TypeContext}
+    {source : KExpr} {type : KType} (typed : KTypedIn context source type)
+    (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
+    ∃ value, evalK functions environment source = .normal value ∧ HasValueType value type ∧
+      ∀ other, evalK functions environment source = .normal other → other = value := by
+  rcases typed_k_evaluation_is_normal_in functions typed environment environmentTyped with
+    ⟨value, evaluated, valueTyped⟩
+  refine ⟨value, evaluated, valueTyped, ?_⟩
+  intro other otherEvaluation
+  rw [evaluated] at otherEvaluation
+  exact (Outcome.normal.inj otherEvaluation).symm
+
+theorem typed_ir_observation_total_unique (functions : StaticCall) {context : TypeContext}
+    {source : KExpr} {type : KType} (typed : KTypedIn context source type)
+    (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
+    ∃ value, evalIR functions environment (lower source) = .normal value ∧ HasValueType value type ∧
+      ∀ other, evalIR functions environment (lower source) = .normal other → other = value := by
+  rcases typed_k_observation_total_unique functions typed environment environmentTyped with
+    ⟨value, evaluatedK, valueTyped, uniqueK⟩
+  have correspondence := eval_preserved functions environment source
+  refine ⟨value, ?_, valueTyped, ?_⟩
+  · exact correspondence.symm.trans evaluatedK
+  · intro other evaluatedIR
+    apply uniqueK other
+    exact correspondence.trans evaluatedIR
+
+theorem typed_variable_and_binding_example_is_total :
+    ∃ value, evalK (fun _ _ => .invalid) [("input", .integer 4)]
+      (.bind "local" (.variable "input") (.add (.variable "local") (.integer 3))) = .normal value ∧
+      HasValueType value .integer := by
+  have typed : KTypedIn (extendTypeContext (fun _ => none) "input" .integer)
+      (.bind "local" (.variable "input") (.add (.variable "local") (.integer 3))) .integer := by
+    apply KTypedIn.bind (extendTypeContext (fun _ => none) "input" .integer) "local" (.variable "input")
+      (.add (.variable "local") (.integer 3)) .integer .integer
+    · exact KTypedIn.var _ _ _ rfl
+    · apply KTypedIn.add
+      · exact KTypedIn.var _ _ _ rfl
+      · exact KTypedIn.integer _ 3
+  have environmentTyped : HasTypedEnvironment [("input", .integer 4)]
+      (extendTypeContext (fun _ => none) "input" .integer) := by
+    intro name type htype
+    by_cases same : name = "input"
+    · subst name
+      simp [extendTypeContext] at htype
+      subst type
+      exact ⟨.integer 4, by simp [lookup], .integer 4⟩
+    · simp [extendTypeContext, same] at htype
+  exact typed_k_evaluation_is_normal_in (fun _ _ => .invalid) typed _ environmentTyped
+
+theorem unbound_variable_has_no_contextual_typing :
+    ¬ KTypedIn emptyTypeContext (.variable "missing") .integer := by
+  intro impossible
+  cases impossible with
+  | var context name type typeBound => simp [emptyTypeContext] at typeBound
 
 theorem typed_integer_example_has_a_normal_observation :
     evalK (fun _ _ => .invalid) [] (.add (.integer 2) (.integer 3)) = .normal (.integer 5) := by
