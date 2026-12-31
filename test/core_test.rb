@@ -95,6 +95,22 @@ class RubyVowCoreTest < Minitest::Test
     end
   end
 
+  def test_owned_parameter_metadata_survives_frontend_normalization
+    source = <<~RUBY
+      # rubyvow: 1.2
+      class OwnershipFixture
+        verified def self.consume(value: owned Array[Integer]) -> Integer
+          ensures result == 0
+          0
+        end
+      end
+    RUBY
+    parsed = RubyVow::Frontend::Source.new('owned.rbv', source).parse
+
+    assert_empty parsed.errors
+    assert_equal [{ name: 'value', type: 'Array[Integer]', ownership: 'owned' }], parsed.methods.first.fetch(:params)
+  end
+
   def normalized(method)
     method.slice(:target, :mode, :params, :body).merge(clauses: method[:clauses].map { |c| c.slice(:kind, :text) })
   end

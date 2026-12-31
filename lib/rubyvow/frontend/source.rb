@@ -376,7 +376,7 @@ module RubyVow
           end
           params = params_text.split(',').map do |item|
             m = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
-            m && { name: m[1], type: m[2] }
+            m && { name: m[1], type: m[2], ownership: nil }
           end
           definition = defs.find { |d| d[:target] == target }
           unless definition
@@ -442,7 +442,7 @@ module RubyVow
           end
           params = contract[:params].split(',').map do |item|
             p = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
-            p && { name: p[1], type: p[2] }
+            p && { name: p[1], type: p[2], ownership: nil }
           end
           unless params.all? && params.all? { |p| p[:type] == 'Integer' } && contract[:return_type] == 'Integer'
             errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: contract[:line], column: 0 }

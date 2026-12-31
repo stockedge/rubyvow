@@ -175,7 +175,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal "UNKNOWN", policy.fetch(:status)
     assert_equal "EXTERNAL_ASSUMPTIONS_PRESENT", policy.dig(:errors, 0, :code)
     assert_equal 3, RubyVow::CLI.adjudicate("status" => "PROVED", "obligations" => [])
-    divergence = with_source("class DivergingControl\n verified def self.loop(n: Integer) -> Integer\n pure\n ensures result == n\n raise ArgumentError\n end\nend\n") do |path|
+    divergence = with_source("# rubyvow: 1\nclass DivergingControl\n verified def self.loop(n: Integer) -> Integer\n pure\n ensures result == n\n raise ArgumentError\n end\nend\n") do |path|
       RubyVow::Core.check(path)
     end
     assert_equal "ERROR", divergence[:status]
