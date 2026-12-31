@@ -12,7 +12,7 @@ module RubyVow
   module EvidenceChecker
     module_function
 
-    def verify_isolated(path, report, timeout_seconds: nil)
+    def verify_isolated(path, report, timeout_seconds: nil, require_full_k: false)
       lean_timeout = configured_lean_timeout
       return isolated_failure("invalid Lean timeout configuration", timeout_source: "invalid") if lean_timeout == :invalid
       explicit_outer_timeout = !timeout_seconds.nil?
@@ -34,13 +34,14 @@ module RubyVow
         require "json"
         require "rubyvow/evidence_checker"
         input = JSON.parse(STDIN.read)
-        STDOUT.write(JSON.generate(RubyVow::EvidenceChecker.verify(ARGV.fetch(0), input)))
+        STDOUT.write(JSON.generate(RubyVow::EvidenceChecker.verify(ARGV.fetch(0), input.fetch("report"),
+          require_full_k: input.fetch("require_full_k", false) == true)))
       RUBY
       child_env = { "RUBYOPT" => nil, "RUBYLIB" => nil }
       child_env["RUBYVOW_LEAN_TIMEOUT_SECONDS"] = lean_timeout.to_s if lean_timeout
       result = RubyVow::Verification::ProcessRunner.run(
         [RbConfig.ruby, "-I", lib_root, "-e", script, File.expand_path(path)],
-        input: JSON.generate(stringify(report)), timeout_seconds: outer_timeout,
+        input: JSON.generate({ "report" => stringify(report), "require_full_k" => require_full_k == true }), timeout_seconds: outer_timeout,
         env: child_env
       )
       return isolated_failure("independent checker timed out", **budget) if result[:timeout]
@@ -140,7 +141,164 @@ module RubyVow
         node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
       end
       result.value.compact_child_nodes.each { |node| visit.call(node, "") }
-      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies }
+      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies,
+        coverage_inventory: expected_coverage_inventory(source) }
+    end
+
+    # Re-derive the release coverage ledger with a separate Prism walk. The
+    # producer's row array, paths, and key list are never used as input here.
+    def expected_coverage_inventory(source)
+      parsed = Prism.parse(source)
+      raise 'SOURCE_COVERAGE_PARSE_FAILED' unless parsed.value
+      lines = source.to_s.lines
+      marker_line = 0
+      marker_line += 1 if lines[marker_line]&.start_with?('#!')
+      marker_line += 1 while marker_line < lines.length && lines[marker_line].match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+      dialect_match = lines[marker_line]&.match(/\A[ \t]*# rubyvow:[ \t]*([^ \t\r\n]+)[ \t]*(?:\r?\n)?\z/)
+      dialect = dialect_match && dialect_match[1]
+      rows = []
+      add = lambda do |target, kind, node, content, path, exit_kind, callee, node_tag = nil|
+        offset = node.location.start_offset
+        prefix = source.byteslice(0, offset).to_s
+        identity = {
+          'target' => target, 'kind' => kind, 'dialect' => dialect,
+          'position' => { 'offset' => offset, 'line' => prefix.count("\n") + 1,
+            'column' => prefix.bytesize - (prefix.rindex("\n") || -1) - 1 },
+          'content' => content.to_s, 'path' => path,
+          'exit_kind' => exit_kind, 'callee' => callee, 'node_tag' => node_tag
+        }
+        identity['key'] = "#{target}:#{kind}:#{offset}:#{Digest::SHA256.hexdigest(JSON.generate(identity.sort.to_h))}"
+        rows << identity
+      end
+      skip_callees = %i[+ - * / % ** == != < <= > >= <=> === =~ !~ [] []= ! ~ +@ -@ && || & | ^ << >> **]
+      walk_target = lambda do |node, namespace|
+        next unless node.respond_to?(:type)
+        if node.is_a?(Prism::ClassNode)
+          class_name = slice(source, node.constant_path.location)
+          walk_target.call(node.body, namespace.empty? ? class_name : "#{namespace}::#{class_name}")
+          next
+        end
+        unless node.is_a?(Prism::CallNode) && %i[verified total].include?(node.name)
+          node.compact_child_nodes.each { |child| walk_target.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
+          next
+        end
+        definition = node.arguments&.arguments&.find { |child| child.is_a?(Prism::DefNode) }
+        next unless definition
+        owner = namespace.empty? ? nil : namespace
+        target = [owner, definition.receiver ? '.' : '#', definition.name].compact.join
+        wrapper = Array(definition.body&.body).find { |child| child.is_a?(Prism::LambdaNode) }
+        statements = Array(wrapper&.body&.body).compact
+        contract_names = %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback]
+        clauses = statements.select do |item|
+          item.is_a?(Prism::CallNode) && item.receiver.nil? && contract_names.include?(item.name)
+        end
+        clauses.each do |clause|
+          add.call(target, 'clause', clause, clause.location.slice.strip, [], nil, clause.name.to_s)
+        end
+        executable = statements.reject { |item| clauses.include?(item) }
+        signature = definition.location.slice.lines.first.to_s.strip
+        add.call(target, 'method', definition, signature, [], nil, target)
+        add_callees = nil
+        add_callees = lambda do |value, path|
+          next unless value.respond_to?(:type)
+          if value.is_a?(Prism::CallNode) && value.name != :raise && !skip_callees.include?(value.name)
+            receiver = value.receiver && slice(source, value.receiver.location)
+            callee = [receiver, value.name].compact.join(receiver ? '.' : '')
+            add.call(target, 'callee', value, value.location.slice.strip, path, nil, callee)
+          end
+          value.compact_child_nodes.each { |child| add_callees.call(child, path) } if value.respond_to?(:compact_child_nodes)
+        end
+        walk_ast = nil
+        walk_ast = lambda do |value, path|
+          next unless value.respond_to?(:type)
+          add.call(target, 'node', value, value.location.slice.strip, path, nil, nil, value.type.to_s)
+          if value.is_a?(Prism::IfNode)
+            condition = slice(source, value.predicate.location)
+            walk_ast.call(value.predicate, path)
+            then_path = path + [{ 'condition' => condition, 'branch' => 'true' }]
+            else_path = path + [{ 'condition' => condition, 'branch' => 'false' }]
+            Array(value.statements&.body).compact.each { |child| walk_ast.call(child, then_path) }
+            walk_ast.call(value.subsequent, else_path) if value.subsequent
+          elsif value.is_a?(Prism::ElseNode)
+            Array(value.statements&.body).compact.each { |child| walk_ast.call(child, path) }
+          else
+            value.compact_child_nodes.each { |child| walk_ast.call(child, path) } if value.respond_to?(:compact_child_nodes)
+          end
+        end
+        executable.each { |statement| walk_ast.call(statement, []) }
+        walk_sequence = nil
+        walk_sequence = lambda do |sequence, path, fallback|
+          sequence = Array(sequence).compact
+          if sequence.empty?
+            add.call(target, 'exit', fallback, 'implicit normal exit', path, 'normal', nil) if fallback
+            next
+          end
+          head = sequence.first
+          tail = sequence.drop(1)
+          if head.is_a?(Prism::ReturnNode)
+            add.call(target, 'exit', head, head.location.slice.strip, path, 'return', nil)
+            add_callees.call(head, path)
+          elsif head.is_a?(Prism::CallNode) && head.receiver.nil? && head.name == :raise
+            raised_expression = head.arguments&.arguments&.first&.location&.slice&.strip
+            add.call(target, 'exit', head, head.location.slice.strip, path, 'raise', raised_expression)
+          elsif head.is_a?(Prism::IfNode)
+            condition = slice(source, head.predicate.location)
+            add_callees.call(head.predicate, path)
+            yes_path = path + [{ 'condition' => condition, 'branch' => 'true' }]
+            no_path = path + [{ 'condition' => condition, 'branch' => 'false' }]
+            walk_sequence.call(Array(head.statements&.body) + tail, yes_path, head)
+            if head.subsequent.is_a?(Prism::ElseNode)
+              walk_sequence.call(Array(head.subsequent.statements&.body) + tail, no_path, head)
+            elsif head.subsequent.is_a?(Prism::IfNode)
+              walk_sequence.call([head.subsequent] + tail, no_path, head)
+            else
+              walk_sequence.call(tail, no_path, head)
+            end
+          else
+            add_callees.call(head, path)
+            if tail.empty?
+              add.call(target, 'exit', head, head.location.slice.strip, path, 'normal', nil)
+            else
+              walk_sequence.call(tail, path, fallback)
+            end
+          end
+        end
+        walk_sequence.call(executable, [], executable.last)
+      end
+      parsed.value.compact_child_nodes.each { |node| walk_target.call(node, '') }
+      keys = rows.map { |row| row.fetch('key') }
+      raise 'SOURCE_COVERAGE_DUPLICATE' unless keys.uniq.length == keys.length
+      rows.sort_by! { |row| row.fetch('key') }
+      canonical_rows = rows.map { |row| row.sort.to_h }
+      { 'rows' => rows, 'digest' => Digest::SHA256.hexdigest(JSON.generate(canonical_rows)) }
+    end
+
+    def verify_source_coverage_inventory(source, actual_rows, actual_digest)
+      expected = expected_coverage_inventory(source)
+      errors = []
+      rows = actual_rows.is_a?(Array) ? actual_rows : []
+      keys = rows.filter_map { |row| row.is_a?(Hash) ? row['key'] : nil }
+      expected_keys = expected.fetch('rows').map { |row| row.fetch('key') }
+      errors << 'SOURCE_COVERAGE_INVENTORY_MISSING' unless actual_rows.is_a?(Array) && !actual_rows.empty?
+      errors << 'SOURCE_COVERAGE_DUPLICATE' unless keys.is_a?(Array) && keys.uniq.length == keys.length
+      errors << 'SOURCE_COVERAGE_KEY_INVALID' unless rows.all? do |row|
+        row.is_a?(Hash) && row['key'].is_a?(String) && !row['key'].empty? && row['target'].is_a?(String) &&
+          row['kind'].is_a?(String) && row['dialect'].is_a?(String) && row['position'].is_a?(Hash) &&
+          row['position'].keys.sort == %w[column line offset] && row['content'].is_a?(String) &&
+          row['path'].is_a?(Array) && row['path'].all? { |step| step.is_a?(Hash) && step.keys.sort == %w[branch condition] && %w[true false].include?(step['branch']) && step['condition'].is_a?(String) } &&
+          (row['node_tag'].nil? || row['node_tag'].is_a?(String)) &&
+          (row['exit_kind'].nil? || %w[normal return raise].include?(row['exit_kind'])) &&
+          (row['callee'].nil? || row['callee'].is_a?(String))
+      end
+      missing = expected_keys - keys
+      extra = keys - expected_keys
+      errors << 'SOURCE_COVERAGE_MISSING_KEYS' unless missing.empty?
+      errors << 'SOURCE_COVERAGE_EXTRA_KEYS' unless extra.empty?
+      errors << 'SOURCE_COVERAGE_INVENTORY_MISMATCH' unless rows == expected.fetch('rows')
+      errors << 'SOURCE_COVERAGE_DIGEST_MISMATCH' unless actual_digest == expected.fetch('digest')
+      { valid: errors.empty?, errors: errors, missing_keys: missing, extra_keys: extra, expected: expected }
+    rescue StandardError => error
+      { valid: false, errors: ["SOURCE_COVERAGE_REPLAY_FAILED:#{error.class}"], missing_keys: [], extra_keys: [] }
     end
 
     # A small independent exit inventory for fault injection. It operates on
@@ -188,13 +346,24 @@ module RubyVow
         "reason_codes" => missing.empty? && extra.empty? ? [] : ["EXIT_INVENTORY_MISMATCH"] }
     end
 
-    def verify(path, report)
+    def verify(path, report, require_full_k: false)
       lean_timeout = configured_lean_timeout
       raise ArgumentError, "invalid Lean timeout configuration" if lean_timeout == :invalid
       expected = expected_from_source(path)
       errors = []
+      full_k = report['full_k_proof']
+      if require_full_k && !full_k.is_a?(Hash)
+        errors << 'FULL_K_PROOF_REQUIRED'
+      elsif report.key?('full_k_proof') && !full_k.is_a?(Hash)
+        errors << 'FULL_K_PROOF_INVALID'
+      end
+      if full_k.is_a?(Hash)
+        coverage_check = verify_source_coverage_inventory(expected.fetch(:source),
+          full_k['source_coverage_inventory'], full_k['source_coverage_digest'])
+        errors.concat(coverage_check.fetch(:errors))
+      end
       expected_ids = expected[:obligations].map { |o| o["id"] }
-      expected_targets = expected[:obligations].map { |o| o["target"] }.uniq
+      expected_targets = expected.fetch(:coverage_inventory).fetch('rows').select { |row| row['kind'] == 'method' }.map { |row| row['target'] }.uniq
       targets = Array(report["target"]).map(&:to_s)
       errors << "TARGET_SET_MISMATCH" unless targets.sort == expected_targets.sort
       errors << "SOURCE_DIGEST_MISMATCH" unless report["policy_digest"] == expected[:digest]

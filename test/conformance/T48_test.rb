@@ -299,6 +299,7 @@ class T48DependencyClosureTest < Minitest::Test
     malformed_shape = @checker.candidate_report_shape(missing_metadata)
     assert_equal 'OBLIGATION_FIELDS_INVALID', malformed_shape.dig(:errors, 0, :code)
     assert_equal 'SMT_VALID', report[:status], report[:errors].inspect
+    refute report.key?(:full_k_proof), 'ordinary Core candidate should not claim Full K assurance'
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
     assert_equal true, report.dig(:candidate_replay, :valid)

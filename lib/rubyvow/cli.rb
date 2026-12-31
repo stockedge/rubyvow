@@ -359,6 +359,9 @@ module RubyVow
             real_root = File.realpath(root)
             raise ArgumentError, "build source resolves outside checkout: #{relative}" unless real_source.start_with?(real_root + File::SEPARATOR)
             raise ArgumentError, "build source digest changed: #{relative}" unless Digest::SHA256.file(source).hexdigest == record.fetch("digest")
+            # Verified builds must apply the same executable-source validation
+            # as ordinary builds before staging any marked RubyVow source.
+            RubyVow::Build.erase(real_source, File.binread(real_source), relative)
             destination = File.join(stage, relative)
             FileUtils.mkdir_p(File.dirname(destination))
             FileUtils.copy_file(source, destination)

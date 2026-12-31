@@ -9,24 +9,31 @@ class EvidenceCheckerTimeoutTest < Minitest::Test
   Status = Struct.new(:ok) { def success? = ok }
 
   def test_explicit_lean_budget_gives_isolated_child_time_to_finish
-    observed = nil
+    observed = []
     with_env("RUBYVOW_LEAN_TIMEOUT_SECONDS" => "93") do
       with_runner(->(argv, input:, timeout_seconds:, env:) do
-        observed = { argv: argv, input: input, timeout: timeout_seconds, env: env }
+        observed << { argv: argv, input: input, timeout: timeout_seconds, env: env }
         { out: JSON.generate("valid" => true, "errors" => []), err: "C:/private/lean.exe",
           status: Status.new(true), timeout: false }
       end) do
-        original = { "target" => ["A#b"], "candidate" => { "pin" => "fixed" } }
+        original = { "target" => ["A#b"], "candidate" => { "pin" => "fixed" }, "require_full_k" => false }
         result = RubyVow::EvidenceChecker.verify_isolated("input.rbv", original)
         assert result.fetch(:valid)
+        required = RubyVow::EvidenceChecker.verify_isolated("input.rbv", original, require_full_k: true)
+        assert required.fetch(:valid)
         assert_equal 123, result.fetch(:timeout_budget_seconds)
         assert_equal 93, result.fetch(:lean_timeout_seconds)
         assert_equal "explicit_lean_plus_grace", result.fetch(:timeout_source)
-        assert_equal "93", observed.fetch(:env).fetch("RUBYVOW_LEAN_TIMEOUT_SECONDS")
-        assert_equal 123, observed.fetch(:timeout)
-        assert_equal original, JSON.parse(observed.fetch(:input))
-        assert_equal File.expand_path("input.rbv"), observed.fetch(:argv).last
-        assert_equal({ "target" => ["A#b"], "candidate" => { "pin" => "fixed" } }, original)
+        assert_equal "93", observed.first.fetch(:env).fetch("RUBYVOW_LEAN_TIMEOUT_SECONDS")
+        assert_equal 123, observed.first.fetch(:timeout)
+        assert_equal File.expand_path("input.rbv"), observed.first.fetch(:argv).last
+        envelopes = observed.map { |call| JSON.parse(call.fetch(:input)) }
+        assert_equal 2, envelopes.length
+        assert_equal original, envelopes[0].fetch("report")
+        assert_equal false, envelopes[0].fetch("require_full_k")
+        assert_equal original, envelopes[1].fetch("report")
+        assert_equal true, envelopes[1].fetch("require_full_k"), "caller policy must override an untrusted report field"
+        assert_equal({ "target" => ["A#b"], "candidate" => { "pin" => "fixed" }, "require_full_k" => false }, original)
       end
     end
   end

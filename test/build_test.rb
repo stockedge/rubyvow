@@ -3,8 +3,10 @@
 require "minitest/autorun"
 require "tmpdir"
 require "fileutils"
+require "stringio"
 require_relative "../lib/rubyvow/build"
 require_relative "../lib/rubyvow/frontend/source"
+require_relative "../lib/rubyvow/cli"
 
 class RubyVowBuildTest < Minitest::Test
   def test_marker_must_follow_shebang_and_magic_comments
@@ -79,12 +81,14 @@ class RubyVowBuildTest < Minitest::Test
     Dir.mktmpdir("rubyvow-build-ruby") do |root|
       input = File.join(root, "ordinary.rb")
       output = File.join(root, "out")
-      bytes = "# frozen_string_literal: true\r\nclass Ordinary; def self.call = __FILE__; end\r\n".b
+      bytes = "# frozen_string_literal: true\r\nclass RubyVowOrdinaryImplement; def self.implement = :ok; def self.call = implement; def self.path = __FILE__; end\r\n".b
       File.binwrite(input, bytes)
       RubyVow::Build.build(inputs: [input], output: output)
       assert_equal bytes, File.binread(File.join(output, "ordinary.rb"))
       map = JSON.parse(File.read(File.join(output, "rubyvow-map.json")))
       assert_equal "FILE_LOCATION_CHANGED", map.dig("files", 0, "diagnostics", 0, "code")
+      load File.join(output, "ordinary.rb")
+      assert_equal :ok, RubyVowOrdinaryImplement.call
     end
   end
 
@@ -125,6 +129,124 @@ class RubyVowBuildTest < Minitest::Test
       generated = File.read(File.join(output, "sample.rb"))
       assert_equal source, generated
       assert Prism.parse(generated).success?
+    end
+  end
+
+  def test_marked_executable_build_rejects_a_bare_implement_hole
+    Dir.mktmpdir("rubyvow-build-implement") do |root|
+      input = File.join(root, "sample.rbv")
+      output = File.join(root, "out")
+      File.write(input, <<~RBV)
+        # rubyvow: 1
+        class ImplementHoleSample
+          verified def self.call() -> Integer
+            ensures result == 1
+            implement
+          end
+        end
+      RBV
+
+      error = assert_raises(ArgumentError) { RubyVow::Build.build(inputs: [input], output: output) }
+      assert_match(/IMPLEMENT_HOLE/, error.message)
+      refute File.exist?(output)
+    end
+  end
+
+  def test_unmarked_ruby_and_marked_lexical_decoys_keep_their_runtime_behavior
+    Dir.mktmpdir("rubyvow-build-implement-decoys") do |root|
+      marked = File.join(root, "marked.rbv")
+      marked_output = File.join(root, "marked-out")
+      marked_source = <<~RBV
+        # rubyvow: 1
+        # implement in a comment is inert
+        class RubyVowBuildLexicalDecoySample
+          def self.implement
+            :ordinary_method
+          end
+          def self.message
+            "implement"
+          end
+          def self.call
+            self.implement
+          end
+          def self.longer_name
+            implementation
+          end
+        end
+      RBV
+      File.write(marked, marked_source)
+      RubyVow::Build.build(inputs: [marked], output: marked_output)
+      generated = File.read(File.join(marked_output, "marked.rb"))
+      assert_includes generated, '"implement"'
+      assert_includes generated, 'def self.implement'
+      load File.join(marked_output, "marked.rb")
+      assert_equal :ordinary_method, RubyVowBuildLexicalDecoySample.call
+      assert_equal "implement", RubyVowBuildLexicalDecoySample.message
+
+      unmarked = File.join(root, "unmarked.rbv")
+      unmarked_output = File.join(root, "unmarked-out")
+      unmarked_source = <<~RUBY
+        class RubyVowUnmarkedImplementSample
+          def self.implement
+            :ordinary_method
+          end
+          def self.call
+            implement
+          end
+        end
+      RUBY
+      File.write(unmarked, unmarked_source)
+      RubyVow::Build.build(inputs: [unmarked], output: unmarked_output)
+      assert_equal unmarked_source, File.read(File.join(unmarked_output, "unmarked.rb"))
+      load File.join(unmarked_output, "unmarked.rb")
+      assert_equal :ordinary_method, RubyVowUnmarkedImplementSample.call
+    end
+  end
+
+  def test_verified_build_rejects_a_marked_implement_hole_before_publication
+    Dir.mktmpdir("rubyvow-verified-build-implement", Dir.pwd) do |root|
+      source_path = File.join(root, "hole.rbv")
+      source = "# rubyvow: 1\nclass VerifiedImplementHole\n  verified def self.call() -> Integer\n    ensures result == 1\n    implement\n  end\nend\n"
+      File.binwrite(source_path, source)
+      relative = Pathname.new(source_path).relative_path_from(Pathname.new(Dir.pwd)).to_s
+      evidence_path = File.join(root, "evidence.json")
+      manifest_path = File.join(root, "manifest.json")
+      output_path = File.join(root, "verified-output")
+      File.write(evidence_path, JSON.generate({ "status" => "PROVED" }))
+      File.write(manifest_path, JSON.generate({
+        "source_manifest" => [{ "path" => relative, "digest" => Digest::SHA256.file(source_path).hexdigest }],
+        "generated_artifacts" => []
+      }))
+
+      created_closure = false
+      unless RubyVow.const_defined?(:DependencyClosure, false)
+        RubyVow.const_set(:DependencyClosure, Module.new)
+        created_closure = true
+      end
+      closure = RubyVow::DependencyClosure
+      original = closure.method(:check) if closure.respond_to?(:check)
+      closure.define_singleton_method(:check) do |report:, manifest:|
+        { "status" => "VALID", "valid" => true, "generated_artifacts" => [] }
+      end
+      prior_stdout = $stdout
+      capture = StringIO.new
+      $stdout = capture
+      exit_code = RubyVow::CLI.build_verified(verified: true, evidence: evidence_path,
+                                               manifest: manifest_path, output: output_path, format: "json")
+      $stdout = prior_stdout
+      payload = JSON.parse(capture.string)
+      assert_equal 2, exit_code
+      assert_equal "ERROR", payload.fetch("status")
+      assert_match(/IMPLEMENT_HOLE/, payload.dig("errors", 0, "message"))
+      refute File.exist?(output_path)
+    ensure
+      $stdout = prior_stdout if prior_stdout
+      if original
+        closure.define_singleton_method(:check, original)
+      elsif closure&.singleton_class&.method_defined?(:check)
+        closure.singleton_class.send(:remove_method, :check)
+      end
+      RubyVow.send(:remove_const, :DependencyClosure) if created_closure && RubyVow.const_defined?(:DependencyClosure, false)
     end
   end
 end

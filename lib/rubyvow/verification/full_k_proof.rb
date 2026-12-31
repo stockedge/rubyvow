@@ -33,6 +33,7 @@ module RubyVow
         return rejected('SOURCE_PARSE', frontend.errors.map { |item| item[:code] }.join(',')) unless frontend.errors.empty?
         methods = frontend.methods.select { |method| %w[verified total].include?(method[:mode]) }
         return rejected('TARGET_COVERAGE', 'proof producer requires at least one verified target') if methods.empty?
+        coverage_inventory = source_coverage_inventory(source)
 
         targets = methods.map { |method| method[:target] }
         return rejected('TARGET_COVERAGE', 'targets must be unique') unless targets.uniq.length == targets.length
@@ -56,17 +57,167 @@ module RubyVow
         failed = results.reject { |item| item[:status] == 'PROVED' }
         return { status: failed.any? { |item| item[:status] == 'UNKNOWN' } ? 'UNKNOWN' : 'REJECTED', complete: false, independent_checker: true,
           promotion_eligible: false, targets: targets, methods: results,
+          source_coverage_inventory: coverage_inventory.fetch(:rows), source_coverage_digest: coverage_inventory.fetch(:digest),
           proof_environment: timeout,
           errors: failed.flat_map { |item| item[:errors] } } unless failed.empty?
 
         { status: 'PROVED', complete: true, independent_checker: true,
           replay_result: 'PROVED', promotion_eligible: false, targets: targets,
+          source_coverage_inventory: coverage_inventory.fetch(:rows), source_coverage_digest: coverage_inventory.fetch(:digest),
           source_digest: Digest::SHA256.hexdigest(source_bytes), methods: results,
           proof_environment: timeout,
           proof_digest: Digest::SHA256.hexdigest(results.map { |item| item[:proof_digest] }.join("\n")),
           tcb: %w[Prism RubyVow.FullKProof.contract_encoder RubyVow.KCorrespondence RubyVow.PrismBridge Lean.kernel CRuby.parser_model], errors: [] }
       rescue StandardError => error
         rejected(error.message.start_with?('LEAN_TIMEOUT_INVALID:') ? 'LEAN_TIMEOUT_INVALID' : 'FULL_K_PROOF_FAILED', error.message)
+      end
+
+      # Source coverage is a separate AST-derived ledger. Each key binds the
+      # selected target, syntax kind, exact position/content, path predicate,
+      # callee or exit kind, and active dialect. Proof and replay consumers
+      # compare this entire ledger; producer-supplied key lists are not its
+      # authority.
+      def source_coverage_inventory(source)
+        source = source.to_s
+        parsed = Prism.parse(source)
+        raise ArgumentError, 'PRISM_PARSE_FAILED' unless parsed.value
+        dialect = source_dialect(source)
+        rows = []
+        operators = %i[+ - * / % ** == != < <= > >= <=> === =~ !~ [] []= ! ~ +@ -@ && || & | ^ << >> **]
+        add_row = lambda do |target:, kind:, node:, content:, path:, exit_kind: nil, callee: nil, node_tag: nil|
+          offset = node.location.start_offset
+          before = source.byteslice(0, offset).to_s
+          line = before.count("\n") + 1
+          column = before.bytesize - (before.rindex("\n") || -1) - 1
+          value = {
+            'target' => target, 'kind' => kind, 'dialect' => dialect,
+            'position' => { 'offset' => offset, 'line' => line, 'column' => column },
+            'content' => content.to_s, 'path' => path, 'node_tag' => node_tag,
+            'exit_kind' => exit_kind, 'callee' => callee
+          }
+          key_material = JSON.generate(value.sort.to_h)
+          value['key'] = "#{target}:#{kind}:#{offset}:#{Digest::SHA256.hexdigest(key_material)}"
+          rows << value
+        end
+        visit = lambda do |node, namespace|
+          return unless node.respond_to?(:type)
+          if node.type == :class_node
+            name = node.constant_path.location.slice
+            visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
+            return
+          end
+          if node.type == :call_node && %i[verified total].include?(node.name)
+            definition = node.arguments&.arguments&.find { |child| child.type == :def_node }
+            if definition
+              receiver = definition.receiver&.location&.slice
+              target = [namespace.empty? ? nil : namespace, receiver ? '.' : '#', definition.name].compact.join
+              lambda_node = Array(definition.body&.body).find { |child| child.is_a?(Prism::LambdaNode) }
+              statements = Array(lambda_node&.body&.body).compact
+              clause_names = %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback]
+              statements.each do |statement|
+                next unless statement.is_a?(Prism::CallNode) && statement.receiver.nil? && clause_names.include?(statement.name)
+                add_row.call(target: target, kind: 'clause', node: statement,
+                  content: statement.location.slice.strip, path: [], callee: statement.name.to_s)
+              end
+              executable = statements.reject do |statement|
+                statement.is_a?(Prism::CallNode) && statement.receiver.nil? && clause_names.include?(statement.name)
+              end
+              signature = definition.location.slice.lines.first.to_s.strip
+              add_row.call(target: target, kind: 'method', node: definition, content: signature,
+                path: [], callee: target)
+              walk_calls = lambda do |value, path|
+                return unless value.respond_to?(:type)
+                if value.is_a?(Prism::CallNode) && value.name != :raise && !operators.include?(value.name)
+                  callee = [value.receiver&.location&.slice, value.name].compact.join(value.receiver ? '.' : '')
+                  add_row.call(target: target, kind: 'callee', node: value,
+                    content: value.location.slice.strip, path: path, callee: callee)
+                end
+                value.compact_child_nodes.each { |child| walk_calls.call(child, path) } if value.respond_to?(:compact_child_nodes)
+              end
+              walk_ast = nil
+              walk_ast = lambda do |value, path|
+                return unless value.respond_to?(:type)
+                add_row.call(target: target, kind: 'node', node: value,
+                  content: value.location.slice.strip, path: path, node_tag: value.type.to_s)
+                if value.is_a?(Prism::IfNode)
+                  condition = value.predicate.location.slice.strip
+                  walk_ast.call(value.predicate, path)
+                  then_path = path + [{ 'condition' => condition, 'branch' => 'true' }]
+                  else_path = path + [{ 'condition' => condition, 'branch' => 'false' }]
+                  Array(value.statements&.body).compact.each { |child| walk_ast.call(child, then_path) }
+                  if value.subsequent.is_a?(Prism::ElseNode)
+                    walk_ast.call(value.subsequent, else_path)
+                  elsif value.subsequent
+                    walk_ast.call(value.subsequent, else_path)
+                  end
+                elsif value.is_a?(Prism::ElseNode)
+                  Array(value.statements&.body).compact.each { |child| walk_ast.call(child, path) }
+                else
+                  value.compact_child_nodes.each { |child| walk_ast.call(child, path) } if value.respond_to?(:compact_child_nodes)
+                end
+              end
+              executable.each { |statement| walk_ast.call(statement, []) }
+              process_sequence = nil
+              process_sequence = lambda do |sequence, path, fallback_node|
+                sequence = Array(sequence).compact
+                if sequence.empty?
+                  add_row.call(target: target, kind: 'exit', node: fallback_node,
+                    content: 'implicit normal exit', path: path, exit_kind: 'normal') if fallback_node
+                  next
+                end
+                first, *rest = sequence
+                if first.is_a?(Prism::ReturnNode)
+                  add_row.call(target: target, kind: 'exit', node: first,
+                    content: first.location.slice.strip, path: path, exit_kind: 'return')
+                  walk_calls.call(first, path)
+                elsif first.is_a?(Prism::CallNode) && first.receiver.nil? && first.name == :raise
+                  raised_expression = first.arguments&.arguments&.first&.location&.slice&.strip
+                  add_row.call(target: target, kind: 'exit', node: first,
+                    content: first.location.slice.strip, path: path, exit_kind: 'raise', callee: raised_expression)
+                elsif first.is_a?(Prism::IfNode)
+                  condition = first.predicate.location.slice.strip
+                  then_path = path + [{ 'condition' => condition, 'branch' => 'true' }]
+                  else_path = path + [{ 'condition' => condition, 'branch' => 'false' }]
+                  walk_calls.call(first.predicate, path)
+                  process_sequence.call(Array(first.statements&.body) + rest, then_path, first)
+                  if first.subsequent.is_a?(Prism::ElseNode)
+                    process_sequence.call(Array(first.subsequent.statements&.body) + rest, else_path, first)
+                  elsif first.subsequent.is_a?(Prism::IfNode)
+                    process_sequence.call([first.subsequent] + rest, else_path, first)
+                  else
+                    process_sequence.call(rest, else_path, first)
+                  end
+                else
+                  walk_calls.call(first, path)
+                  if rest.empty?
+                    add_row.call(target: target, kind: 'exit', node: first,
+                      content: first.location.slice.strip, path: path, exit_kind: 'normal')
+                  else
+                    process_sequence.call(rest, path, fallback_node)
+                  end
+                end
+              end
+              process_sequence.call(executable, [], executable.last)
+              return
+            end
+          end
+          node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
+        end
+        parsed.value.compact_child_nodes.each { |node| visit.call(node, '') }
+        keys = rows.map { |row| row.fetch('key') }
+        raise ArgumentError, 'SOURCE_COVERAGE_DUPLICATE' unless keys.uniq.length == keys.length
+        rows.sort_by! { |row| row.fetch('key') }
+        canonical_rows = rows.map { |row| row.sort.to_h }
+        { rows: rows, digest: Digest::SHA256.hexdigest(JSON.generate(canonical_rows)) }
+      end
+
+      def source_dialect(source)
+        lines = source.to_s.lines
+        index = 0
+        index += 1 if lines[index]&.start_with?('#!')
+        index += 1 while index < lines.length && lines[index].match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
+        match = lines[index]&.match(/\A[ \t]*# rubyvow:[ \t]*([^ \t\r\n]+)[ \t]*(?:\r?\n)?\z/)
+        match && match[1]
       end
 
       def resolve_lean_timeout(explicit, environment: ENV)

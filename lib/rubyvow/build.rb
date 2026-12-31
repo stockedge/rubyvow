@@ -181,7 +181,28 @@ module RubyVow
         first = parsed_output.errors.first
         raise ArgumentError, "erased output is not valid Ruby at #{first.location.start_line}:#{first.location.start_column}: #{first.message}"
       end
+      if (hole = implementation_hole(parsed_output.value))
+        raise ArgumentError, "IMPLEMENT_HOLE at #{hole.location.start_line}:#{hole.location.start_column}: unimplemented hole is not executable"
+      end
       [output, line_map, diagnostics]
+    end
+
+    # `implement` is executable Ruby syntax after erasure, so a syntax check
+    # alone would accidentally ship the unresolved method call. Inspect the
+    # erased AST: comments, strings, and a method named `implement` are not
+    # holes, while a bare call remains one.
+    def implementation_hole(root)
+      found = nil
+      walk = lambda do |node|
+        return if found || !node.respond_to?(:child_nodes)
+        if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :implement
+          found = node
+          return
+        end
+        node.child_nodes.compact.each { |child| walk.call(child) }
+      end
+      walk.call(root)
+      found
     end
 
     def declaration_line?(token_value, text)

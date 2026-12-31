@@ -114,7 +114,12 @@ module RubyVow
       end
 
       require_relative 'evidence_checker'
-      source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc)
+      # Candidate replay also accepts ordinary, non-promoting Core reports.
+      # Require Full K only when the report actually carries the independently
+      # replayed Full K object; PROVED release claims are gated above and must
+      # reproduce that object before reaching this point.
+      source_replay = EvidenceChecker.verify_isolated(source_paths.first.fetch('path'), doc,
+        require_full_k: !full_k.nil?)
       return candidate_rejected('INDEPENDENT_SOURCE_REPLAY_FAILED', Array(source_replay[:errors]).join(', ')) unless source_replay[:valid]
       translation_replay = replay_translation(source_paths.first.fetch('path'), doc, verify_bridge: true, full_k_result: full_k)
       return translation_replay if translation_replay && translation_replay[:status] != 'VALID'

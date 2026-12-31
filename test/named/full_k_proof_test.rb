@@ -4,6 +4,8 @@ require 'minitest/autorun'
 require 'tmpdir'
 require 'fileutils'
 require_relative '../../lib/rubyvow/verification/full_k_proof'
+require_relative '../../lib/rubyvow/evidence_checker'
+require_relative '../../lib/rubyvow/consumers'
 
 class FullKProofTest < Minitest::Test
   SOURCE = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
@@ -349,6 +351,126 @@ class FullKProofTest < Minitest::Test
     assert_empty parsed.errors
     assert_equal 'MIXED_EXIT_NONVACUOUS_NOT_ESTABLISHED',
       RubyVow::Verification::FullKProof.validate_mixed_exception_method(parsed.methods.fetch(0))
+  end
+
+  def test_source_coverage_inventory_binds_dialect_clauses_paths_exits_and_callees
+    source = <<~RBV
+      # rubyvow: 1.2
+      class Coverage
+        verified def self.run(value: Integer) -> Integer
+          pure
+          requires value >= 0
+          ensures result == value
+          if value == 0
+            raise ArgumentError
+          else
+            return self.identity(value)
+          end
+        end
+      end
+    RBV
+    produced = RubyVow::Verification::FullKProof.source_coverage_inventory(source)
+    independently_derived = RubyVow::EvidenceChecker.expected_coverage_inventory(source)
+    assert_equal independently_derived.fetch('rows'), produced.fetch(:rows)
+    assert_equal independently_derived.fetch('digest'), produced.fetch(:digest)
+    rows = produced.fetch(:rows)
+    assert rows.any? { |row| row['kind'] == 'clause' && row['content'].start_with?('ensures') && row['dialect'] == '1.2' }
+    raise_row = rows.find { |row| row['exit_kind'] == 'raise' }
+    return_row = rows.find { |row| row['exit_kind'] == 'return' }
+    assert_equal [{ 'condition' => 'value == 0', 'branch' => 'true' }], raise_row.fetch('path')
+    assert_equal 'ArgumentError', raise_row.fetch('callee')
+    assert_equal [{ 'condition' => 'value == 0', 'branch' => 'false' }], return_row.fetch('path')
+    assert rows.any? { |row| row['kind'] == 'callee' && row['callee'] == 'self.identity' }
+
+    accepted = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, rows, produced.fetch(:digest))
+    assert_equal true, accepted.fetch(:valid)
+    missing = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, rows.drop(1), produced.fetch(:digest))
+    assert_includes missing.fetch(:errors), 'SOURCE_COVERAGE_MISSING_KEYS'
+    extra = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, rows + [rows.first], produced.fetch(:digest))
+    assert_includes extra.fetch(:errors), 'SOURCE_COVERAGE_DUPLICATE'
+    changed = Marshal.load(Marshal.dump(rows))
+    changed.first['content'] = changed.first.fetch('content') + ' tampered'
+    tampered = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, changed, produced.fetch(:digest))
+    assert_includes tampered.fetch(:errors), 'SOURCE_COVERAGE_INVENTORY_MISMATCH'
+  end
+
+  def test_evidence_checker_replays_full_k_only_when_the_caller_requires_release_proof
+    source = <<~RBV
+      # rubyvow: 2.0
+      class CoverageGate
+        verified def self.value() -> Integer
+          pure
+          1
+        end
+      end
+    RBV
+    Dir.mktmpdir('rubyvow-coverage-gate-') do |directory|
+      path = File.join(directory, 'policy.rbv')
+      File.binwrite(path, source)
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      base = {
+        'schema' => 3, 'target' => ['CoverageGate.value'],
+        'policy_digest' => expected.fetch(:digest), 'obligations' => [],
+        'expected_keys' => [], 'checked_keys' => []
+      }
+
+      # Runtime/IR coverage checking does not infer release assurance from the
+      # syntax dialect. A trusted release caller must request Full K explicitly.
+      ordinary = RubyVow::EvidenceChecker.verify(path, base)
+      assert ordinary.fetch(:valid), ordinary.fetch(:errors).inspect
+      consumer_report = base.merge(
+        'status' => 'UNKNOWN', 'run_id' => 'a' * 24,
+        'input_manifest' => [{ 'path' => File.expand_path(path), 'digest' => expected.fetch(:digest) }],
+        'checker_digest' => RubyVow::Core.checker_digest,
+        'environment_digest' => RubyVow::Core.environment_digest,
+        'goal_digest' => 'b' * 64, 'proof_ref' => [],
+        'complete' => false, 'independent_checker' => false
+      )
+      consumer = RubyVow::Consumers.verify_source_report(path, consumer_report)
+      assert consumer.fetch('valid'), consumer.fetch('errors').inspect
+      assert_equal 'UNKNOWN', consumer.dig('report', 'status')
+      missing = RubyVow::EvidenceChecker.verify(path, base, require_full_k: true)
+      assert_includes missing.fetch(:errors), 'FULL_K_PROOF_REQUIRED'
+      isolated_missing = RubyVow::EvidenceChecker.verify_isolated(path, base,
+        timeout_seconds: 10, require_full_k: true)
+      assert_includes isolated_missing.fetch(:errors), 'FULL_K_PROOF_REQUIRED'
+
+      inventory = expected.fetch(:coverage_inventory)
+      covered = Marshal.load(Marshal.dump(base)).merge(
+        'full_k_proof' => {
+          'source_coverage_inventory' => inventory.fetch('rows'),
+          'source_coverage_digest' => inventory.fetch('digest')
+        }
+      )
+      replayed = RubyVow::EvidenceChecker.verify(path, covered, require_full_k: true)
+      assert replayed.fetch(:valid), replayed.fetch(:errors).inspect
+      isolated = RubyVow::EvidenceChecker.verify_isolated(path, covered, timeout_seconds: 10, require_full_k: true)
+      assert isolated.fetch(:valid), isolated.fetch(:errors).inspect
+
+      dropped = Marshal.load(Marshal.dump(covered))
+      dropped['full_k_proof'].delete('source_coverage_inventory')
+      rejected = RubyVow::EvidenceChecker.verify(path, dropped, require_full_k: true)
+      assert_includes rejected.fetch(:errors), 'SOURCE_COVERAGE_INVENTORY_MISSING'
+      isolated_rejected = RubyVow::EvidenceChecker.verify_isolated(path, dropped,
+        timeout_seconds: 10, require_full_k: true)
+      assert_includes isolated_rejected.fetch(:errors), 'SOURCE_COVERAGE_INVENTORY_MISSING'
+
+      [source, source.sub('# rubyvow: 2.0', '# rubyvow: 1.2')].each_with_index do |release_source, index|
+        release_path = File.join(directory, "release-#{index}.rbv")
+        File.binwrite(release_path, release_source)
+        release_expected = RubyVow::EvidenceChecker.expected_from_source(release_path)
+        release_inventory = release_expected.fetch(:coverage_inventory)
+        release_report = base.merge(
+          'policy_digest' => release_expected.fetch(:digest),
+          'full_k_proof' => {
+            'source_coverage_inventory' => release_inventory.fetch('rows'),
+            'source_coverage_digest' => release_inventory.fetch('digest')
+          }
+        )
+        assert RubyVow::EvidenceChecker.verify(release_path, release_report,
+          require_full_k: true).fetch(:valid)
+      end
+    end
   end
 
   def test_proves_mixed_normal_and_declared_exception_outcomes_from_source_guard
