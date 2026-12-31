@@ -12,8 +12,13 @@ class T28ScalarStateTest < Minitest::Test
   def test_withdraw_proves_invariant_and_normal_exit_contract
     result = RubyVow::Verification::StateChecker.new.check(withdraw_source)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
-    assert_equal 3, result[:obligations].length
+    assert_operator result[:obligations].length, :>=, 4
     assert result[:obligations].all? { |obligation| obligation[:evidence][:lean_valid] && obligation[:status] == 'CONDITIONAL' }
+    assert_includes result[:state_boundaries].map { |boundary| boundary[:kind] }, 'initialization'
+    assert_includes result[:state_boundaries].map { |boundary| boundary[:kind] }, 'public_entry'
+    assert_includes result[:state_boundaries].map { |boundary| boundary[:kind] }, 'normal_exit'
+    assert_equal 'entry_scalar_value_copy', result.dig(:state_snapshot, :kind)
+    assert_equal true, result.dig(:state_snapshot, :alias_free)
   end
 
   def test_core_check_uses_the_verified_class_source_path
@@ -36,7 +41,7 @@ class T28ScalarStateTest < Minitest::Test
       end
       end
     RBV
-    assert_equal 2, source.lines.map(&:strip).count { |line| line.match?(/\Averified def\s+/) }, source
+    assert_equal 3, source.lines.map(&:strip).count { |line| line.match?(/\Averified def\s+/) }, source
     Dir.mktmpdir('rubyvow-t28-mixed') do |dir|
       path = File.join(dir, 'account.rbv')
       File.write(path, source)
@@ -51,13 +56,15 @@ class T28ScalarStateTest < Minitest::Test
     result = RubyVow::Verification::StateChecker.new.check(exception_source)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert_equal 'CONDITIONAL', result[:obligations].first[:status]
+    assert_includes result[:state_boundaries].map { |boundary| boundary[:kind] }, 'exception_exit'
+    assert_includes result[:obligations].flat_map { |obligation| obligation[:state_boundaries] }, 'exception_exit'
   end
 
   def test_write_after_raise_and_extra_field_write_are_rejected
     after_raise = exception_source.sub('raise InsufficientFunds', "@balance = @balance - amount\n          raise InsufficientFunds")
     result = RubyVow::Verification::StateChecker.new.check(after_raise)
     assert_equal 'REFUTED', result[:status]
-    assert_includes result[:obligations].first[:reason_codes], 'STATE_CHANGED_BEFORE_RAISE'
+    assert result[:obligations].any? { |obligation| obligation[:reason_codes]&.include?('STATE_CHANGED_BEFORE_RAISE') }
 
     extra_write = withdraw_source.sub('@balance = @balance - amount', "@balance = @balance - amount\n          @reserve = 0")
     result = RubyVow::Verification::StateChecker.new.check(extra_write)
@@ -77,7 +84,7 @@ class T28ScalarStateTest < Minitest::Test
     wrong_sign = withdraw_source.sub('@balance - amount', '@balance + amount')
     result = RubyVow::Verification::StateChecker.new.check(wrong_sign)
     assert_equal 'REFUTED', result[:status], result.inspect
-    refute_nil result[:obligations].first[:counterexample]
+    assert result[:obligations].any? { |obligation| !obligation[:counterexample].nil? }
 
     no_post = withdraw_source.lines.reject { |line| line.strip.start_with?('ensures ') }.join
     result = RubyVow::Verification::StateChecker.new.check(no_post)
@@ -87,7 +94,7 @@ class T28ScalarStateTest < Minitest::Test
     product = withdraw_source.sub('@balance - amount', '@balance * 2')
     result = RubyVow::Verification::StateChecker.new.check(product)
     assert_equal 'REFUTED', result[:status], result.inspect
-    refute_nil result[:obligations].first[:counterexample]
+    assert result[:obligations].any? { |obligation| !obligation[:counterexample].nil? }
   end
 
   def test_state_rhs_substitution_preserves_multiplication_precedence
@@ -110,7 +117,14 @@ class T28ScalarStateTest < Minitest::Test
     mutation = withdraw_source.sub('@balance = @balance - amount', '@balance = @balance - amount - 1')
     result = RubyVow::Verification::StateChecker.new.check(mutation)
     assert_equal 'REFUTED', result[:status]
-    refute_nil result[:obligations].first[:counterexample]
+    assert result[:obligations].any? { |obligation| !obligation[:counterexample].nil? }
+  end
+
+  def test_initializer_that_can_create_an_invalid_state_is_refuted
+    invalid = withdraw_source.sub('requires balance >= 0', 'requires balance >= -10')
+    result = RubyVow::Verification::StateChecker.new.check(invalid)
+    assert_equal 'REFUTED', result[:status], result.inspect
+    assert result[:obligations].any? { |obligation| obligation[:target] == 'initialize' || obligation[:id].to_s.start_with?('initialize:') }
   end
 
   private
@@ -122,6 +136,14 @@ class T28ScalarStateTest < Minitest::Test
         @balance: Integer
         @reserve: Integer
         invariant @balance >= 0
+        verified def initialize(balance: Integer, reserve: Integer) -> Integer
+          requires balance >= 0
+          modifies @balance, @reserve
+          ensures result == balance
+          @balance = balance
+          @reserve = reserve
+          @balance
+        end
         verified def withdraw(amount: Integer) -> Integer
           requires amount > 0 && amount <= @balance
           modifies @balance
@@ -140,6 +162,13 @@ class T28ScalarStateTest < Minitest::Test
       verified class Account
         @balance: Integer
         invariant @balance >= 0
+        verified def initialize(balance: Integer) -> Integer
+          requires balance >= 0
+          modifies @balance
+          ensures result == balance
+          @balance = balance
+          @balance
+        end
         verified def reject(amount: Integer) -> Integer
           requires amount > @balance
           modifies @balance

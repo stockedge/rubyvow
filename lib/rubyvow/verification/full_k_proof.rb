@@ -212,7 +212,7 @@ module RubyVow
                   (%i[pure requires ensures decreases fails no_raise].include?(statement.name) || statement.name == :ensures_on)
               end
               return :invalid unless executable.length == 1
-              body = executable.first.location.slice.strip
+              body = executable.first.location.slice.lines.map(&:strip).join("\n").strip
               return :duplicate if inventory.key?(target)
               inventory[target] = {
                 clauses: clauses, singleton: !receiver.nil?, params: params,
@@ -301,7 +301,9 @@ module RubyVow
                   end
         return method_result(method, 'NOT_PROVED', nil, ['NONVACUOUS_DOMAIN_NOT_ESTABLISHED']) unless witness
 
-        proof = if method[:clauses].any? { |item| item[:kind] == 'fails' }
+        proof = if method[:clauses].any? { |item| item[:kind] == 'fails' } && method[:clauses].any? { |item| item[:kind] == 'ensures' }
+                  emit_mixed_exception_proof(method, source_tree, ir_tree)
+                elsif method[:clauses].any? { |item| item[:kind] == 'fails' }
                   emit_exception_proof(method, source_tree, ir_tree)
                 elsif method[:return_type] == 'Bool'
                   if method[:params].all? { |item| item[:type] == 'Bool' }
@@ -329,7 +331,10 @@ module RubyVow
 
       def validate_method(method)
         return 'STATIC_METHOD_REQUIRED' unless method[:class_name] && method[:singleton]
-        return validate_exception_method(method) if method[:clauses].any? { |item| %w[fails ensures_on].include?(item[:kind]) }
+        if method[:clauses].any? { |item| %w[fails ensures_on].include?(item[:kind]) }
+          return validate_mixed_exception_method(method) if method[:clauses].any? { |item| item[:kind] == 'ensures' }
+          return validate_exception_method(method)
+        end
         if method[:return_type] == 'Bool'
           return validate_boolean_method(method) if method[:params].all? { |item| item[:type] == 'Bool' }
           return validate_record_boolean_method(method)
@@ -391,6 +396,80 @@ module RubyVow
         nil
       rescue IR::ParseError
         'UNSUPPORTED_EXPRESSION'
+      end
+
+      def validate_mixed_exception_method(method)
+        return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
+        return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
+        return 'INTEGER_PARAMETER_REQUIRED' if method[:params].empty?
+        return 'PRECONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'requires' }
+        return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
+        return 'FAILS_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'fails' }
+        return 'EXCEPTION_POST_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures_on' }
+        return 'UNSUPPORTED_CLAUSE' unless (method[:clauses].map { |item| item[:kind] } - %w[pure requires ensures fails ensures_on]).empty?
+
+        branch = direct_mixed_exit_branch(method[:body])
+        return 'MIXED_EXIT_BRANCH_REQUIRED' unless branch
+        failures = method[:clauses].select { |item| item[:kind] == 'fails' }.flat_map { |item| item[:text].split(',').map(&:strip) }
+        posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }
+        return 'EXCEPTION_OUTCOME_SET_MISMATCH' unless failures == [branch[:exception]] && posts.map { |item| item[:exception].to_s } == failures
+        builtin = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        declared = method[:exceptions].keys.map(&:to_s)
+        return 'UNDECLARED_EXCEPTION' unless failures.all? { |name| builtin.include?(name) || declared.include?(name) }
+
+        names = method[:params].map { |item| item[:name] }
+        environment = names.to_h { |name| [name, :integer] }
+        condition = IR::Expression.new(branch[:condition])
+        return 'BRANCH_FREE_VARIABLE' unless (variables(condition.tree) - names).empty?
+        return 'BRANCH_CONDITION_REQUIRED' unless condition.inferred_type(condition.tree, environment) == :boolean
+        returned = IR::Expression.new(branch[:return_expression])
+        return 'RETURN_FREE_VARIABLE' unless (variables(returned.tree) - names).empty?
+        return 'INTEGER_BODY_REQUIRED' unless returned.inferred_type(returned.tree, environment) == :integer
+
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        exception_guard = branch[:raise_when_true] ? branch[:condition] : "!(#{branch[:condition]})"
+        normal_guard = branch[:raise_when_true] ? "!(#{branch[:condition]})" : branch[:condition]
+        return 'MIXED_EXIT_NONVACUOUS_NOT_ESTABLISHED' unless
+          find_witness(method[:params], requires + [exception_guard]) && find_witness(method[:params], requires + [normal_guard])
+
+        method[:clauses].select { |item| %w[requires ensures ensures_on].include?(item[:kind]) }.each do |clause|
+          expression = IR::Expression.new(clause[:text])
+          allowed = names + (clause[:kind] == 'ensures' ? ['result'] : [])
+          return 'CONTRACT_FREE_VARIABLE' unless (variables(expression.tree) - allowed).empty?
+          typed_environment = environment.dup
+          typed_environment['result'] = :integer if clause[:kind] == 'ensures'
+          return 'CONTRACT_TYPE_UNSUPPORTED' unless expression.inferred_type(expression.tree, typed_environment) == :boolean
+        end
+        nil
+      rescue IR::ParseError
+        'UNSUPPORTED_EXPRESSION'
+      end
+
+      def direct_mixed_exit_branch(body)
+        parsed = Prism.parse(body.to_s)
+        return nil unless parsed.success?
+        statements = Array(parsed.value.statements&.body)
+        return nil unless statements.length == 1 && statements.first.is_a?(Prism::IfNode)
+        branch = statements.first
+        return nil unless branch.subsequent.is_a?(Prism::ElseNode)
+        yes = Array(branch.statements&.body)
+        no = Array(branch.subsequent.statements&.body)
+        return nil unless yes.length == 1 && no.length == 1
+        exits = [yes.first, no.first]
+        raise_node = exits.find do |node|
+          node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :raise &&
+            Array(node.arguments&.arguments).length == 1 && node.arguments.arguments.first.is_a?(Prism::ConstantReadNode)
+        end
+        return_node = exits.find do |node|
+          node.is_a?(Prism::ReturnNode) && Array(node.arguments&.arguments).length == 1
+        end
+        return nil unless raise_node && return_node && exits.uniq.length == 2
+        {
+          condition: branch.predicate.location.slice.strip,
+          exception: raise_node.arguments.arguments.first.name.to_s,
+          return_expression: return_node.arguments.arguments.first.location.slice.strip,
+          raise_when_true: yes.first.equal?(raise_node)
+        }
       end
 
       def direct_raise_name(body)
@@ -833,11 +912,131 @@ module RubyVow
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.join(', ')}, rfl⟩
               · change #{witness_pre}
-                omega
+                first | trivial | omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
           theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem full_proof : fullKCovers policy certificate ∧
+              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
+              (∀ environment, policy.admitted environment → contract.pre environment →
+                observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+        LEAN
+        [semantics, generated].join("\n")
+      end
+
+      def emit_mixed_exception_proof(method, source_tree, ir_tree)
+        root = File.expand_path('../../..', __dir__)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        params = method[:params].map { |item| item[:name] }
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
+        posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }
+        pre_prop = requires.map { |text| "(#{lean_contract(text, params)})" }.join(' ∧ ')
+        pre_prop = 'True' if pre_prop.empty?
+        normal_prop = ensures.map { |text| "(#{lean_contract(text, params, result_name: 'result')})" }.join(' ∧ ')
+        exception_prop = posts.map do |clause|
+          "(exception = #{lean_string(clause[:exception])} ∧ (#{lean_contract(clause[:text], params)}))"
+        end.join(' ∨ ')
+        branch = direct_mixed_exit_branch(method[:body])
+        raise ArgumentError, 'MIXED_EXIT_BRANCH_REQUIRED' unless branch
+        exception_guard = branch[:raise_when_true] ? branch[:condition] : "!(#{branch[:condition]})"
+        normal_guard = branch[:raise_when_true] ? "!(#{branch[:condition]})" : branch[:condition]
+        exception_witness = find_witness(method[:params], requires + [exception_guard])
+        normal_witness = find_witness(method[:params], requires + [normal_guard])
+        raise ArgumentError, 'MIXED_EXIT_NONVACUOUS_NOT_ESTABLISHED' unless exception_witness && normal_witness
+        env_bindings = params.map { |name| "(#{lean_string(name)}, .integer #{name})" }.join(', ')
+        existential = params.map { |name| "(#{name} : Int)" }.join(' ')
+        witness = find_witness(method[:params], requires)
+        raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
+        normal_result = IR::Expression.new(branch[:return_expression]).evaluate(params.zip(normal_witness).to_h)
+        raise ArgumentError, 'INTEGER_BODY_REQUIRED' unless normal_result.is_a?(Integer)
+        witness_pre = requires.map do |text|
+          rendered = text.dup
+          params.zip(witness).sort_by { |name, _value| -name.length }.each do |name, value|
+            rendered.gsub!(/\b#{Regexp.escape(name)}\b/, value.to_s)
+          end
+          "(#{IR::Expression.new(rendered).lean})"
+        end.join(' ∧ ')
+        witness_pre = 'True' if witness_pre.empty?
+        witness_bindings = params.zip(witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
+        normal_bindings = params.zip(normal_witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
+        exception_bindings = params.zip(exception_witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
+        normal_quantified = params.zip(normal_witness).map { |name, _value| name }.join(', ')
+        exception_quantified = params.zip(exception_witness).map { |name, _value| name }.join(', ')
+        normal_holds = requires.map do |text|
+          rendered = text.dup
+          params.zip(normal_witness).sort_by { |name, _value| -name.length }.each do |name, value|
+            rendered.gsub!(/\b#{Regexp.escape(name)}\b/, value.to_s)
+          end
+          "(#{IR::Expression.new(rendered).lean})"
+        end.join(' ∧ ')
+        exception_holds = requires.map do |text|
+          rendered = text.dup
+          params.zip(exception_witness).sort_by { |name, _value| -name.length }.each do |name, value|
+            rendered.gsub!(/\b#{Regexp.escape(name)}\b/, value.to_s)
+          end
+          "(#{IR::Expression.new(rendered).lean})"
+        end.join(' ∧ ')
+        normal_holds = 'True' if normal_holds.empty?
+        exception_holds = 'True' if exception_holds.empty?
+        source_term = PrismBridge.lean_k_control(source_tree)
+        output_term = PrismBridge.lean_ir_control(ir_tree)
+        generated = <<~LEAN
+          set_option autoImplicit false
+          open RubyVow RubyVow.Soundness
+          def sourceTerm : KExpr := #{source_term}
+          def outputTerm : IRExpr := #{output_term}
+          def functions : StaticCall := fun _ _ => .invalid
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{env_bindings}]
+          def precondition (environment : Environment) : Prop := #{pre_prop}
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
+            match outcome with
+            | .normal (.integer result) => #{normal_prop}
+            | .raised exception => #{exception_prop}
+            | _ => False
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
+          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def normalWitnessEnvironment : Environment := [#{normal_bindings}]
+          def exceptionWitnessEnvironment : Environment := [#{exception_bindings}]
+          def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
+            targetKeys := [#{lean_string(method[:target])}]
+            contractAllowed := by
+              intro environment hadmitted hpre outcome observed
+              rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
+              subst environment
+              simp [observationsIR] at observed
+              subst outcome
+              simp [contract, contractAllowed, precondition, intAt, lookup, evalIR, outputTerm] at hpre ⊢
+              omega
+            nonVacuous := by
+              refine ⟨[#{witness_bindings}], ?_, ?_⟩
+              · exact ⟨#{witness.join(', ')}, rfl⟩
+              · change #{witness_pre}
+                first | trivial | omega
+            totality := by
+              intro environment _ _
+              exact ⟨evalIR functions environment outputTerm, rfl⟩
+          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem normal_exit_nonvacuous : isAdmitted normalWitnessEnvironment ∧
+              precondition normalWitnessEnvironment ∧
+              evalIR functions normalWitnessEnvironment outputTerm = .normal (.integer (#{normal_result})) := by
+            refine ⟨?_, ?_, ?_⟩
+            · exact ⟨#{normal_quantified}, rfl⟩
+            · change #{normal_holds}
+              first | trivial | omega
+            · simp [evalIR, outputTerm, intAt, lookup]
+          theorem exception_exit_nonvacuous : isAdmitted exceptionWitnessEnvironment ∧
+              precondition exceptionWitnessEnvironment ∧
+              evalIR functions exceptionWitnessEnvironment outputTerm = .raised #{lean_string(branch[:exception])} := by
+            refine ⟨?_, ?_, ?_⟩
+            · exact ⟨#{exception_quantified}, rfl⟩
+            · change #{exception_holds}
+              first | trivial | omega
+            · simp [evalIR, outputTerm, intAt, lookup]
           theorem full_proof : fullKCovers policy certificate ∧
               (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
               (∀ environment, policy.admitted environment → contract.pre environment →

@@ -306,6 +306,91 @@ class FullKProofTest < Minitest::Test
     assert_nil method[:proof_digest]
   end
 
+  def test_mixed_normal_and_exception_contract_binds_both_real_branch_exits
+    source = mixed_exception_source
+    parsed = RubyVow::Frontend::Source.new('mixed-exit.rbv', source).parse
+    assert_empty parsed.errors
+    method = parsed.methods.fetch(0)
+    assert_nil RubyVow::Verification::FullKProof.validate_mixed_exception_method(method)
+    inventory = RubyVow::Verification::FullKProof.prism_contract_inventory(source).fetch('MixedOutcome.increment')
+    assert_equal method[:body], inventory.fetch(:body)
+    assert_equal [['requires', 'true'], ['ensures', 'result == value + 1'], ['fails', 'RejectionError'],
+      ['ensures_on', 'RejectionError', 'value < 0']], inventory.fetch(:clauses)
+    branch = RubyVow::Verification::FullKProof.direct_mixed_exit_branch(method[:body])
+    assert_equal 'value < 0', branch.fetch(:condition)
+    assert_equal 'RejectionError', branch.fetch(:exception)
+    assert_equal 'value + 1', branch.fetch(:return_expression)
+    assert_equal true, branch.fetch(:raise_when_true)
+    assert_equal [-8], RubyVow::Verification::FullKProof.find_witness(method[:params], ['value < 0'])
+    assert_equal [0], RubyVow::Verification::FullKProof.find_witness(method[:params], ['!(value < 0)'])
+
+    source_tree = [:ite, [:binary, '<', [:var, 'value'], [:int, 0]],
+      [:expr, [:raise, 'RejectionError']], [:expr, [:binary, '+', [:var, 'value'], [:int, 1]]]]
+    ir_tree = [:ite, [:binary, '<', [:variable, 'value'], [:integer, 0]],
+      [:expr, [:raise, 'RejectionError']], [:expr, [:binary, '+', [:variable, 'value'], [:integer, 1]]]]
+    proof = RubyVow::Verification::FullKProof.emit_mixed_exception_proof(method, source_tree, ir_tree)
+    assert_includes proof, 'normal_exit_nonvacuous'
+    assert_includes proof, 'exception_exit_nonvacuous'
+    assert_includes proof, '.raised "RejectionError"'
+  end
+
+  def test_mixed_exit_contract_rejects_extra_statement_after_exhaustive_branch
+    parsed = RubyVow::Frontend::Source.new('mixed-exit.rbv', mixed_exception_source).parse
+    assert_empty parsed.errors
+    method = Marshal.load(Marshal.dump(parsed.methods.fetch(0)))
+    method[:body] = "#{method[:body]}\n0"
+    assert_equal 'MIXED_EXIT_BRANCH_REQUIRED',
+      RubyVow::Verification::FullKProof.validate_mixed_exception_method(method)
+  end
+
+  def test_mixed_exit_contract_requires_a_witness_for_each_exit
+    source = mixed_exception_source.sub('requires true', 'requires value >= 0')
+    parsed = RubyVow::Frontend::Source.new('mixed-unreachable-exception.rbv', source).parse
+    assert_empty parsed.errors
+    assert_equal 'MIXED_EXIT_NONVACUOUS_NOT_ESTABLISHED',
+      RubyVow::Verification::FullKProof.validate_mixed_exception_method(parsed.methods.fetch(0))
+  end
+
+  def test_proves_mixed_normal_and_declared_exception_outcomes_from_source_guard
+    proof = prove_changed_source(mixed_exception_source)
+
+    assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'PROVED', method[:status]
+    assert_equal 'KERNEL_CHECKED', method[:bridge_status]
+    assert_match(/\A[0-9a-f]{64}\z/, method[:bridge_digest])
+    assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
+    assert_includes method[:proof], 'normal_exit_nonvacuous'
+    assert_includes method[:proof], 'exception_exit_nonvacuous'
+    assert_equal false, proof[:promotion_eligible]
+  end
+
+  def test_rejects_mixed_normal_postcondition_not_implied_by_return_branch
+    source = mixed_exception_source.sub('ensures result == value + 1', 'ensures result == value + 2')
+    proof = prove_changed_source(source)
+
+    assert_equal 'REJECTED', proof[:status]
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'NOT_PROVED', method[:status]
+    assert_equal 'KERNEL_CHECKED', method[:bridge_status]
+    assert_match(/\A[0-9a-f]{64}\z/, method[:bridge_digest])
+    assert_includes method[:errors], 'LEAN_KERNEL_REJECTED'
+    assert_nil method[:proof_digest]
+  end
+
+  def test_rejects_mixed_exception_postcondition_not_implied_by_raise_guard
+    source = mixed_exception_source.sub('ensures_on RejectionError, value < 0', 'ensures_on RejectionError, value >= 0')
+    proof = prove_changed_source(source)
+
+    assert_equal 'REJECTED', proof[:status]
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'NOT_PROVED', method[:status]
+    assert_equal 'KERNEL_CHECKED', method[:bridge_status]
+    assert_match(/\A[0-9a-f]{64}\z/, method[:bridge_digest])
+    assert_includes method[:errors], 'LEAN_KERNEL_REJECTED'
+    assert_nil method[:proof_digest]
+  end
+
   def test_rejects_a_changed_postcondition_that_is_not_implied
     original = File.read(SOURCE, encoding: 'UTF-8')
     changed = original.sub('ensures result >= 0', 'ensures result >= 1')
@@ -408,5 +493,26 @@ class FullKProofTest < Minitest::Test
       File.write(path, source, mode: 'wb')
       RubyVow::Verification::FullKProof.prove(path)
     end
+  end
+
+  def mixed_exception_source
+    <<~RBV
+      # rubyvow: 1
+      exception RejectionError
+      class MixedOutcome
+        verified def self.increment(value: Integer) -> Integer
+          pure
+          requires true
+          ensures result == value + 1
+          fails RejectionError
+          ensures_on RejectionError, value < 0
+          if value < 0
+            raise RejectionError
+          else
+            return value + 1
+          end
+        end
+      end
+    RBV
   end
 end

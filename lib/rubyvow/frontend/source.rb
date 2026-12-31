@@ -537,11 +537,24 @@ module RubyVow
         end
         clauses = []
         body = []
+        body_control_depth = 0
         i = start + 1
         while i < lines.length
           text = lines[i].strip
           if text == 'end'
-            break
+            if body_control_depth.positive?
+              body.last[:text] << "\nend"
+              body_control_depth -= 1
+            else
+              break
+            end
+          elsif body_control_depth.positive?
+            body_control_depth += 1 if text.match?(/\Aif\b/)
+            body.last[:text] << "\n#{text}"
+          elsif text.match?(/\Aif\b/)
+            raw_body_line = lines[i]
+            body << { text: text, line: i + 1, column: raw_body_line.bytesize - raw_body_line.lstrip.bytesize }
+            body_control_depth = 1
           elsif (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases|fails)\s+(.+)\z/))
             clauses << { kind: c[1], text: c[2], line: i + 1 }
           elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
