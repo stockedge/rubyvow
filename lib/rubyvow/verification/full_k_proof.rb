@@ -38,10 +38,14 @@ module RubyVow
         return rejected('TARGET_COVERAGE', 'targets must be unique') unless targets.uniq.length == targets.length
         expected_inventory = methods.to_h do |method|
           [method[:target], {
-            clauses: method[:clauses].reject { |item| item[:kind] == 'pure' }.map { |item| [item[:kind], item[:text]] },
+            clauses: method[:clauses].reject { |item| item[:kind] == 'pure' }.map do |item|
+              item[:kind] == 'ensures_on' ? [item[:kind], item[:exception], item[:text]] : [item[:kind], item[:text]]
+            end,
             singleton: method[:singleton],
             params: method[:params].map { |item| [item[:name], item[:type]] },
-            return_type: method[:return_type], body: method[:body].strip
+            return_type: method[:return_type], body: method[:body].strip,
+            declared_exceptions: method[:exceptions].keys.map(&:to_s).sort,
+            records: method[:records].to_h { |name, fields| [name.to_s, fields.map { |field| [field[:name].to_s, field[:type].to_s] }] }.sort.to_h
           }]
         end
         return rejected('PRISM_SPEC_MISMATCH', 'raw Prism target, receiver, signature, clauses, or body differs from the frontend-derived proof input') unless
@@ -144,6 +148,24 @@ module RubyVow
       def prism_contract_inventory(source)
         parsed = Prism.parse(source)
         raise ArgumentError, 'PRISM_PARSE_FAILED' unless parsed.value
+        declared_exceptions = Array(parsed.value.statements&.body).filter_map do |statement|
+          next unless statement.is_a?(Prism::CallNode) && statement.receiver.nil? && statement.name == :exception
+          exception = statement.arguments&.arguments&.first
+          exception&.location&.slice
+        end.sort
+        record_declarations = Array(parsed.value.statements&.body).filter_map do |statement|
+          next unless statement.is_a?(Prism::CallNode) && statement.receiver.nil? && statement.name == :record
+          record = statement.arguments&.arguments&.first
+          next unless record.is_a?(Prism::CallNode) && record.receiver.nil? && record.arguments
+          fields = Array(record.arguments.arguments).flat_map do |argument|
+            next [] unless argument.is_a?(Prism::KeywordHashNode)
+            argument.elements.map do |association|
+              next unless association.is_a?(Prism::AssocNode) && association.key.is_a?(Prism::SymbolNode)
+              [association.key.location.slice.delete_suffix(':').to_s, association.value.location.slice.to_s]
+            end.compact
+          end
+          [record.name.to_s, fields]
+        end.sort.to_h
         inventory = {}
         visit = lambda do |node, namespace|
           return unless node.respond_to?(:type)
@@ -162,8 +184,14 @@ module RubyVow
               clauses = []
               walk = lambda do |child|
                 return unless child.respond_to?(:type)
-                if child.type == :call_node && %i[requires ensures].include?(child.name)
-                  clauses << [child.name.to_s, child.arguments.location.slice.strip]
+                if child.type == :call_node && %i[requires ensures fails].include?(child.name)
+                  values = Array(child.arguments&.arguments).map { |argument| argument.location.slice.strip }
+                  clauses << [child.name.to_s, values.join(', ')]
+                elsif child.type == :call_node && child.name == :ensures_on
+                  values = Array(child.arguments&.arguments).map { |argument| argument.location.slice.strip }
+                  clauses << ['ensures_on', values.fetch(0), values.fetch(1)]
+                elsif child.type == :call_node && child.name == :no_raise
+                  clauses << ['no_raise', '']
                 else
                   child.compact_child_nodes.each { |nested| walk.call(nested) } if child.respond_to?(:compact_child_nodes)
                 end
@@ -188,6 +216,8 @@ module RubyVow
               return :duplicate if inventory.key?(target)
               inventory[target] = {
                 clauses: clauses, singleton: !receiver.nil?, params: params,
+                declared_exceptions: declared_exceptions,
+                records: record_declarations,
                 return_type: return_type.first, body: body
               }
               return
@@ -232,6 +262,10 @@ module RubyVow
         source_tree = translation.fetch(:source_k_tree)
         ir_tree = translation.fetch(:reparsed_ir_tree)
         emitted = translation.fetch(:emitted_ruby)
+        if method[:return_type] == 'Bool' && method[:params].any? { |item| item[:type] != 'Bool' } &&
+           translation[:source_k_type].to_s != 'boolean'
+          return method_result(method, 'REJECTED', nil, ['BOOLEAN_BODY_REQUIRED'])
+        end
         return method_result(method, 'REJECTED', nil, ['TRANSLATION_BYTES_INVALID']) unless
           Digest::SHA256.hexdigest(emitted) == translation.fetch(:emitted_ruby_digest) &&
           translation.fetch(:emitted_ruby_reparsed) == true
@@ -258,15 +292,32 @@ module RubyVow
           return method_result(method, status, nil, codes.empty? ? ['K_BRIDGE_REJECTED'] : codes, diagnostics: diagnostics)
         end
 
-        return method_result(method, 'NOT_PROVED', nil, ['NONVACUOUS_DOMAIN_NOT_ESTABLISHED']) unless
-          find_witness(method[:params], method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] })
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        witness = if method[:return_type] == 'Bool' && method[:params].length == 1 &&
+                     method[:records].key?(method[:params].first[:type])
+                    find_record_witness(method[:params].first, method[:records].fetch(method[:params].first[:type]), requires)
+                  else
+                    find_witness(method[:params], requires)
+                  end
+        return method_result(method, 'NOT_PROVED', nil, ['NONVACUOUS_DOMAIN_NOT_ESTABLISHED']) unless witness
 
-        proof = method[:return_type] == 'Bool' ? emit_boolean_proof(method, source_tree, ir_tree) : emit_proof(method, source_tree, ir_tree, emitted)
+        proof = if method[:clauses].any? { |item| item[:kind] == 'fails' }
+                  emit_exception_proof(method, source_tree, ir_tree)
+                elsif method[:return_type] == 'Bool'
+                  if method[:params].all? { |item| item[:type] == 'Bool' }
+                    emit_boolean_proof(method, source_tree, ir_tree)
+                  else
+                    emit_record_boolean_proof(method, source_tree, ir_tree)
+                  end
+                else
+                  emit_proof(method, source_tree, ir_tree, emitted)
+                end
         checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
           diagnostic = sanitized_lean_diagnostic(checked[:output])
           status = diagnostic == 'LEAN_TIMEOUT' || diagnostic == 'LEAN_UNAVAILABLE' ? 'UNKNOWN' : 'NOT_PROVED'
-          return method_result(method, status, nil, [diagnostic == 'LEAN_TIMEOUT' ? 'LEAN_TIMEOUT' : 'LEAN_KERNEL_REJECTED'], diagnostics: [diagnostic].compact)
+          return method_result(method, status, nil, [diagnostic == 'LEAN_TIMEOUT' ? 'LEAN_TIMEOUT' : 'LEAN_KERNEL_REJECTED'],
+            diagnostics: [diagnostic].compact, bridge_status: bridge[:status], bridge_digest: bridge[:lean_source_digest])
         end
         method_result(method, 'PROVED', proof, [],
           source_k_digest: Digest::SHA256.hexdigest(JSON.generate(source_tree)),
@@ -278,7 +329,11 @@ module RubyVow
 
       def validate_method(method)
         return 'STATIC_METHOD_REQUIRED' unless method[:class_name] && method[:singleton]
-        return validate_boolean_method(method) if method[:return_type] == 'Bool' && method[:params].all? { |item| item[:type] == 'Bool' }
+        return validate_exception_method(method) if method[:clauses].any? { |item| %w[fails ensures_on].include?(item[:kind]) }
+        if method[:return_type] == 'Bool'
+          return validate_boolean_method(method) if method[:params].all? { |item| item[:type] == 'Bool' }
+          return validate_record_boolean_method(method)
+        end
         return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
         return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
         return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
@@ -301,6 +356,53 @@ module RubyVow
         nil
       rescue IR::ParseError
         'UNSUPPORTED_EXPRESSION'
+      end
+
+      def validate_exception_method(method)
+        return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
+        return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
+        return 'INTEGER_PARAMETER_REQUIRED' if method[:params].empty?
+        return 'DIRECT_DECLARED_RAISE_REQUIRED' unless direct_raise_name(method[:body])
+        return 'FAILS_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'fails' }
+        return 'EXCEPTION_POST_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures_on' }
+        return 'UNSUPPORTED_CLAUSE' unless (method[:clauses].map { |item| item[:kind] } - %w[pure requires fails ensures_on]).empty?
+
+        failures = method[:clauses].select { |item| item[:kind] == 'fails' }.flat_map { |item| item[:text].split(',').map(&:strip) }.uniq
+        posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }.map { |item| item[:exception].to_s }
+        return 'EXCEPTION_POST_MISMATCH' unless failures.sort == posts.sort && failures.uniq.length == failures.length && posts.uniq.length == posts.length
+        builtin = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        declared = method[:exceptions].keys.map(&:to_s)
+        return 'UNDECLARED_EXCEPTION' unless failures.all? { |name| builtin.include?(name) || declared.include?(name) }
+        raise_name = direct_raise_name(method[:body])
+        return 'RAISE_NOT_DECLARED' unless failures.include?(raise_name)
+        # This proof route models exactly one direct, unconditional raise. A
+        # larger fails set would claim exception exits that the K term cannot
+        # produce, so keep the contract and the observed exit set identical.
+        return 'EXCEPTION_OUTCOME_SET_MISMATCH' unless failures == [raise_name]
+
+        names = method[:params].map { |item| item[:name] }
+        environment = names.to_h { |name| [name, :integer] }
+        method[:clauses].select { |item| item[:kind] == 'requires' || item[:kind] == 'ensures_on' }.each do |clause|
+          expression = IR::Expression.new(clause[:text])
+          allowed = names
+          return 'CONTRACT_FREE_VARIABLE' unless (variables(expression.tree) - allowed).empty?
+          return 'CONTRACT_TYPE_UNSUPPORTED' unless expression.inferred_type(expression.tree, environment) == :boolean
+        end
+        nil
+      rescue IR::ParseError
+        'UNSUPPORTED_EXPRESSION'
+      end
+
+      def direct_raise_name(body)
+        parsed = Prism.parse(body.to_s)
+        return nil unless parsed.success?
+        statements = Array(parsed.value.statements&.body)
+        return nil unless statements.length == 1
+        node = statements.first
+        return nil unless node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :raise
+        arguments = Array(node.arguments&.arguments)
+        return nil unless arguments.length == 1 && arguments.first.is_a?(Prism::ConstantReadNode)
+        arguments.first.name.to_s
       end
 
       def validate_boolean_method(method)
@@ -327,6 +429,91 @@ module RubyVow
         nil
       rescue IR::ParseError
         'UNSUPPORTED_EXPRESSION'
+      end
+
+      def validate_record_boolean_method(method)
+        return 'RECORD_PARAMETER_REQUIRED' unless method[:params].length == 1
+        parameter = method[:params].first
+        fields = method[:records][parameter[:type]]
+        return 'DECLARED_RECORD_REQUIRED' unless fields.is_a?(Array) && !fields.empty?
+        return 'RECORD_FIELD_TYPES_UNSUPPORTED' unless fields.all? { |field| %w[Integer Bool].include?(field[:type]) }
+        return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
+        return 'PRECONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'requires' }
+        return 'UNSUPPORTED_CLAUSE' unless (method[:clauses].map { |item| item[:kind] } - %w[pure requires ensures]).empty?
+
+        field_environment = fields.to_h do |field|
+          [record_field_placeholder(field[:name]), field[:type] == 'Integer' ? :integer : :boolean]
+        end
+        (method[:clauses].reject { |item| item[:kind] == 'pure' }).each do |clause|
+          text = normalize_record_contract_text(clause[:text], parameter[:name], fields)
+          return 'RECORD_CONTRACT_FIELD_UNSUPPORTED' unless text
+          expression = IR::Expression.new(text)
+          allowed = field_environment.keys + (clause[:kind] == 'ensures' ? ['result'] : [])
+          return 'CONTRACT_FREE_VARIABLE' unless (variables(expression.tree) - allowed).empty?
+          environment = field_environment.dup
+          environment['result'] = :boolean if clause[:kind] == 'ensures'
+          return 'CONTRACT_TYPE_UNSUPPORTED' unless expression.inferred_type(expression.tree, environment) == :boolean
+          return 'CONTRACT_EXPRESSION_UNSUPPORTED' unless typed_contract_expression_supported?(expression.tree, environment)
+        end
+        nil
+      rescue IR::ParseError
+        'UNSUPPORTED_EXPRESSION'
+      end
+
+      def record_field_placeholder(field_name)
+        "rv_record_field_#{field_name}"
+      end
+
+      def normalize_record_contract_text(text, parameter_name, fields)
+        normalized = text.to_s.dup
+        fields.each do |field|
+          reference = /(?<![A-Za-z0-9_])#{Regexp.escape(parameter_name)}\.#{Regexp.escape(field[:name])}(?![A-Za-z0-9_])/
+          normalized.gsub!(reference, record_field_placeholder(field[:name]))
+        end
+        # A record parameter itself is not a scalar contract value. Every use
+        # must select a declared field, which also makes unknown field names
+        # fail closed instead of being interpreted as free scalar variables.
+        return nil if normalized.match?(/(?<![A-Za-z0-9_])#{Regexp.escape(parameter_name)}\b/)
+        normalized
+      end
+
+      def typed_contract_expression_supported?(node, environment)
+        case node[0]
+        when :integer then true
+        when :nil then true
+        when :var
+          %w[true false].include?(node[1]) || environment.key?(node[1])
+        when :unary
+          operand = IR::Expression.new(node_to_expression(node[2]))
+          type = operand.inferred_type(operand.tree, environment)
+          (node[1] == '!' && type == :boolean) || (node[1] == '-' && type == :integer)
+        when :binary
+          left_expression = IR::Expression.new(node_to_expression(node[2]))
+          right_expression = IR::Expression.new(node_to_expression(node[3]))
+          left = left_expression.inferred_type(left_expression.tree, environment)
+          right = right_expression.inferred_type(right_expression.tree, environment)
+          case node[1]
+          when '&&', '||' then left == :boolean && right == :boolean
+          when '==', '!=' then left == right && %i[integer boolean nil].include?(left)
+          when '<', '<=', '>', '>=' then left == :integer && right == :integer
+          when '+', '-', '*' then left == :integer && right == :integer
+          else false
+          end
+        else false
+        end
+      rescue IR::ParseError
+        false
+      end
+
+      def node_to_expression(node)
+        case node[0]
+        when :integer then node[1].to_s
+        when :nil then 'nil'
+        when :var then node[1]
+        when :unary then "(#{node[1]}#{node_to_expression(node[2])})"
+        when :binary then "(#{node_to_expression(node[2])} #{node[1]} #{node_to_expression(node[3])})"
+        else raise IR::ParseError, 'unsupported contract node'
+        end
       end
 
       def boolean_expression_supported?(node, environment)
@@ -415,6 +602,238 @@ module RubyVow
               · exact ⟨#{witness.map { |value| value ? 'true' : 'false' }.join(', ')}, rfl⟩
               · change #{witness_pre}
                 simp
+            totality := by
+              intro environment _ _
+              exact ⟨evalIR functions environment outputTerm, rfl⟩
+          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem full_proof : fullKCovers policy certificate ∧
+              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
+              (∀ environment, policy.admitted environment → contract.pre environment →
+                observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+        LEAN
+        [semantics, generated].join("\n")
+      end
+
+      def emit_record_boolean_proof(method, source_tree, ir_tree)
+        root = File.expand_path('../../..', __dir__)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        parameter = method[:params].fetch(0)
+        fields = method[:records].fetch(parameter[:type])
+        binders = fields.each_with_index.map do |field, index|
+          { name: "rv_record_field_#{index}", type: field[:type], field: field[:name] }
+        end
+        lean_type = { 'Integer' => 'Int', 'Bool' => 'Bool' }
+        existential = binders.map { |binder| "(#{binder[:name]} : #{lean_type.fetch(binder[:type])})" }.join(' ')
+        value_terms = binders.map { |binder| lean_record_field_value(binder[:type], binder[:name]) }
+        witness = find_record_witness(parameter, fields,
+          method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] })
+        raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
+        witness_terms = binders.map.with_index do |binder, index|
+          lean_record_field_value(binder[:type], witness.fetch(index).to_s)
+        end
+        environment_value = lean_ordered_record_value(value_terms)
+        witness_value = lean_ordered_record_value(witness_terms)
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
+        pre_prop = requires.map { |text| "(#{lean_record_contract(text, parameter, fields)})" }.join(' ∧ ')
+        pre_prop = 'True' if pre_prop.empty?
+        post_prop = ensures.map { |text| "(#{lean_record_contract(text, parameter, fields, result_name: 'result')})" }.join(' ∧ ')
+        witness_pre_terms = requires.map do |text|
+          rendered = normalize_record_contract_text(text, parameter[:name], fields)
+          fields.zip(witness).each do |field, value|
+            rendered.gsub!(/\b#{Regexp.escape(record_field_placeholder(field[:name]))}\b/, value.to_s)
+          end
+          IR::Expression.new(rendered).lean
+        end
+        witness_pre = witness_pre_terms.empty? ? 'True' : witness_pre_terms.map { |term| "(#{term})" }.join(' ∧ ')
+        source_term = PrismBridge.lean_k_control(source_tree)
+        output_term = PrismBridge.lean_ir_control(ir_tree)
+        generated = <<~LEAN
+          set_option autoImplicit false
+          open RubyVow RubyVow.Soundness
+          def recordNth : Value → Nat → Value
+            | .pair head _, 0 => head
+            | .pair _ tail, index + 1 => recordNth tail index
+            | _, _ => .nil
+          def recordIntAt (environment : Environment) (name : String) (index : Nat) : Int :=
+            match lookup environment name with
+            | some value => match recordNth value index with
+              | .integer integer => integer
+              | _ => 0
+            | none => 0
+          def recordBoolAt (environment : Environment) (name : String) (index : Nat) : Bool :=
+            match lookup environment name with
+            | some value => match recordNth value index with
+              | .boolean boolean => boolean
+              | _ => false
+            | none => false
+          def boolAt (environment : Environment) (name : String) : Bool :=
+            match lookup environment name with
+            | some (.boolean value) => value
+            | _ => false
+          def sourceTerm : KExpr := #{source_term}
+          def outputTerm : IRExpr := #{output_term}
+          def functions : StaticCall := fun _ _ => .invalid
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [(#{lean_string(parameter[:name])}, #{environment_value})]
+          def precondition (environment : Environment) : Prop := #{pre_prop}
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
+            match outcome with
+            | .normal (.boolean result) => #{post_prop}
+            | _ => False
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
+          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
+            targetKeys := [#{lean_string(method[:target])}]
+            contractAllowed := by
+              intro environment hadmitted hpre outcome observed
+              rcases hadmitted with ⟨#{binders.map { |binder| binder[:name] }.join(', ')}, henv⟩
+              subst environment
+              simp [observationsIR] at observed
+              subst outcome
+              simp_all [contract, contractAllowed, precondition, boolAt, recordIntAt, recordBoolAt,
+                recordNth, lookup, evalIR, outputTerm, rubyTruthy] <;> omega
+            nonVacuous := by
+              refine ⟨[(#{lean_string(parameter[:name])}, #{witness_value})], ?_, ?_⟩
+              · exact ⟨#{witness.map { |value| value == true || value == false ? value.to_s : value.to_s }.join(', ')}, rfl⟩
+              · have witness_holds : #{witness_pre} := by first | omega | decide
+                simpa [contract, precondition, recordIntAt, recordBoolAt, recordNth, lookup] using witness_holds
+            totality := by
+              intro environment _ _
+              exact ⟨evalIR functions environment outputTerm, rfl⟩
+          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem full_proof : fullKCovers policy certificate ∧
+              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
+              (∀ environment, policy.admitted environment → contract.pre environment →
+                observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+        LEAN
+        [semantics, generated].join("\n")
+      end
+
+      def lean_record_field_value(type, value)
+        case type
+        when 'Integer' then "Value.integer (#{value})"
+        when 'Bool' then "Value.boolean #{value}"
+        else raise ArgumentError, "unsupported record field type #{type}"
+        end
+      end
+
+      def lean_record_contract(text, parameter, fields, result_name: nil)
+        normalized = normalize_record_contract_text(text, parameter[:name], fields)
+        raise ArgumentError, 'record contract references an unsupported field' unless normalized
+        expression = IR::Expression.new(normalized)
+        names = variables(expression.tree)
+        field_names = fields.map { |field| record_field_placeholder(field[:name]) }
+        allowed = field_names + (result_name ? [result_name] : [])
+        raise ArgumentError, 'record contract has an unbound variable' unless (names - allowed).empty?
+        term = expression.lean
+        fields.each_with_index do |field, index|
+          accessor = field[:type] == 'Integer' ? 'recordIntAt' : 'recordBoolAt'
+          replacement = "#{accessor} environment #{lean_string(parameter[:name])} #{index}"
+          term = term.gsub(/\b#{Regexp.escape(record_field_placeholder(field[:name]))}\b/, replacement)
+        end
+        term
+      end
+
+      def find_record_witness(parameter, fields, requires)
+        expressions = requires.map do |text|
+          normalized = normalize_record_contract_text(text, parameter[:name], fields)
+          return nil unless normalized
+          IR::Expression.new(normalized)
+        end
+        names = fields.map { |field| record_field_placeholder(field[:name]) }
+        integer_candidates = (-2..2).to_a
+        expressions.each do |expression|
+          collect_integer_literals(expression.tree).each do |literal|
+            integer_candidates.concat([literal - 1, literal, literal + 1])
+          end
+        end
+        integer_candidates.uniq!
+        domains = fields.map { |field| field[:type] == 'Bool' ? [false, true] : integer_candidates }
+        domains.reduce([[]]) do |prefixes, domain|
+          prefixes.flat_map { |prefix| domain.map { |value| prefix + [value] } }
+        end.find do |tuple|
+          environment = names.zip(tuple).to_h
+          expressions.all? { |expression| expression.evaluate(environment) == true }
+        end
+      rescue IR::ParseError
+        nil
+      end
+
+      def collect_integer_literals(node)
+        case node[0]
+        when :integer then [node[1]]
+        when :unary then collect_integer_literals(node[2])
+        when :binary then collect_integer_literals(node[2]) + collect_integer_literals(node[3])
+        else []
+        end
+      end
+
+      def lean_ordered_record_value(values)
+        raise ArgumentError, 'record proof needs ordered fields' if values.empty?
+        return "Value.pair (#{values.first}) Value.nil" if values.length == 1
+        "Value.pair (#{values.first}) (#{lean_ordered_record_value(values.drop(1))})"
+      end
+
+      def emit_exception_proof(method, source_tree, ir_tree)
+        root = File.expand_path('../../..', __dir__)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        params = method[:params].map { |item| item[:name] }
+        requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }
+        pre_prop = requires.map { |text| "(#{lean_contract(text, params)})" }.join(' ∧ ')
+        pre_prop = 'True' if pre_prop.empty?
+        post_prop = posts.map do |clause|
+          "(exception = #{lean_string(clause[:exception])} ∧ (#{lean_contract(clause[:text], params)}))"
+        end.join(' ∨ ')
+        environment_bindings = params.map { |name| "(#{lean_string(name)}, .integer #{name})" }.join(', ')
+        existential = params.map { |name| "(#{name} : Int)" }.join(' ')
+        witness = find_witness(method[:params], requires)
+        raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
+        witness_pre = requires.map do |text|
+          rendered = text.dup
+          params.zip(witness).sort_by { |name, _value| -name.length }.each do |name, value|
+            rendered = rendered.gsub(/\b#{Regexp.escape(name)}\b/, value.to_s)
+          end
+          IR::Expression.new(rendered).lean
+        end.map { |term| "(#{term})" }.join(' ∧ ')
+        witness_pre = 'True' if witness_pre.empty?
+        witness_bindings = params.zip(witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
+        source_term = PrismBridge.lean_k_control(source_tree)
+        output_term = PrismBridge.lean_ir_control(ir_tree)
+        generated = <<~LEAN
+          set_option autoImplicit false
+          open RubyVow RubyVow.Soundness
+          def sourceTerm : KExpr := #{source_term}
+          def outputTerm : IRExpr := #{output_term}
+          def functions : StaticCall := fun _ _ => .invalid
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{environment_bindings}]
+          def precondition (environment : Environment) : Prop := #{pre_prop}
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
+            match outcome with
+            | .raised exception => #{post_prop}
+            | _ => False
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
+          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
+            targetKeys := [#{lean_string(method[:target])}]
+            contractAllowed := by
+              intro environment hadmitted hpre outcome observed
+              rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
+              subst environment
+              simp [observationsIR] at observed
+              subst outcome
+              simp_all [contract, contractAllowed, precondition, lookup, intAt, evalIR, outputTerm]
+            nonVacuous := by
+              refine ⟨[#{witness_bindings}], ?_, ?_⟩
+              · exact ⟨#{witness.join(', ')}, rfl⟩
+              · change #{witness_pre}
+                omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩

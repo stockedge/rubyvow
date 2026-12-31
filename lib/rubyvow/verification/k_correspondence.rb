@@ -84,8 +84,10 @@ module RubyVow
         # canonical immutable Data definition; custom record implementations
         # are outside K and are rejected by the original-source structure check.
         validate_k_class_structure!(original.value, @target_class_name)
+        @declared_exceptions = Array(declared_exceptions).map(&:to_s).uniq
         @record_runtime_source = emit_record_runtime(@record_declarations)
-        augmented_source = [@record_runtime_source, source].reject(&:empty?).join("\n")
+        @exception_runtime_source = emit_exception_runtime(@declared_exceptions)
+        augmented_source = [@record_runtime_source, @exception_runtime_source, source].reject(&:empty?).join("\n")
         parsed = Prism.parse(augmented_source)
         raise ArgumentError, 'canonical record Ruby does not parse' unless parsed.success?
         method = find_method(parsed.value, original_method.name.to_s)
@@ -96,7 +98,6 @@ module RubyVow
         end
         @static_methods = collect_static_methods(parsed.value, @target_class_name)
         @active_method_name = @target_name
-        @declared_exceptions = Array(declared_exceptions).map(&:to_s)
         @record_field_types = record_field_types.to_h do |name, fields|
           [name.to_s, fields.to_h { |field, type| [field.to_s, type] }]
         end
@@ -131,7 +132,7 @@ module RubyVow
         target_term = emit_ir_ast(target_ir_tree)
         emitted_method = "  def self.#{@target_name}(#{params.join(', ')})\n    #{emit_ruby_ast(target_ir_tree)}\n  end"
         emitted_class = "class #{@target_class_name}\n#{emitted_method}\nend"
-        emitted_ruby = [@record_runtime_source, emitted_class].reject(&:empty?).join("\n") + "\n"
+        emitted_ruby = [@record_runtime_source, @exception_runtime_source, emitted_class].reject(&:empty?).join("\n") + "\n"
         reparsed_ruby = Prism.parse(emitted_ruby)
         raise ArgumentError, 'emitted Ruby does not reparse' unless reparsed_ruby.success?
         reparsed_method = find_method(reparsed_ruby.value, @target_name)
@@ -175,6 +176,10 @@ module RubyVow
             assumptions << 'declared records are generated as ordered immutable CRuby Data.define classes'
             trusted_components << 'CRuby Data.define ordered immutable record semantics'
           end
+          unless @exception_runtime_source.empty?
+            assumptions << 'declared custom exceptions use canonical StandardError subclasses'
+            trusted_components << 'CRuby StandardError hierarchy and generated exception declarations'
+          end
           obligation = { id: "#{target}:k_correspondence", claim: 'K, IR, and reparsed erased Ruby have equal value and exception outcomes with no extra exit',
                          status: 'CONDITIONAL', scope: 'K primitive translated IR', backend: 'lean', assurance: 'kernel_checked_generated_model',
                          assumptions: assumptions, trusted_components: trusted_components,
@@ -203,6 +208,9 @@ module RubyVow
                                      record_runtime: @record_runtime_source,
                                      record_runtime_digest: Digest::SHA256.hexdigest(@record_runtime_source),
                                      record_runtime_model: @record_declarations.empty? ? nil : 'CRuby Data.define ordered immutable fields',
+                                     exception_runtime: @exception_runtime_source,
+                                     exception_runtime_digest: Digest::SHA256.hexdigest(@exception_runtime_source),
+                                     exception_runtime_model: @exception_runtime_source.empty? ? nil : 'canonical StandardError subclasses',
                                      environment_types: environment_types.transform_values(&:to_s), source_k_type: source_type.to_s, artifact_k_type: artifact_type.to_s,
                                      lean_timeout_seconds: lean_timeout_seconds, lean_timeout_source: lean_timeout_source,
                                      declared_exceptions: @declared_exceptions },
@@ -444,6 +452,14 @@ module RubyVow
         records.sort_by { |name, _fields| name }.map do |name, fields|
           "#{name} = Data.define(#{fields.map { |field| ":#{field}" }.join(', ')})"
         end.join("\n")
+      end
+
+      def emit_exception_runtime(exceptions)
+        builtins = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        custom = exceptions.map(&:to_s).uniq.sort - builtins
+        invalid = custom.find { |name| !name.match?(/\A[A-Z]\w*\z/) || name == @target_class_name }
+        raise ArgumentError, "custom exception #{invalid.inspect} is outside the simple declared-exception runtime subset" if invalid
+        custom.map { |name| "class #{name} < StandardError\nend" }.join("\n")
       end
 
       def collect_static_methods(root, target_class)

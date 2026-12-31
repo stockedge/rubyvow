@@ -41,6 +41,7 @@ module RubyVow
         end
         return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'source and generated target parameters differ') unless source_tree[1] == output_tree[1]
         validate_record_runtime!(source_ruby, generated_ruby, record_declarations)
+        validate_exception_runtime!(source_ruby, generated_ruby, declared_exceptions)
         source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
         output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
         source_view = normalize_prism_body(source_tree[0], context: source_context, terminal: true)
@@ -401,6 +402,33 @@ module RubyVow
         expected = declarations.map { |name, fields| "#{name} = Data.define(#{fields.map { |field| ":#{field}" }.join(', ')})" }
         [source.to_s, generated.to_s].each do |bytes|
           raise ArgumentError, 'canonical record runtime is not bound to source and emitted artifact bytes' unless bytes.lines.first(expected.length).map(&:strip) == expected
+        end
+        true
+      end
+
+      def validate_exception_runtime!(source, generated, declarations)
+        names = Array(declarations).map(&:to_s)
+        raise ArgumentError, 'declared exceptions must be unique' unless names.uniq.length == names.length
+        builtins = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        custom = names.sort - builtins
+        return true if custom.empty?
+        invalid = custom.find { |name| !name.match?(/\A[A-Z]\w*\z/) }
+        raise ArgumentError, "custom exception #{invalid.inspect} is outside the canonical runtime subset" if invalid
+        [source.to_s, generated.to_s].each do |bytes|
+          parsed = Prism.parse(bytes)
+          raise ArgumentError, 'exception runtime artifact does not parse' unless parsed.success?
+          top_level = parsed.value.statements&.body || []
+          custom.each do |name|
+            declarations = top_level.select do |node|
+              node.is_a?(Prism::ClassNode) && node.constant_path.is_a?(Prism::ConstantReadNode) && node.constant_path.name.to_s == name
+            end
+            raise ArgumentError, "canonical exception runtime for #{name} is missing or duplicated" unless declarations.length == 1
+            node = declarations.first
+            body = node.body&.statements&.body || []
+            superclass = node.superclass&.location&.slice
+            expected = "class #{name} < StandardError\nend"
+            raise ArgumentError, "canonical exception runtime for #{name} differs" unless body.empty? && superclass == 'StandardError' && node.location.slice.strip == expected
+          end
         end
         true
       end

@@ -205,6 +205,8 @@ class PrismBridgeTest < Minitest::Test
 
   def test_declared_static_raise_is_part_of_the_typed_tree
     source = <<~RUBY
+      class DeclaredError < StandardError
+      end
       class RaiseCase
         def self.run(x)
           raise DeclaredError
@@ -220,6 +222,25 @@ class PrismBridgeTest < Minitest::Test
       source_k_tree: [:expr, [:raise, "DeclaredError"]],
       reparsed_ir_tree: [:expr, [:raise, "DeclaredError"]])
     assert_equal "KERNEL_CHECKED", result.fetch(:status), result.inspect
+  end
+
+  def test_custom_exception_runtime_requires_canonical_standard_error_class_bytes
+    source = <<~RUBY
+      class DeclaredError < StandardError
+      end
+      class RaiseCase
+        def self.run(x)
+          raise DeclaredError
+        end
+      end
+    RUBY
+    assert Bridge.validate_exception_runtime!(source, source, ['DeclaredError'])
+
+    altered = source.sub('class DeclaredError < StandardError', 'class DeclaredError < Exception')
+    error = assert_raises(ArgumentError) do
+      Bridge.validate_exception_runtime!(altered, source, ['DeclaredError'])
+    end
+    assert_match(/canonical exception runtime/, error.message)
   end
 
   def test_declared_data_record_projection_is_reconstructed_as_pair_and_projection
