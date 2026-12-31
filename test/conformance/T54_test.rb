@@ -176,7 +176,8 @@ class T54FaultControlsTest < Minitest::Test
     checked = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: source, source_path: path)
     assert_equal "KERNEL_REPLAYED", checked.fetch("status"), checked.inspect
     assert_equal %w[functions policy source contract body certificate], checked.fetch("generalized_parameters")
-    assert_equal true, checked.fetch("shape_checks").values.all?
+    assert_equal true, checked.fetch("expected_type_witness_replayed")
+    assert_equal true, checked.fetch("trusted_reference_matches")
     assert_includes checked.fetch("lean_output"), "'accepted_post_soundness' depends on axioms:"
     assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.accept_sound' depends on axioms:"
     assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.fullK_accept_sound' depends on axioms:"
@@ -184,7 +185,7 @@ class T54FaultControlsTest < Minitest::Test
     assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.withdraw_positive_accepted' does not depend on any axioms"
     assert_includes checked.fetch("lean_output"), "'RubyVow.Soundness.withdraw_positive_is_sound' depends on axioms:"
     assert_empty checked.fetch("unapproved_axioms")
-    assert_match(/not a Ruby-to-K translation proof/, checked.fetch("assurance_scope"))
+    assert_match(/no Prism\/source-to-K or CRuby correspondence is proved/, checked.fetch("assurance_scope"))
     assert_equal false, checked.fetch("protected_replay_complete")
     summary = RubyVow::Soundness::MutationCorpus.summarize([], replay_general_soundness: true)
     assert_equal true, summary.fetch("general_soundness_theorem_replayed"), summary.inspect
@@ -238,9 +239,19 @@ class T54FaultControlsTest < Minitest::Test
     weakened_source = source.sub(/^theorem fullK_accept_sound\b.*?(?=^def withdrawPositiveEnvironment)/m, weakened_theorem + "\n\n")
     refute_equal source, weakened_source, "weaker proposition mutation did not reach its target"
     weakened = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: weakened_source, source_path: path)
-    assert_equal true, weakened.fetch("shape_checks").values.all?, weakened.inspect
     assert_equal false, weakened.fetch("typed_witness_replayed"), weakened.inspect
+    assert_equal false, weakened.fetch("trusted_reference_matches"), weakened.inspect
+    assert_equal ["TRUSTED_SOUNDNESS_SOURCE_MISMATCH"], weakened.fetch("reason_codes")
+    refute weakened.key?("lean_output"), "untrusted mutated source must not be passed to Lean"
     assert_equal "REJECTED", weakened.fetch("status"), "regex-compatible weaker theorem passed the typed witness"
+
+    model_mutant = source.sub("| .boolean false => false", "| .boolean false => true")
+    refute_equal source, model_mutant, "modeled Ruby truthiness mutation did not reach its target"
+    model_check = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: model_mutant, source_path: path)
+    assert_equal false, model_check.fetch("expected_type_witness_replayed"), model_check.inspect
+    assert_equal false, model_check.fetch("trusted_reference_matches"), model_check.inspect
+    refute model_check.key?("lean_output"), "mutated model source must not be passed to Lean"
+    assert_equal "REJECTED", model_check.fetch("status"), "mutated K semantics matched the protected trusted reference"
   end
 
   private

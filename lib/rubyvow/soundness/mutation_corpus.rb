@@ -151,20 +151,35 @@ module RubyVow
       end
 
       # Replay the checked-in general acceptance theorem with the actual Lean
-      # tool. Evidence is derived from compiler exit, axiom audit output, and
-      # theorem shape; callers cannot set a success bit.
+      # tool. The appended exact-type witness is kernel checked, and the model
+      # source is compared with the copy in this trusted checkout.
       def replay_general_soundness(source:, source_path: nil, timeout_seconds: 180)
         text = source.to_s
-        theorem = text[/^theorem fullK_accept_sound\b.*?\:= by\s*$/m]
-        parameters = %w[functions policy source contract body certificate]
-        shape_checks = {
-          "generic_parameters" => parameters.all? { |name| theorem.to_s.match?(/\(#{Regexp.escape(name)}\s*:/) },
-          "quantifies_admitted_environments" => theorem.to_s.include?("∀ environment, policy.admitted environment → contract.pre environment"),
-          "covers_observations_and_totality" => theorem.to_s.include?("observationsK functions environment source = observationsIR functions environment body") &&
-            theorem.to_s.include?("policy.requiresTotal = true → terminates functions environment body"),
-          "certificate_premises_are_explicit" => text.include?("contractAllowed : ∀ environment") &&
-            text.include?("nonVacuous : ∃ environment") && text.include?("totality : ∀ environment")
-        }
+        reference = File.read(File.expand_path("../../../lean/RubyVow/KSemantics.lean", __dir__), encoding: "UTF-8")
+        reference_digest = Digest::SHA256.hexdigest(reference.to_s)
+        source_digest = Digest::SHA256.hexdigest(text)
+        reference_matches = source_digest == reference_digest
+        unless reference_matches
+          return {
+            "schema" => 1,
+            "status" => "REJECTED",
+            "theorem" => "RubyVow.Soundness.fullK_accept_sound",
+            "supporting_theorems" => %w[RubyVow.Soundness.fullK_accept_sound RubyVow.Soundness.accept_sound
+              RubyVow.Soundness.rubyvow_t54_expected_fullK_type],
+            "generalized_parameters" => %w[functions policy source contract body certificate],
+            "expected_type_witness_replayed" => false,
+            "typed_witness_replayed" => false,
+            "lean_valid" => false,
+            "trusted_reference_matches" => false,
+            "trusted_reference_digest" => reference_digest,
+            "typed_witness_digest" => Digest::SHA256.hexdigest(GENERAL_SOUNDNESS_WITNESS),
+            "source_digest" => source_digest,
+            "source_path" => source_path && File.expand_path(source_path),
+            "reason_codes" => ["TRUSTED_SOUNDNESS_SOURCE_MISMATCH"],
+            "error" => "untrusted Lean source was not executed",
+            "protected_replay_complete" => false
+          }
+        end
         replay_source = "#{text}\n#{GENERAL_SOUNDNESS_WITNESS}"
         lean = RubyVow::Verification::Lean.new.check(replay_source, timeout_seconds: timeout_seconds)
         required_declarations = %w[RubyVow.Soundness.fullK_accept_sound RubyVow.Soundness.accept_sound
@@ -174,14 +189,23 @@ module RubyVow
         end
         used = Array(lean[:used_axioms])
         unapproved = used.reject { |name| RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.key?(name) }
-        valid = lean[:valid] == true && shape_checks.values.all? && audited && unapproved.empty?
+        # The appended witness has the independently fixed full proposition as
+        # its result type and applies fullK_accept_sound to that type. Lean must
+        # typecheck this term; name/signature/body substring matches are not
+        # evidence of the theorem's meaning. In protected replay, the complete
+        # modeled semantics source must also be byte-identical to the source
+        # read from the trusted checkout, so definitions cannot be weakened in
+        # lockstep with the theorem and witness.
+        valid = lean[:valid] == true && audited && unapproved.empty?
         {
           "schema" => 1,
           "status" => valid ? "KERNEL_REPLAYED" : "REJECTED",
           "theorem" => "RubyVow.Soundness.fullK_accept_sound",
           "supporting_theorems" => required_declarations,
-          "generalized_parameters" => parameters.select { |name| theorem.to_s.match?(/\(#{Regexp.escape(name)}\s*:/) },
-          "shape_checks" => shape_checks,
+          "generalized_parameters" => %w[functions policy source contract body certificate],
+          "expected_type_witness_replayed" => lean[:valid] == true,
+          "trusted_reference_matches" => reference_matches,
+          "trusted_reference_digest" => reference_digest,
           "lean_valid" => lean[:valid] == true,
           "typed_witness_replayed" => lean[:valid] == true,
           "typed_witness_digest" => Digest::SHA256.hexdigest(GENERAL_SOUNDNESS_WITNESS),
@@ -190,9 +214,9 @@ module RubyVow
           "unapproved_axioms" => unapproved,
           "lean_output" => lean[:output].to_s,
           "checker_output_digest" => Digest::SHA256.hexdigest(lean[:output].to_s),
-          "source_digest" => Digest::SHA256.hexdigest(text),
+          "source_digest" => source_digest,
           "source_path" => source_path && File.expand_path(source_path),
-          "assurance_scope" => "Lean theorem over explicit FullKCertificate premises; not a Ruby-to-K translation proof",
+          "assurance_scope" => "Lean theorem over explicit FullKCertificate premises for KExpr/IRExpr; accompanying eval_preserved and erased_preserved lemmas relate this closed syntax to the restricted RubyExpr evaluator with unbounded integers and abstract static calls. Trusted-source identity is checked, but no Prism/source-to-K or CRuby correspondence is proved",
           "protected_replay_complete" => false
         }
       rescue StandardError => error

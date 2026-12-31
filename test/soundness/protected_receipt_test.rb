@@ -179,6 +179,16 @@ class ProtectedT54ReceiptTest < Minitest::Test
     assert_equal 'MUTATION_SUMMARY_INVALID', result.fetch('reason_codes').first
   end
 
+  def test_general_soundness_reference_digest_is_bound_to_the_inventory
+    summary = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
+    summary.dig('general_soundness')['trusted_reference_digest'] = 'b' * 64
+    payload = @payload.merge('mutation_summary' => summary)
+    envelope = signed_envelope(payload)
+    result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
+      expected: expected_for(envelope, payload))
+    assert_equal 'MUTATION_SUMMARY_INVALID', result.fetch('reason_codes').first
+  end
+
   def test_duplicate_json_keys_and_missing_external_pins_fail_closed
     result = Receipt.verify(envelope_bytes: '{"schema":1,"schema":1}', public_key_bytes: @public_bytes, expected: @expected)
     assert_equal 'RECEIPT_VERIFICATION_ERROR', result.fetch('reason_codes').first
@@ -223,18 +233,21 @@ class ProtectedT54ReceiptTest < Minitest::Test
     summary['general_soundness_theorem_replayed'] = true
     summary['evidence_sha256'] = 'a' * 64
     lean_output = 'test-only Lean replay output'
+    trusted_source_digest = Digest::SHA256.file(File.expand_path('../../lean/RubyVow/KSemantics.lean', __dir__)).hexdigest
     summary['general_soundness'] = { 'status' => 'KERNEL_REPLAYED',
       'theorem' => 'RubyVow.Soundness.fullK_accept_sound',
       'supporting_theorems' => Receipt::GENERAL_SOUNDNESS_THEOREMS,
       'generalized_parameters' => Receipt::GENERAL_SOUNDNESS_PARAMETERS,
-      'shape_checks' => Receipt::GENERAL_SOUNDNESS_SHAPE_CHECKS.to_h { |name| [name, true] },
+      'expected_type_witness_replayed' => true,
+      'trusted_reference_matches' => true,
+      'trusted_reference_digest' => trusted_source_digest,
       'used_axioms' => Receipt::APPROVED_LEAN_AXIOMS, 'lean_valid' => true,
       'typed_witness_replayed' => true, 'axiom_audit_complete' => true, 'unapproved_axioms' => [],
-      'protected_replay_complete' => false, 'source_digest' => '4' * 64,
+      'protected_replay_complete' => false, 'source_digest' => trusted_source_digest,
       'source_path' => '/trusted/lean/RubyVow/KSemantics.lean',
       'typed_witness_digest' => Digest::SHA256.hexdigest(RubyVow::Soundness::MutationCorpus::GENERAL_SOUNDNESS_WITNESS),
       'lean_output' => lean_output, 'checker_output_digest' => Digest::SHA256.hexdigest(lean_output) }
-    source_files = [{ 'path' => Receipt::SOUNDNESS_SOURCE_PATH, 'bytes' => 12, 'sha256' => '4' * 64 }]
+    source_files = [{ 'path' => Receipt::SOUNDNESS_SOURCE_PATH, 'bytes' => 12, 'sha256' => trusted_source_digest }]
     candidate_files = [{ 'path' => 'examples/verified_withdraw.rbv', 'bytes' => 12, 'sha256' => '7' * 64 }]
     source_inventory_sha = Digest::SHA256.hexdigest(Receipt.canonical_json(source_files))
     candidate_inventory_sha = Digest::SHA256.hexdigest(Receipt.canonical_json(candidate_files))

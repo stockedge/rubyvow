@@ -29,9 +29,6 @@ module RubyVow
       ].freeze
       GENERAL_SOUNDNESS_PARAMETERS = %w[functions policy source contract body certificate].freeze
       APPROVED_LEAN_AXIOMS = %w[propext Classical.choice Quot.sound].freeze
-      GENERAL_SOUNDNESS_SHAPE_CHECKS = %w[
-        generic_parameters quantifies_admitted_environments covers_observations_and_totality certificate_premises_are_explicit
-      ].freeze
       REQUIRED_CORPUS_TESTS = %w[
         test_f01_withdraw_addition_mutant_fires_and_matches_cruby_witness
         test_f02_deleted_early_return_is_named_by_independent_exit_inventory
@@ -62,6 +59,7 @@ module RubyVow
         test_wrong_protected_binding_is_rejected_even_with_valid_signature
         test_stale_candidate_replay_or_cross_commit_receipt_is_rejected
         test_wrong_toolchain_and_inventory_pins_are_rejected
+        test_general_soundness_reference_digest_is_bound_to_the_inventory
         test_changed_signature_and_receipt_or_key_bytes_are_rejected
         test_incomplete_corpus_or_missing_recovery_test_cannot_be_attested
         test_duplicate_json_keys_and_missing_external_pins_fail_closed
@@ -233,13 +231,13 @@ module RubyVow
         source_digest = receipt.is_a?(Hash) ? receipt['source_digest'] : nil
         source_record = binding.is_a?(Hash) && binding['source_files'].is_a?(Array) ?
           binding['source_files'].find { |item| item['path'] == SOUNDNESS_SOURCE_PATH } : nil
-        shapes = receipt.is_a?(Hash) ? receipt['shape_checks'] : nil
         axioms = receipt.is_a?(Hash) ? receipt['used_axioms'] : nil
         receipt.is_a?(Hash) && receipt['status'] == 'KERNEL_REPLAYED' &&
           receipt['theorem'] == 'RubyVow.Soundness.fullK_accept_sound' &&
           receipt['supporting_theorems'] == GENERAL_SOUNDNESS_THEOREMS &&
           receipt['generalized_parameters'] == GENERAL_SOUNDNESS_PARAMETERS &&
-          shapes.is_a?(Hash) && shapes.keys.sort == GENERAL_SOUNDNESS_SHAPE_CHECKS.sort && shapes.values.all?(true) &&
+          receipt['expected_type_witness_replayed'] == true && receipt['trusted_reference_matches'] == true &&
+          receipt['trusted_reference_digest'] == source_digest &&
           axioms.is_a?(Array) && (axioms - APPROVED_LEAN_AXIOMS).empty? && receipt['lean_valid'] == true &&
           receipt['typed_witness_replayed'] == true && receipt['axiom_audit_complete'] == true &&
           receipt['unapproved_axioms'] == [] && receipt['protected_replay_complete'] == false &&
