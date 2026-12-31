@@ -8,6 +8,7 @@ require "digest"
 require "json"
 require "rubygems/package"
 require "rubygems/installer"
+require_relative "../../tools/t40_protected_job"
 
 module InstalledRubyVow
   def with_installed_rubyvow
@@ -17,19 +18,30 @@ module InstalledRubyVow
     primary_error = nil
     begin
       package = File.join(directory, "rubyvow.gem")
-      spec = Gem::Specification.load(File.join(root, "rubyvow.gemspec"))
-      raise "could not load rubyvow.gemspec" unless spec
-      build_output = Gem::Package.build(spec, true, false, package)
+      candidate_package = ENV["RUBYVOW_T40_CANDIDATE_GEM"]
+      if candidate_package && !candidate_package.empty?
+        candidate_root = ENV.fetch("RUBYVOW_T40_CANDIDATE_ROOT")
+        package_receipt = RubyVowT40ProtectedJob.verify_candidate_gem!(candidate_root: candidate_root,
+          gem_path: candidate_package, expected_sha256: ENV.fetch("RUBYVOW_T40_CANDIDATE_GEM_SHA256"))
+        package = File.realpath(candidate_package)
+        spec = Gem::Package.new(package).spec
+        build_output = "verified candidate package sha256=#{package_receipt.fetch('package_sha256')}"
+      else
+        spec = Gem::Specification.load(File.join(root, "rubyvow.gemspec"))
+        raise "could not load rubyvow.gemspec" unless spec
+        build_output = Gem::Package.build(spec, true, false, package)
+      end
       install_root = File.join(directory, "install")
       installer = Gem::Installer.at(package, install_dir: install_root, ignore_dependencies: true,
         wrappers: false, env_shebang: true)
       installer_result = installer.install
       gem_root = File.join(install_root, "gems", "rubyvow-#{spec.version}")
-      receipt = { "origin" => "local rubyvow.gemspec and source tree", "package_path" => package,
+      receipt = { "origin" => candidate_package ? "trusted T40 harness verified candidate package" : "local rubyvow.gemspec and source tree", "package_path" => package,
         "package_digest" => Digest::SHA256.file(package).hexdigest, "package_bytes" => File.size(package),
         "package_version" => spec.version.to_s, "build_output" => build_output.to_s,
         "installer_result" => installer_result.to_s, "install_root" => File.realpath(install_root),
-        "installed_gem_root" => File.realpath(gem_root) }
+        "installed_gem_root" => File.realpath(gem_root),
+        "candidate_package_manifest_sha256" => package_receipt && package_receipt.fetch("package_files_sha256") }
       executable = File.join(gem_root, "exe", "rubyvow")
       invoke = lambda do |*arguments, stdin: ""|
         Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), executable, *arguments, stdin_data: stdin)

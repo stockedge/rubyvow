@@ -89,11 +89,15 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert repaired_policy_proof.fetch("lean_checked")
         assert repaired_policy_proof.dig("admin_first_mutation", "lean_refutation_checked")
         assert_equal "NOT_PROVIDED", repaired_policy_proof.fetch("external_approval")
-        contract_approval = issue_test_only_contract_approval(source_path: repaired_policy_path,
-          fixture_path: fixture_path)
-        assert_equal "TEST_ONLY_APPROVED", contract_approval.fetch("status")
+        protected_candidate_run = !ENV["RUBYVOW_T40_CANDIDATE_GEM"].to_s.empty?
+        contract_approval = if protected_candidate_run
+          { "status" => "NOT_PROVIDED", "production_approval" => false }
+        else
+          issue_test_only_contract_approval(source_path: repaired_policy_path, fixture_path: fixture_path)
+        end
+        assert_equal(protected_candidate_run ? "NOT_PROVIDED" : "TEST_ONLY_APPROVED", contract_approval.fetch("status"))
         assert_equal false, contract_approval.fetch("production_approval")
-        assert contract_approval.fetch("negative_controls").values.all?, contract_approval.inspect
+        assert contract_approval.fetch("negative_controls").values.all?, contract_approval.inspect unless protected_candidate_run
         repair_child = verify_repaired_policy(gem_root, repaired_policy_path, fixture_path,
           repair.fetch("candidate_expression"))
         assert_equal "TESTED", repair_child.fetch("status"), repair_child.inspect
@@ -276,7 +280,9 @@ class EndToEndInstalledGemTest < Minitest::Test
         assert_equal "VERIFIED_BUILD_STAGED", verified_build.fetch("status"), verified_build.inspect
         assert_equal false, verified_build.fetch("production_approval")
         assert_equal false, verified_build.fetch("release_promotion")
-        assert_equal "TEST_ONLY_APPROVED", verified_build.fetch("approval_scope")
+        assert_equal(protected_candidate_run ? "EXTERNALLY_APPROVED" : "TEST_ONLY_APPROVED",
+          verified_build.fetch("approval_scope"))
+        assert_equal !protected_candidate_run, verified_build.fetch("approval_key_ephemeral") if verified_build.key?("approval_key_ephemeral")
         assert verified_build.fetch("artifact_mappings").all? { |mapping| mapping.fetch("digest_matches") }, verified_build.inspect
         assert verified_build.fetch("ordinary_ruby_exclusion").fetch("excluded")
         assert verified_build.fetch("ordinary_ruby_exclusion").fetch("did_not_execute")
@@ -336,7 +342,8 @@ class EndToEndInstalledGemTest < Minitest::Test
             "installed_tree_digest" => installed_gem_tree_digest(gem_root) },
           "scenarios" => {
             "A_permission" => { "status" => (policy.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
-              "finite_semantics_status" => "TESTED", "test_only_contract_approval" => contract_approval,
+              "finite_semantics_status" => "TESTED",
+              **(protected_candidate_run ? {} : { "test_only_contract_approval" => contract_approval }),
               "proof_status" => repaired_policy_proof.fetch("status"),
               "proof_scope" => repaired_policy_proof.fetch("scope"),
               "approval_status" => repair.fetch("approved") ? "APPROVED" : "NOT_APPROVED",
@@ -459,6 +466,11 @@ class EndToEndInstalledGemTest < Minitest::Test
     ordinary_path = File.join(ordinary_root, "ordinary.rb")
     File.write(ordinary_path, "File.write('ordinary-ruby-ran', 'bad')\n")
 
+    if ENV["RUBYVOW_T40_BUILD_APPROVAL_FILE"]
+      return run_externally_approved_build(gem_root: gem_root, report: report, manifest: manifest,
+        ordinary_root: ordinary_root, ordinary_path: ordinary_path)
+    end
+
     key = OpenSSL::PKey.generate_key("ED25519")
     approval = {
       "schema" => 1, "status" => "APPROVED", "approval_id" => "t40-isolated-test-key",
@@ -513,6 +525,59 @@ class EndToEndInstalledGemTest < Minitest::Test
     end
   ensure
     FileUtils.remove_entry(ordinary_root) if ordinary_root && File.directory?(ordinary_root)
+  end
+
+  def run_externally_approved_build(gem_root:, report:, manifest:, ordinary_root:, ordinary_path:)
+    approval_path = ENV.fetch("RUBYVOW_T40_BUILD_APPROVAL_FILE")
+    public_key_path = ENV.fetch("RUBYVOW_T40_BUILD_PUBLIC_KEY_FILE")
+    approval_sha256 = ENV.fetch("RUBYVOW_T40_BUILD_APPROVAL_SHA256")
+    public_key_sha256 = ENV.fetch("RUBYVOW_T40_BUILD_PUBLIC_KEY_SHA256")
+    checker_digest = ENV.fetch("RUBYVOW_T40_TRUSTED_CHECKER_DIGEST")
+    approval = JSON.parse(File.binread(approval_path), allow_duplicate_key: false)
+    raise "test-only approval cannot authorize T40 build" if approval["test_only"] == true ||
+      approval.fetch("approval_id").downcase.include?("test")
+    trusted_check = RubyVow::DependencyClosure.external_checker_approval(report: report,
+      repository_root: gem_root, checker_digest: checker_digest,
+      approval_file: approval_path, approval_sha256: approval_sha256,
+      public_key_file: public_key_path, public_key_sha256: public_key_sha256)
+    raise "trusted-side external build approval verification failed" unless trusted_check.fetch(:status) == "VALID"
+
+    Dir.mktmpdir("t40-external-approved-build-") do |directory|
+      report_path = File.join(directory, "report.json")
+      manifest_path = File.join(directory, "manifest.json")
+      output_root = File.join(directory, "output-root")
+      Dir.mkdir(output_root)
+      output_path = File.join(output_root, "candidate")
+      File.binwrite(report_path, JSON.generate(report))
+      File.binwrite(manifest_path, JSON.generate(manifest))
+      env = {
+        "RUBYVOW_TRUSTED_CHECKER_DIGEST" => checker_digest,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE" => approval_path,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256" => approval_sha256,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE" => public_key_path,
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256" => public_key_sha256
+      }
+      stdout, stderr, process = Open3.capture3(env, RbConfig.ruby, "-I", File.join(gem_root, "lib"),
+        File.join(gem_root, "exe", "rubyvow"), "build", "--verified", "--evidence", report_path,
+        "--manifest", manifest_path, "--output", output_path, "--format", "json", chdir: gem_root)
+      raise "installed-gem verified build failed: #{stderr}\n#{stdout}" unless process.success?
+      result = JSON.parse(stdout)
+      raise "verified build status differs" unless result.fetch("status") == "VERIFIED_BUILD_STAGED"
+      mappings = manifest.fetch("generated_artifacts").map do |item|
+        staged_path = File.join(output_path, item.fetch("path"))
+        { "target" => item.fetch("target"), "path" => item.fetch("path"), "digest" => item.fetch("digest"),
+          "digest_matches" => File.file?(staged_path) && Digest::SHA256.file(staged_path).hexdigest == item.fetch("digest") }
+      end
+      { "status" => result.fetch("status"), "output" => output_path,
+        "approval_scope" => "EXTERNALLY_APPROVED", "production_approval" => false,
+        "release_promotion" => false, "test_only" => false, "approval_key_ephemeral" => false,
+        "external_approval_sha256" => Digest::SHA256.file(approval_path).hexdigest,
+        "report_status" => report.fetch("status"), "artifact_mappings" => mappings,
+        "ordinary_ruby_exclusion" => { "source" => ordinary_path,
+          "excluded" => !File.exist?(File.join(output_path, "ordinary.rb")),
+          "did_not_execute" => !File.exist?(File.join(ordinary_root, "ordinary-ruby-ran")) },
+        "stdout" => stdout, "stderr" => stderr, "exit_code" => process.exitstatus }
+    end
   end
 
   def run_configured_suite(relative_test, required_env, gem_root, extra_env = {})
@@ -1026,9 +1091,11 @@ class EndToEndInstalledGemTest < Minitest::Test
 
   def write_t40_evidence(evidence)
     root = File.expand_path("../..", __dir__)
-    directory = File.join(root, "artifacts")
+    path = ENV["RUBYVOW_T40_EVIDENCE_FILE"]
+    evidence = evidence.merge("origin" => "trusted_t40_harness") if ENV["RUBYVOW_T40_CANDIDATE_GEM"]
+    directory = path ? File.dirname(path) : File.join(root, "artifacts")
     FileUtils.mkdir_p(directory)
-    path = File.join(directory, "t40-e2e.json")
+    path ||= File.join(directory, "t40-e2e.json")
     temporary = "#{path}.tmp-#{Process.pid}-#{SecureRandom.hex(6)}"
     File.write(temporary, JSON.pretty_generate(evidence) + "\n")
     File.rename(temporary, path)

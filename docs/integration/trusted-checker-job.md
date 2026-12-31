@@ -43,3 +43,43 @@ The verifier checks the signature, pins, full inventory digests, all three suite
 `bin/acceptance --suite t48` and `--suite t54` require the protected T54 receipt and its external pins (`RUBYVOW_T54_RECEIPT_FILE`, public key file, receipt/key digests, trusted/candidate commits, both inventory digests, and toolchain digest). The receipt and public key must be regular files outside the checkout. Acceptance recomputes the current candidate inventory, verifies the detached signature and all protected bindings, checks the selected T48 or T54 named test record, then reruns that suite locally. A valid receipt is evidence for the signed protected run; a local rerun is reported separately and does not set release promotion.
 
 T40 uses a distinct detached Ed25519 receipt because its installed-gem scenarios are not part of the T54 payload. Its envelope payload must use schema 1 and kind `rubyvow.t40.protected-installed-gem`, bind externally pinned trusted/candidate commits plus source, candidate, and toolchain digests, and include exact successful run records for `end_to_end_test.rb`, `t40_repaired_policy_proof_test.rb`, and `t40_second_environment_test.rb`. It records `A_permission`, `B_orders`, `B_concurrency`, `C_install_remove`, and `D_tasks_replay` as passed with evidence digests and `release_promotion: false`. Configure `RUBYVOW_T40_RECEIPT_FILE`, `RUBYVOW_T40_PUBLIC_KEY_FILE`, `RUBYVOW_T40_RECEIPT_SHA256`, `RUBYVOW_T40_PUBLIC_KEY_SHA256`, and the five `RUBYVOW_T40_*` commit/inventory/toolchain pins only in protected job configuration. The repository does not mint or sign this receipt. The current unsigned `rubyvow_t40_candidate_evidence` object is incomplete and cannot enable T40 acceptance.
+
+`tools/t40_protected_job.rb` verifies the candidate `.gem` archive file by file against the pinned candidate checkout before installation. It rejects extensions, unsafe paths, non-regular archive entries, unexpected members, untracked source substitutions, and source/payload digest mismatches. It then asks a separately provisioned unprivileged sandbox runner to execute the trusted T40 suites against that exact package. The sandbox runner is pinned by `RUBYVOW_T40_SANDBOX_RUNNER_SHA256`; its protocol requires a distinct unprivileged identity, no network, no secrets, read-only checkouts/package, and a fresh working directory. The harness receives no signing or approval material.
+
+Invocation inside the protected orchestration:
+
+```sh
+RUBYVOW_T40_TRUSTED_COMMIT="$TRUSTED_COMMIT" \
+RUBYVOW_T40_CANDIDATE_COMMIT="$CANDIDATE_COMMIT" \
+RUBYVOW_T40_SOURCE_INVENTORY_SHA256="$SOURCE_INVENTORY_SHA256" \
+RUBYVOW_T40_CANDIDATE_INVENTORY_SHA256="$CANDIDATE_INVENTORY_SHA256" \
+RUBYVOW_T40_TOOLCHAIN_SHA256="$TOOLCHAIN_SHA256" \
+RUBYVOW_T40_SANDBOX_RUNNER="$TRUSTED_SANDBOX_RUNNER" \
+RUBYVOW_T40_SANDBOX_RUNNER_SHA256="$SANDBOX_RUNNER_SHA256" \
+RUBYVOW_T40_BWRAP="/usr/bin/bwrap" \
+RUBYVOW_T40_BWRAP_SHA256="$BWRAP_SHA256" \
+RUBYVOW_T40_POSTGRES_BIN_DIR="$POSTGRES_BIN_DIR" \
+RUBYVOW_T40_INITDB_SHA256="$INITDB_SHA256" \
+RUBYVOW_T40_PG_CTL_SHA256="$PG_CTL_SHA256" \
+RUBYVOW_T40_POSTGRES_SHA256="$POSTGRES_SHA256" \
+RUBYVOW_T40_CANDIDATE_GEM_SHA256="$CANDIDATE_GEM_SHA256" \
+RUBYVOW_T40_BUILD_APPROVAL_FILE="$PUBLIC_APPROVAL_FILE" \
+RUBYVOW_T40_BUILD_APPROVAL_SHA256="$PUBLIC_APPROVAL_SHA256" \
+RUBYVOW_T40_BUILD_PUBLIC_KEY_FILE="$APPROVAL_PUBLIC_KEY_FILE" \
+RUBYVOW_T40_BUILD_PUBLIC_KEY_SHA256="$APPROVAL_PUBLIC_KEY_SHA256" \
+RUBYVOW_T40_TRUSTED_CHECKER_DIGEST="$TRUSTED_CHECKER_DIGEST" \
+ruby tools/t40_protected_job.rb \
+  --candidate-root "$GITHUB_WORKSPACE/candidate" \
+  --candidate-gem artifacts/rubyvow.gem \
+  --output "$RUNNER_TEMP/t40-payload-candidate.json"
+```
+
+The sandbox runner accepts one JSON request on stdin with protocol `rubyvow.t40.unprivileged.v1` and returns exactly `exit_code`, `stdout`, `stderr`, `evidence_json`, `unprivileged_identity`, `network_disabled`, `secrets_unavailable`, `inputs_read_only`, `postgresql_started`, `postgresql_isolated`, and `postgresql_stopped`. The end-to-end T40 suite launches the RV22 check as a child, so that outer suite receives a fresh PostgreSQL data directory and private Unix socket inside sandbox tmpfs. The runner injects a temporary local `RUBYVOW_PG_URL`, disables external networking, and stops the service before returning. No external database credentials are passed. The tool parses actual test summaries and exact method names. Candidate-generated evidence files and status claims are not inputs to payload construction. The pinned sandbox runner digest is part of the T40 toolchain digest, so `RUBYVOW_T40_TOOLCHAIN_SHA256` must cover the same runner binary used for the suite.
+
+For verified build coverage, protected orchestration supplies a detached external approval file and its pinned public key. The trusted harness checks their file digests and Ed25519 key type, then the trusted `DependencyClosure.external_checker_approval` verifier checks the signature and report, checker, environment, policy, target, and source bindings before the installed gem receives only those public files and pins. A test-only approval is rejected. The private signing key is never passed to the T40 process.
+
+The ordinary local test path retains its ephemeral approval control for nonpromoting development tests. Protected mode takes a separate branch and requires the externally pinned approval verified above; it does not use or accept the ephemeral key. T40 D also requires real cancellation/join/resource-release evidence and a successful verified build tied to that external approval digest. A protected approval, sandbox runner, and its local service provisioning must be configured by the external job. The tool creates no signature, does not grant approval, and cannot complete T40 while those prerequisites are absent.
+
+The Linux endpoint is [t40_linux_sandbox_runner.rb](../../tools/t40_linux_sandbox_runner.rb). Provision a separate trusted copy outside both checkouts and pin its bytes. It requires Bubblewrap user namespaces; it does not create system users, change permissions, install packages, or modify GitHub configuration. It fails closed if the pinned Bubblewrap or PostgreSQL binaries differ, if user/network namespaces are unavailable, or if the runtime is outside the system runtime tree. Bubblewrap clears the inherited environment, snapshots and rehashes the candidate gem and public approval inputs, mounts `/usr` and a small read-only set of system configuration paths, then mounts the trusted/candidate checkouts read-only. The request inside the sandbox uses `/trusted` and `/candidate` aliases and contains no host checkout or approval paths. Git metadata is masked, and ignored `work` and `artifacts` outputs are hidden behind fresh sandbox mounts. Sandbox tmpfs areas have fixed size ceilings. It does not mount host home directories or writable host output directories. The candidate runs as UID/GID 65534 inside user, PID, IPC, UTS, and network namespaces. RV22 gets a fresh PostgreSQL data directory in sandbox tmpfs, a private Unix socket, no host or external network, and no supplied database credentials; the runner confirms shutdown before returning.
+
+The sandbox protocol passes the exact Bubblewrap and `initdb`, `pg_ctl`, and `postgres` paths and hashes. Those binaries, the sandbox runner, Ruby/Lean/Z3/Prism, and their versions are bound by the T40 toolchain pin. The runner response is bounded and parsed by the trusted outer tool; `evidence_json` comes from the trusted end-to-end suite after it ran with the candidate package installed. On non-Linux hosts this endpoint cannot execute and the outer tool rejects the job without launching candidate code.
