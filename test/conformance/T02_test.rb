@@ -54,6 +54,70 @@ class T02InputRejectionTest < Minitest::Test
     assert_equal 1, report.dig('errors', 0, 'line')
   end
 
+  def test_comment_contract_is_not_attached_across_an_intervening_statement
+    text = <<~RUBY
+      # @vow verified (x: Integer) -> Integer
+      # @ensures result == x
+      puts :unrelated
+      def self.value(x)
+        x
+      end
+    RUBY
+    code, report = call_cli(text, ext: '.rb')
+    assert_equal 2, code
+    assert_includes report['reason_codes'], 'ORPHAN_ANNOTATION'
+  end
+
+  def test_comment_contract_cannot_attach_to_a_definition_in_another_scope
+    text = <<~RUBY
+      class Outer
+        # @vow verified (x: Integer) -> Integer
+        # @ensures result == x
+      end
+      class Inner
+        def self.value(x)
+          x
+        end
+      end
+    RUBY
+    code, report = call_cli(text, ext: '.rb')
+    assert_equal 2, code
+    assert_includes report['reason_codes'], 'ORPHAN_ANNOTATION'
+  end
+
+  def test_comment_contract_rejects_parameter_name_or_arity_mismatch
+    [
+      ['(x: Integer)', 'def self.value(y)'],
+      ['(x: Integer, y: Integer)', 'def self.value(x)']
+    ].each do |signature, definition|
+      text = <<~RUBY
+        # @vow verified #{signature} -> Integer
+        # @ensures result == 0
+        #{definition}
+          0
+        end
+      RUBY
+      code, report = call_cli(text, ext: '.rb')
+      assert_equal 2, code
+      assert_includes report['reason_codes'], 'ANNOTATION_SIGNATURE_MISMATCH'
+    end
+  end
+
+  def test_two_adjacent_comment_contracts_do_not_ambiguously_attach_to_one_method
+    text = <<~RUBY
+      # @vow verified (x: Integer) -> Integer
+      # @ensures result == x
+      # @vow verified (x: Integer) -> Integer
+      # @ensures result == x
+      def self.value(x)
+        x
+      end
+    RUBY
+    code, report = call_cli(text, ext: '.rb')
+    assert_equal 2, code
+    assert_includes report['reason_codes'], 'DUPLICATE_TARGET'
+  end
+
   def test_misspelled_ensures_is_not_silently_ignored
     text = <<~RBV
       # rubyvow: 1

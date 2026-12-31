@@ -1,13 +1,129 @@
 # frozen_string_literal: true
 
+require 'objspace'
+require 'thread'
+
 module RubyVow
   module Analysis
     module FiniteCollections
+      # Collections retain a snapshot of their members. Only values with a
+      # representation we can recursively copy are admitted; freezing an
+      # arbitrary Ruby object would leave its reachable graph mutable.
+      module ImmutableValue
+        module_function
+
+        @registered = ObjectSpace::WeakMap.new
+        @registry_lock = Mutex.new
+
+        def register(value)
+          reject_singleton_methods!(value)
+          @registry_lock.synchronize { @registered[value] = true }
+        end
+
+        def copy(value, active = {})
+          return copy_finite_collection(value, active) if finite_collection?(value)
+          reject_singleton_methods!(value)
+          case value
+          when NilClass, TrueClass, FalseClass, Integer, Float, Symbol
+            value
+          when String
+            raise TypeError, 'String subclasses are not supported in immutable collections' unless exact_instance?(value, String)
+            value.dup.freeze
+          when Array
+            raise TypeError, 'Array subclasses are not supported in immutable collections' unless exact_instance?(value, Array)
+            copy_container(value, active) { value.map { |item| copy(item, active) }.freeze }
+          when Hash
+            raise TypeError, 'Hash subclasses are not supported in immutable collections' unless exact_instance?(value, Hash)
+            validate_hash!(value)
+            copy_container(value, active) do
+              value.each_pair.each_with_object({}) do |(key, item), result|
+                result[copy(key, active)] = copy(item, active)
+              end.freeze
+            end
+          else
+            raise TypeError, "unsupported mutable collection value: #{value.class}"
+          end
+        end
+
+        def finite_collection?(value)
+          exact_instance?(value, Sequence) || exact_instance?(value, FiniteSet) || exact_instance?(value, FiniteMap)
+        end
+
+        def copy_finite_collection(value, active)
+          reject_singleton_methods!(value)
+          trusted = @registry_lock.synchronize { @registered[value] == true }
+          unless trusted && frozen_object?(value)
+            raise TypeError, 'untrusted or mutable RubyVow collection in immutable collection'
+          end
+          copy_container(value, active) do
+            case value
+            when Sequence
+              backing = value.instance_variable_get(:@values)
+              validate_backing_array!(backing)
+              Sequence.new(backing)
+            when FiniteSet
+              backing = value.instance_variable_get(:@values)
+              validate_backing_array!(backing)
+              FiniteSet.new(backing)
+            when FiniteMap
+              backing = value.instance_variable_get(:@entries)
+              unless backing.instance_of?(Hash) && backing.frozen?
+                raise TypeError, 'invalid RubyVow Map backing storage'
+              end
+              validate_hash!(backing)
+              FiniteMap.new(backing)
+            end
+          end
+        end
+
+        def validate_backing_array!(backing)
+          unless exact_instance?(backing, Array) && frozen_object?(backing)
+            raise TypeError, 'invalid RubyVow collection backing storage'
+          end
+          reject_singleton_methods!(backing)
+        end
+
+        def validate_hash!(value)
+          reject_singleton_methods!(value)
+          raise TypeError, 'identity hashes are not supported in immutable collections' if value.compare_by_identity?
+          raise TypeError, 'Hash default procs are not supported in immutable collections' if value.default_proc
+          raise TypeError, 'Hash defaults are not supported in immutable collections' unless value.default.nil?
+        end
+
+        def reject_singleton_methods!(value)
+          methods = Object.instance_method(:singleton_methods).bind_call(value, false)
+          return if methods.empty?
+          raise TypeError, 'singleton methods are not supported in immutable collections'
+        end
+
+        def exact_instance?(value, type)
+          Object.instance_method(:instance_of?).bind_call(value, type)
+        end
+
+        def frozen_object?(value)
+          Object.instance_method(:frozen?).bind_call(value)
+        end
+
+        def copy_container(value, active)
+          identity = value.object_id
+          raise TypeError, 'cyclic values are not supported in immutable collections' if active.key?(identity)
+          active[identity] = true
+          begin
+            yield
+          ensure
+            active.delete(identity)
+          end
+        end
+        private_class_method :register, :copy_finite_collection, :validate_backing_array!, :validate_hash!,
+          :reject_singleton_methods!, :exact_instance?, :frozen_object?, :copy_container
+      end
+
       class Sequence
         attr_reader :values
         def initialize(values)
-          raise TypeError, 'Seq values must be an Array' unless values.is_a?(Array)
-          @values = values.map { |v| deep_freeze(v) }.freeze
+          raise TypeError, 'Seq values must be an Array' unless Object.instance_method(:instance_of?).bind_call(values, Array)
+          @values = ImmutableValue.copy(values)
+          ImmutableValue.send(:register, self)
           freeze
         end
         def size = values.size
@@ -22,30 +138,36 @@ module RubyVow
         def forall(&predicate) = quantify(:all?, &predicate)
         def exists(&predicate) = quantify(:any?, &predicate)
         def subset_of?(other)
-          raise TypeError, 'subset_of? requires Seq or Set' unless other.is_a?(Sequence) || other.is_a?(FiniteSet)
+          unless Object.instance_method(:instance_of?).bind_call(other, Sequence) ||
+              Object.instance_method(:instance_of?).bind_call(other, FiniteSet)
+            raise TypeError, 'subset_of? requires Seq or Set'
+          end
+          other = ImmutableValue.copy(other)
           values.uniq.all? { |value| other.values.include?(value) }
         end
         def disjoint?(other)
-          raise TypeError, 'disjoint? requires Seq or Set' unless other.is_a?(Sequence) || other.is_a?(FiniteSet)
+          unless Object.instance_method(:instance_of?).bind_call(other, Sequence) ||
+              Object.instance_method(:instance_of?).bind_call(other, FiniteSet)
+            raise TypeError, 'disjoint? requires Seq or Set'
+          end
+          other = ImmutableValue.copy(other)
           values.none? { |value| other.values.include?(value) }
         end
         def append(other)
-          raise TypeError, 'append requires Seq' unless other.is_a?(Sequence)
+          raise TypeError, 'append requires Seq' unless Object.instance_method(:instance_of?).bind_call(other, Sequence)
+          other = ImmutableValue.copy(other)
           self.class.new(values + other.values)
         end
         def to_set = FiniteSet.new(values)
         def each(&block) = values.each(&block)
-        private
-        def deep_freeze(value)
-          case value
-          when String then value.dup.freeze
-          when Array then value.map { |item| deep_freeze(item) }.freeze
-          when Hash then value.to_h { |key, item| [deep_freeze(key), deep_freeze(item)] }.freeze
-          else
-            value.freeze if value.respond_to?(:freeze)
-            value
-          end
+        def ==(other) = eql?(other)
+        def eql?(other)
+          return false unless Object.instance_method(:instance_of?).bind_call(other, Sequence)
+          values.eql?(ImmutableValue.copy(other).values)
+        rescue TypeError
+          false
         end
+        def hash = [self.class, values].hash
         def quantify(method, &predicate)
           raise ArgumentError, 'quantifier predicate is required' unless predicate
           values.public_send(method) do |value|
@@ -59,33 +181,41 @@ module RubyVow
       class FiniteSet
         attr_reader :values
         def initialize(values)
-          raise TypeError, 'Set values must be an Array' unless values.is_a?(Array)
-          @values = values.map { |value| deep_freeze(value) }.uniq.freeze
+          raise TypeError, 'Set values must be an Array' unless Object.instance_method(:instance_of?).bind_call(values, Array)
+          @values = ImmutableValue.copy(values).uniq.freeze
+          ImmutableValue.send(:register, self)
           freeze
         end
         def size = values.size
-        def include?(value) = values.include?(value)
+        def include?(value) = values.include?(ImmutableValue.copy(value))
         def subset_of?(other)
-          raise TypeError, 'subset_of? requires Set or Seq' unless other.is_a?(FiniteSet) || other.is_a?(Sequence)
+          unless Object.instance_method(:instance_of?).bind_call(other, FiniteSet) ||
+              Object.instance_method(:instance_of?).bind_call(other, Sequence)
+            raise TypeError, 'subset_of? requires Set or Seq'
+          end
+          other = ImmutableValue.copy(other)
           values.all? { |value| other.values.include?(value) }
         end
         def disjoint?(other)
-          raise TypeError, 'disjoint? requires Set or Seq' unless other.is_a?(FiniteSet) || other.is_a?(Sequence)
+          unless Object.instance_method(:instance_of?).bind_call(other, FiniteSet) ||
+              Object.instance_method(:instance_of?).bind_call(other, Sequence)
+            raise TypeError, 'disjoint? requires Set or Seq'
+          end
+          other = ImmutableValue.copy(other)
           values.none? { |value| other.values.include?(value) }
         end
         def forall(&predicate) = quantify(:all?, &predicate)
         def exists(&predicate) = quantify(:any?, &predicate)
-        private
-        def deep_freeze(value)
-          case value
-          when String then value.dup.freeze
-          when Array then value.map { |item| deep_freeze(item) }.freeze
-          when Hash then value.to_h { |key, item| [deep_freeze(key), deep_freeze(item)] }.freeze
-          else
-            value.freeze if value.respond_to?(:freeze)
-            value
-          end
+        def ==(other) = eql?(other)
+        def eql?(other)
+          return false unless Object.instance_method(:instance_of?).bind_call(other, FiniteSet)
+          candidate = ImmutableValue.copy(other)
+          values.length == candidate.values.length &&
+            values.all? { |value| candidate.values.any? { |item| value.eql?(item) } }
+        rescue TypeError
+          false
         end
+        def hash = [self.class, values.length, values.sum(&:hash)].hash
         def quantify(method, &predicate)
           raise ArgumentError, 'quantifier predicate is required' unless predicate
           values.public_send(method) do |value|
@@ -302,27 +432,25 @@ module RubyVow
       class FiniteMap
         attr_reader :entries
         def initialize(entries)
-          raise TypeError, 'Map entries must be a Hash' unless entries.is_a?(Hash)
-          @entries = entries.to_h { |key, value| [freeze_value(key), freeze_value(value)] }.freeze
+          raise TypeError, 'Map entries must be a Hash' unless Object.instance_method(:instance_of?).bind_call(entries, Hash)
+          @entries = ImmutableValue.copy(entries)
+          ImmutableValue.send(:register, self)
           freeze
         end
         def keys = Sequence.new(entries.keys)
-        def key?(key) = entries.key?(key)
+        def key?(key) = entries.key?(ImmutableValue.copy(key))
         def fetch(key)
-          raise KeyError, "missing key #{key.inspect}" unless key?(key)
-          entries.fetch(key)
+          copied_key = ImmutableValue.copy(key)
+          raise KeyError, "missing key #{key.inspect}" unless entries.key?(copied_key)
+          entries.fetch(copied_key)
         end
-        private
-        def freeze_value(value)
-          case value
-          when String then value.dup.freeze
-          when Array then value.map { |item| freeze_value(item) }.freeze
-          when Hash then value.to_h { |key, item| [key.freeze, freeze_value(item)] }.freeze
-          else
-            value.freeze if value.respond_to?(:freeze)
-            value
-          end
+        def ==(other) = eql?(other)
+        def eql?(other)
+          Object.instance_method(:instance_of?).bind_call(other, FiniteMap) && entries.eql?(ImmutableValue.copy(other).entries)
+        rescue TypeError
+          false
         end
+        def hash = [self.class, entries].hash
       end
 
       module_function

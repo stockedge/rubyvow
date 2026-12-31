@@ -465,22 +465,28 @@ module RubyVow
             end
             cursor += 1
           end
-          contracts << { line: line_no, mode: first[1], params: first[2], return_type: first[3].strip, clauses: clauses }
+          contracts << { line: line_no, end_line: cursor - 1, mode: first[1], params: first[2], return_type: first[3].strip, clauses: clauses }
         end
-        defs = []
-        walk_defs(parsed.value, nil, defs)
+        defs, lexical_scopes = comment_contract_definitions(parsed.value)
         methods = contracts.filter_map do |contract|
-          def_line = (contract[:line] + 1..source.lines.length).find do |ln|
-            source.lines[ln - 1]&.match?(/^\s*def\s/)
+          contract_scope = lexical_scopes.select do |scope|
+            scope[:start_line] <= contract[:line] && contract[:line] <= scope[:end_line]
+          end.sort_by { |scope| [scope[:start_line], -scope[:end_line]] }.map { |scope| scope[:node].object_id }
+          adjacent = defs.select do |definition|
+            definition[:line] == contract[:end_line] + 1 && definition[:scope] == contract_scope
           end
-          definition = defs.find { |d| d[:line] == def_line }
-          unless definition
+          unless adjacent.one?
             errors << { code: 'ORPHAN_ANNOTATION', message: 'Comment contract is not attached to a method definition', line: contract[:line], column: 0 }
             next
           end
+          definition = adjacent.first
           params = contract[:params].split(',').map do |item|
             p = item.strip.match(/\A([a-z_]\w*)\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*\??)\z/)
             p && { name: p[1], type: p[2], ownership: nil }
+          end
+          unless params.all? && params.map { |parameter| parameter[:name] } == definition[:parameter_names]
+            errors << { code: 'ANNOTATION_SIGNATURE_MISMATCH', message: 'Comment contract parameter names must match the adjacent Ruby method signature in order', line: contract[:line], column: 0 }
+            next
           end
           unless params.all? && params.all? { |p| p[:type] == 'Integer' } && contract[:return_type] == 'Integer'
             errors << { code: 'UNSUPPORTED_TYPES', message: 'The initial verification kernel supports Integer parameters and results', line: contract[:line], column: 0 }
@@ -488,18 +494,18 @@ module RubyVow
           end
           body = definition[:body]
           unless body
-            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected a nonempty method body', line: def_line, column: 0 }
+            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected a nonempty method body', line: definition[:line], column: 0 }
             next
           end
           body_parse = Prism.parse(body)
           unless body_parse.success? && body_parse.value.statements.body.length == 1
-            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in method body', line: def_line, column: 0 }
+            errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in method body', line: definition[:line], column: 0 }
             next
           end
           {
             mode: contract[:mode], target: definition[:target], name: definition[:name], class_name: definition[:class_name],
             singleton: definition[:singleton], params: params, return_type: contract[:return_type], clauses: contract[:clauses],
-            body: body.strip, body_line: def_line + 1, header_line: contract[:line]
+            body: body.strip, body_line: definition[:line] + 1, header_line: contract[:line]
           }
         end
         duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
@@ -508,6 +514,54 @@ module RubyVow
           errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
         end
         Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+      end
+
+      # Comments are not nodes in Prism's AST. Attach them only to a method
+      # immediately following the complete annotation block in the same lexical
+      # scope, so a distant or nested definition cannot inherit a contract.
+      def comment_contract_definitions(root)
+        definitions = []
+        scopes = []
+        walk = lambda do |node, scope_path, klass|
+          return unless node.respond_to?(:child_nodes)
+          current_class = klass
+          if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+            current_class = node.constant_path&.location&.slice
+          end
+          if lexical_scope_node?(node)
+            location = node.location
+            scopes << { node: node, start_line: location.start_line, end_line: location.end_line }
+          end
+          if node.is_a?(Prism::DefNode)
+            singleton = node.receiver.is_a?(Prism::SelfNode)
+            definitions << { node: node, line: node.location.start_line,
+                             scope: scope_path.map(&:object_id), parameter_names: ruby_parameter_names(node),
+                             name: node.name.to_s, class_name: current_class, singleton: singleton,
+                             target: [current_class, singleton ? '.' : '#', node.name].compact.join,
+                             body: node.body&.location&.slice }
+          end
+          nested_path = lexical_scope_node?(node) ? scope_path + [node] : scope_path
+          node.child_nodes.compact.each { |child| walk.call(child, nested_path, current_class) }
+        end
+        walk.call(root, [], nil)
+        [definitions, scopes]
+      end
+
+      def lexical_scope_node?(node)
+        node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode) ||
+          node.is_a?(Prism::SingletonClassNode) || node.is_a?(Prism::DefNode) ||
+          node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+      end
+
+      def ruby_parameter_names(definition)
+        parameters = definition.parameters
+        return [] unless parameters
+        nodes = parameters.child_nodes.compact
+        supported = nodes.all? do |node|
+          node.is_a?(Prism::RequiredParameterNode) || node.is_a?(Prism::RequiredKeywordParameterNode)
+        end
+        return [:unsupported_signature] unless supported
+        nodes.map { |node| node.name.to_s }
       end
 
       def walk_defs(node, klass, out)

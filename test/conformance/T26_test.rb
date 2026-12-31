@@ -43,6 +43,130 @@ class T26FiniteCollectionsTest < Minitest::Test
     assert immutable.fetch('mutable-key').frozen?
   end
 
+  def test_collection_snapshots_recursively_copy_nested_aliases_and_map_keys
+    nested = +'before'
+    source = [nested]
+    sequence = FC::Sequence.new([source])
+    set = FC::FiniteSet.new([source])
+
+    key_child = [+'key-before']
+    key = [:nested, key_child]
+    value_child = [+'value-before']
+    map = FC::FiniteMap.new(key => value_child)
+
+    nested.replace('after')
+    key_child.first.replace('key-after')
+    value_child.first.replace('value-after')
+
+    assert_equal [['before']], sequence.values
+    assert_equal [['before']], set.values
+    assert_equal ['value-before'], map.fetch([:nested, ['key-before']])
+    assert_equal [:nested, ['key-before']], map.keys.values.first
+    refute nested.frozen?
+    refute key_child.first.frozen?
+    refute value_child.first.frozen?
+  end
+
+  def test_collection_constructors_reject_custom_objects_without_freezing_them
+    item_type = Struct.new(:children)
+    item = item_type.new([1])
+
+    assert_raises(TypeError) { FC::Sequence.new([item]) }
+    assert_raises(TypeError) { FC::FiniteSet.new([item]) }
+    assert_raises(TypeError) { FC::FiniteMap.new('item' => item) }
+    assert_raises(TypeError) { FC::FiniteMap.new(item => 1) }
+    refute item.frozen?
+    item.children << 2
+    assert_equal [1, 2], item.children
+  end
+
+  def test_collection_constructors_reject_cycles_in_values_and_keys
+    array_cycle = []
+    array_cycle << array_cycle
+    hash_cycle = {}
+    hash_cycle['self'] = hash_cycle
+
+    assert_raises(TypeError) { FC::Sequence.new([array_cycle]) }
+    assert_raises(TypeError) { FC::FiniteSet.new([hash_cycle]) }
+    assert_raises(TypeError) { FC::FiniteMap.new('cycle' => array_cycle) }
+
+    cyclic_key = []
+    cyclic_key << cyclic_key
+    # Ruby duplicates and freezes Array hash keys, but leaves this nested cycle
+    # reachable through the original array object.
+    source = {}
+    source[cyclic_key] = :value
+    assert_raises(TypeError) { FC::FiniteMap.new(source) }
+  end
+
+  def test_identity_hashes_fail_closed
+    source = {}.compare_by_identity
+    source[+'same'] = 1
+    source[+'same'] = 2
+
+    assert_raises(TypeError) { FC::FiniteMap.new(source) }
+    assert_raises(TypeError) { FC::Sequence.new([source]) }
+  end
+
+  def test_nested_rubyvow_collections_are_snapshotted_and_structurally_hashable
+    first_sequence = FC::Sequence.new([1, FC::Sequence.new([2, 'x'])])
+    equal_sequence = FC::Sequence.new([1, FC::Sequence.new([2, 'x'])])
+    refute_same first_sequence, FC::Sequence.new([1, FC::Sequence.new([2, 'x'])])
+    assert_equal first_sequence, equal_sequence
+    assert_equal first_sequence.hash, equal_sequence.hash
+
+    first_set = FC::FiniteSet.new([:a, :b])
+    equal_set = FC::FiniteSet.new([:b, :a, :a])
+    assert_equal first_set, equal_set
+    assert_equal first_set.hash, equal_set.hash
+
+    nested_map = FC::FiniteMap.new(FC::Sequence.new([1, 2]) => first_set)
+    assert_equal first_set, nested_map.fetch(FC::Sequence.new([1, 2]))
+    assert_equal nested_map, FC::FiniteMap.new(FC::Sequence.new([1, 2]) => equal_set)
+    assert_equal nested_map.hash, FC::FiniteMap.new(FC::Sequence.new([1, 2]) => equal_set).hash
+
+    deduplicated = FC::FiniteSet.new([first_sequence, equal_sequence])
+    assert_equal 1, deduplicated.size
+    nested_key_map = FC::FiniteMap.new(first_sequence => :kept)
+    assert_equal :kept, nested_key_map.fetch(equal_sequence)
+  end
+
+  def test_unregistered_or_mutable_rubyvow_collection_instances_are_rejected
+    forged = FC::Sequence.allocate
+    forged.instance_variable_set(:@values, [].freeze)
+    forged.freeze
+    assert_raises(TypeError) { FC::Sequence.new([forged]) }
+
+    mutable = FC::FiniteSet.allocate
+    mutable.instance_variable_set(:@values, [].freeze)
+    assert_raises(TypeError) { FC::Sequence.new([mutable]) }
+  end
+
+  def test_singleton_methods_and_hash_defaults_fail_closed_without_invocation
+    calls = 0
+    custom_array = []
+    custom_array.define_singleton_method(:map) do |&block|
+      calls += 1
+      super(&block)
+    end
+    assert_raises(TypeError) { FC::Sequence.new(custom_array) }
+    assert_equal 0, calls
+
+    default_hash = Hash.new { calls += 1; raise 'default proc ran' }
+    default_hash['present'] = 1
+    assert_raises(TypeError) { FC::FiniteMap.new(default_hash) }
+    assert_equal 0, calls
+
+    default_value_hash = Hash.new([])
+    default_value_hash['present'] = 1
+    assert_raises(TypeError) { FC::FiniteMap.new(default_value_hash) }
+
+    key = Object.new
+    source = { key => 1 }
+    key.define_singleton_method(:hash) { raise 'custom hash ran' }
+    assert_raises(TypeError) { FC::FiniteMap.new(source) }
+  end
+
   def test_prism_lowered_collection_and_quantifier_syntax
     xs = FC::Sequence.new([1, 2, 3])
     assert_equal 6, FC::Expression.new('xs.sum').evaluate('xs' => xs)
