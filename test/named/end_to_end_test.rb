@@ -320,6 +320,7 @@ class EndToEndInstalledGemTest < Minitest::Test
           assert_includes policy.fetch("output"), "T40_REPAIRED_POLICY_LOADED="
           assert_includes policy.fetch("output"), "T40_REPAIRED_RACK=8:PASS"
           assert_includes policy.fetch("output"), "T40_PHASE=language BOOL_ROWS=8"
+          assert_includes policy.fetch("output"), "DENIED_UPDATES=0 MUTANT_UPDATES=1"
           assert_includes policy.fetch("output"), "BOOL_ROWS=8"
           assert_includes policy.fetch("output"), "MUTANT=204:approved"
           assert_includes policy.fetch("output"), "GEM_REMOVED=403:pending"

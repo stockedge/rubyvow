@@ -40,11 +40,24 @@ class T12Test < Minitest::Test
       rack.post("/documents/#{document.id}/authorize#{query}",
                 "HTTP_X_ACTOR_ID" => actor.id.to_s, "HTTP_HOST" => "example.test")
     end
+    request_with_document_update_trace = ->(call) do
+      updates = []
+      subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+        sql = payload[:sql].to_s
+        updates << sql if sql.match?(/\A\s*UPDATE\b/i) && sql.match?(/\bdocuments\b/i)
+      end
+      begin
+        [call.call, updates]
+      ensure
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      end
+    end
 
-    baseline = request.call
+    baseline, baseline_updates = request_with_document_update_trace.call(request)
     baseline_state = Document.find(document.id).status
     abort "baseline denied result mismatch: #{baseline.status}/#{baseline_state}" unless
       baseline.status == 403 && baseline_state == "pending"
+    abort "denied request reached protected document update: #{baseline_updates.inspect}" unless baseline_updates.empty?
 
     require "rubyvow"
     installed_gem = Gem.loaded_specs.fetch("rubyvow")
@@ -85,12 +98,14 @@ class T12Test < Minitest::Test
         actor = User.create!(tenant_id: row.fetch("same_tenant") ? 10 : 20, admin: row.fetch("admin"))
         document = Document.create!(tenant_id: 10,
           owner_id: row.fetch("owner") ? actor.id : actor.id + 10_000, status: "pending")
-        response = request.call
+        response, updates = request_with_document_update_trace.call(request)
         actual = response.status == 204
         state = Document.find(document.id).status
         expected = row.fetch("allowed")
         abort "T40 repaired Rack policy mismatch for #{row.inspect}: #{response.status}/#{state}" unless
           actual == expected && state == (expected ? "approved" : "pending")
+        abort "T40 repaired Rack update ordering mismatch for #{row.inspect}: #{updates.inspect}" unless
+          updates.length == (expected ? 1 : 0)
       end
       actor = saved_actor
       document = saved_document
@@ -123,9 +138,10 @@ class T12Test < Minitest::Test
     abort "reload changed authorization behavior: status=#{reload_stage.status} body=#{reload_stage.body.inspect} state=#{reload_state}" unless
       reload_stage.status == baseline.status && reload_state == "pending"
 
-    mutant = request.call("?mutant=1")
+    mutant, mutant_updates = request_with_document_update_trace.call(-> { request.call("?mutant=1") })
     mutant_state = Document.find(document.id).status
-    abort "admin-before-tenant mutant did not expose counterexample" unless mutant.status == 204 && mutant_state == "approved"
+    abort "admin-before-tenant mutant did not expose counterexample" unless
+      mutant.status == 204 && mutant_state == "approved" && mutant_updates.length == 1
 
     require "rspec/core"
     rspec_status = RSpec::Core::Runner.run([spec_path])
@@ -161,7 +177,7 @@ class T12Test < Minitest::Test
     abort "removed-gem Rails probe failed: #{removed_err} #{removed_out}" unless removed_status.success?
     puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
           "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
-          "MUTANT=#{mutant.status}:#{mutant_state} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS GEM_REMOVED=403:pending GEMSPEC=ABSENT"].join(" ")
+          "MUTANT=#{mutant.status}:#{mutant_state} DENIED_UPDATES=#{baseline_updates.length} MUTANT_UPDATES=#{mutant_updates.length} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS GEM_REMOVED=403:pending GEMSPEC=ABSENT"].join(" ")
   RUBY
 
   def test_ir_counterexample_detects_admin_before_tenant_check
@@ -217,7 +233,7 @@ class T12Test < Minitest::Test
                                               base_gem_path.strip)
       assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
-      assert_includes stdout, "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
+      assert_includes stdout, "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
       assert_includes stdout, "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
       if repaired_policy && !repaired_policy.empty?
         assert_includes stdout, "T40_REPAIRED_POLICY_LOADED=#{Digest::SHA256.file(repaired_policy).hexdigest}"
@@ -227,7 +243,7 @@ class T12Test < Minitest::Test
       required_markers = [
         "RUBYVOW_LOAD_AUDIT=PASS",
         "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403",
-        "MUTANT=204:approved CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS",
+        "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS",
         "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
       ]
       required_markers.each do |marker|
