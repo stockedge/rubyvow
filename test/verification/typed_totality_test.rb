@@ -13,6 +13,9 @@ class TypedTotalityTest < Minitest::Test
     assert_includes source, "theorem typed_k_observation_total_unique"
     assert_includes source, "theorem typed_ir_observation_total_unique"
     assert_includes source, "theorem typed_variable_and_binding_example_is_total"
+    assert_includes source, "theorem typed_echo_call_has_a_unique_typed_result"
+    assert_includes source, "theorem typed_exceptional_call_has_a_unique_typed_exception"
+    assert_includes source, "theorem explicit_raise_has_a_unique_typed_exception"
     assert_includes source, "theorem unbound_variable_has_no_contextual_typing"
 
     lean = ENV["RUBYVOW_LEAN"]

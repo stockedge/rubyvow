@@ -916,6 +916,161 @@ theorem typed_ir_observation_total_unique (functions : StaticCall) {context : Ty
     apply uniqueK other
     exact correspondence.trans evaluatedIR
 
+inductive KOutcomeType where
+  | normal (valueType : KType)
+  | raised (exception : String)
+deriving Repr, DecidableEq
+
+inductive HasTypedOutcome : Outcome → KOutcomeType → Prop where
+  | normal {value : Value} {valueType : KType} :
+      HasValueType value valueType → HasTypedOutcome (.normal value) (.normal valueType)
+  | raised (exception : String) : HasTypedOutcome (.raised exception) (.raised exception)
+
+structure KCallSignature where
+  argumentType : KType
+  outcomeType : KOutcomeType
+deriving Repr, DecidableEq
+
+abbrev KCallContext := String → Option KCallSignature
+
+def CallsRespectTypes (functions : StaticCall) (signatures : KCallContext) : Prop :=
+  ∀ name signature argument,
+    signatures name = some signature → HasValueType argument signature.argumentType →
+      HasTypedOutcome (functions name argument) signature.outcomeType
+
+inductive KOutcomeTyped (context : TypeContext) (signatures : KCallContext) : KExpr → KOutcomeType → Prop where
+  | normal {source : KExpr} {valueType : KType} :
+      KTypedIn context source valueType → KOutcomeTyped context signatures source (.normal valueType)
+  | raise (exception : String) :
+      KOutcomeTyped context signatures (.raise exception) (.raised exception)
+  | call (name : String) {argument : KExpr} {argumentType : KType} {outcomeType : KOutcomeType} :
+      KTypedIn context argument argumentType →
+      signatures name = some ⟨argumentType, outcomeType⟩ →
+      KOutcomeTyped context signatures (.call name argument) outcomeType
+
+theorem typed_call_or_raise_evaluation_total_unique (functions : StaticCall) (signatures : KCallContext)
+    (callsTyped : CallsRespectTypes functions signatures) {context : TypeContext}
+    {source : KExpr} {outcomeType : KOutcomeType}
+    (typed : KOutcomeTyped context signatures source outcomeType)
+    (environment : Environment) (environmentTyped : HasTypedEnvironment environment context) :
+    ∃ outcome, evalK functions environment source = outcome ∧ HasTypedOutcome outcome outcomeType ∧
+      ∀ other, evalK functions environment source = other → other = outcome := by
+  cases typed with
+  | normal expressionTyped =>
+      rcases typed_k_evaluation_is_normal_in functions expressionTyped environment environmentTyped with
+        ⟨value, evaluated, valueTyped⟩
+      refine ⟨.normal value, evaluated, .normal valueTyped, ?_⟩
+      intro other otherEvaluation
+      rw [evaluated] at otherEvaluation
+      cases other with
+      | normal otherValue =>
+          have sameValue := Outcome.normal.inj otherEvaluation
+          congr 1
+          exact sameValue.symm
+      | raised exception => cases otherEvaluation
+      | invalid => cases otherEvaluation
+  | raise exception =>
+      refine ⟨.raised exception, rfl, .raised exception, ?_⟩
+      intro other otherEvaluation
+      exact otherEvaluation.symm
+  | call name argumentTyped signatureTyped =>
+      rename_i argumentExpr argumentType
+      rcases typed_k_evaluation_is_normal_in functions argumentTyped environment environmentTyped with
+        ⟨argument, argumentEval, argumentValueTyped⟩
+      have resultTyped := callsTyped name _ argument signatureTyped argumentValueTyped
+      have callEvaluation : evalK functions environment (.call name argumentExpr) = functions name argument := by
+        simp [evalK, argumentEval]
+      refine ⟨functions name argument, callEvaluation, resultTyped, ?_⟩
+      intro other otherEvaluation
+      rw [callEvaluation] at otherEvaluation
+      exact otherEvaluation.symm
+
+def typedEchoContext : KCallContext := fun name =>
+  if name = "echo_int" then some ⟨.integer, .normal .integer⟩ else none
+
+def typedEchoFunction : StaticCall := fun name argument =>
+  if name = "echo_int" then .normal argument else .invalid
+
+theorem typedEchoFunction_respects : CallsRespectTypes typedEchoFunction typedEchoContext := by
+  intro name signature argument hasSignature argumentTyped
+  simp [typedEchoContext] at hasSignature
+  rcases hasSignature with ⟨nameIsEcho, signatureIsEcho⟩
+  subst name
+  subst signature
+  simp [typedEchoFunction, HasTypedOutcome.normal, argumentTyped]
+
+theorem typed_echo_call_has_a_unique_typed_result :
+    ∃ outcome, evalK typedEchoFunction [("input", .integer 8)]
+      (.call "echo_int" (.variable "input")) = outcome ∧
+      HasTypedOutcome outcome (.normal .integer) ∧
+      ∀ other, evalK typedEchoFunction [("input", .integer 8)]
+        (.call "echo_int" (.variable "input")) = other → other = outcome := by
+  have argumentTyped : KTypedIn (extendTypeContext emptyTypeContext "input" .integer)
+      (.variable "input") .integer := KTypedIn.var _ _ _ rfl
+  have callTyped : KOutcomeTyped (extendTypeContext emptyTypeContext "input" .integer)
+      typedEchoContext (.call "echo_int" (.variable "input")) (.normal .integer) :=
+    KOutcomeTyped.call "echo_int" argumentTyped rfl
+  have environmentTyped : HasTypedEnvironment [("input", .integer 8)]
+      (extendTypeContext emptyTypeContext "input" .integer) := by
+    intro name type htype
+    by_cases same : name = "input"
+    · subst name
+      simp [extendTypeContext] at htype
+      subst type
+      exact ⟨.integer 8, by simp [lookup], .integer 8⟩
+    · simp [extendTypeContext, same, emptyTypeContext] at htype
+  apply typed_call_or_raise_evaluation_total_unique typedEchoFunction typedEchoContext
+    typedEchoFunction_respects callTyped [("input", .integer 8)] environmentTyped
+
+def typedFailureContext : KCallContext := fun name =>
+  if name = "fail_int" then some ⟨.integer, .raised "DomainError"⟩ else none
+
+def typedFailureFunction : StaticCall := fun name _ =>
+  if name = "fail_int" then .raised "DomainError" else .invalid
+
+theorem typedFailureFunction_respects : CallsRespectTypes typedFailureFunction typedFailureContext := by
+  intro name signature argument hasSignature _
+  simp [typedFailureContext] at hasSignature
+  rcases hasSignature with ⟨nameIsFailure, signatureIsFailure⟩
+  subst name
+  subst signature
+  exact .raised "DomainError"
+
+theorem typed_exceptional_call_has_a_unique_typed_exception :
+    ∃ outcome, evalK typedFailureFunction [("input", .integer 8)]
+      (.call "fail_int" (.variable "input")) = outcome ∧
+      HasTypedOutcome outcome (.raised "DomainError") ∧
+      ∀ other, evalK typedFailureFunction [("input", .integer 8)]
+        (.call "fail_int" (.variable "input")) = other → other = outcome := by
+  have argumentTyped : KTypedIn (extendTypeContext emptyTypeContext "input" .integer)
+      (.variable "input") .integer := KTypedIn.var _ _ _ rfl
+  have callTyped : KOutcomeTyped (extendTypeContext emptyTypeContext "input" .integer)
+      typedFailureContext (.call "fail_int" (.variable "input")) (.raised "DomainError") :=
+    KOutcomeTyped.call "fail_int" argumentTyped rfl
+  have environmentTyped : HasTypedEnvironment [("input", .integer 8)]
+      (extendTypeContext emptyTypeContext "input" .integer) := by
+    intro name type htype
+    by_cases same : name = "input"
+    · subst name
+      simp [extendTypeContext] at htype
+      subst type
+      exact ⟨.integer 8, by simp [lookup], .integer 8⟩
+    · simp [extendTypeContext, same, emptyTypeContext] at htype
+  exact typed_call_or_raise_evaluation_total_unique typedFailureFunction typedFailureContext
+    typedFailureFunction_respects callTyped [("input", .integer 8)] environmentTyped
+
+theorem explicit_raise_has_a_unique_typed_exception :
+    ∃ outcome, evalK typedEchoFunction [] (.raise "DomainError") = outcome ∧
+      HasTypedOutcome outcome (.raised "DomainError") ∧
+      ∀ other, evalK typedEchoFunction [] (.raise "DomainError") = other → other = outcome := by
+  have typed : KOutcomeTyped emptyTypeContext typedEchoContext
+      (.raise "DomainError") (.raised "DomainError") := KOutcomeTyped.raise "DomainError"
+  have emptyTyped : HasTypedEnvironment [] emptyTypeContext := by
+    intro name type impossible
+    simp [emptyTypeContext] at impossible
+  exact typed_call_or_raise_evaluation_total_unique typedEchoFunction typedEchoContext
+    typedEchoFunction_respects typed [] emptyTyped
+
 theorem typed_variable_and_binding_example_is_total :
     ∃ value, evalK (fun _ _ => .invalid) [("input", .integer 4)]
       (.bind "local" (.variable "input") (.add (.variable "local") (.integer 3))) = .normal value ∧
