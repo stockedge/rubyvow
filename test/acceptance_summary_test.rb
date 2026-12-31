@@ -279,6 +279,8 @@ class AcceptanceSummaryTest < Minitest::Test
       test/conformance/T35_test.rb
       test/verification/prism_bridge_test.rb
       test/verification/t35_bridge_matrix_test.rb
+      test/named/full_k_proof_test.rb
+      test/lean/k_semantics_totality_test.rb
     ]
     expected_sources = %w[lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean]
     assert_equal expected_tests, RubyVow::Acceptance::T35_TESTS

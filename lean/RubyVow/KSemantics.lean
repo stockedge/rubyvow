@@ -490,6 +490,172 @@ structure Policy where
   requiredTargets : List String
   requiresTotal : Bool
 
+inductive KType where
+  | integer
+  | boolean
+  | nil
+  | pair : KType → KType → KType
+deriving Repr, DecidableEq
+
+inductive HasValueType : Value → KType → Prop where
+  | integer (value : Int) : HasValueType (.integer value) .integer
+  | boolean (value : Bool) : HasValueType (.boolean value) .boolean
+  | nil : HasValueType .nil .nil
+  | pair {left right : Value} {leftType rightType : KType} :
+      HasValueType left leftType → HasValueType right rightType →
+      HasValueType (.pair left right) (.pair leftType rightType)
+
+-- This source typing relation is independent of evalK. It covers closed,
+-- recursion-free expressions built from literals, typed arithmetic/Boolean
+-- operations, branches, pairs, projections, and return. Variables, bind, raise,
+-- and calls are intentionally outside the non-invalid theorem: they require an
+-- environment, exception, or call-signature typing relation.
+inductive KTyped : KExpr → KType → Prop where
+  | integer (value : Int) : KTyped (.integer value) .integer
+  | boolean (value : Bool) : KTyped (.boolean value) .boolean
+  | nil : KTyped .nil .nil
+  | add {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.add left right) .integer
+  | subtract {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.subtract left right) .integer
+  | multiply {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.multiply left right) .integer
+  | negate {value : KExpr} : KTyped value .integer → KTyped (.negate value) .integer
+  | equal {left right : KExpr} {leftType rightType : KType} :
+      KTyped left leftType → KTyped right rightType → KTyped (.equal left right) .boolean
+  | notEqual {left right : KExpr} {leftType rightType : KType} :
+      KTyped left leftType → KTyped right rightType → KTyped (.notEqual left right) .boolean
+  | less {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.less left right) .boolean
+  | lessEqual {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.lessEqual left right) .boolean
+  | greater {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.greater left right) .boolean
+  | greaterEqual {left right : KExpr} : KTyped left .integer → KTyped right .integer → KTyped (.greaterEqual left right) .boolean
+  | not {value : KExpr} : KTyped value .boolean → KTyped (.not value) .boolean
+  | andThen {left right : KExpr} : KTyped left .boolean → KTyped right .boolean → KTyped (.andThen left right) .boolean
+  | orElse {left right : KExpr} : KTyped left .boolean → KTyped right .boolean → KTyped (.orElse left right) .boolean
+  | branch {condition yes no : KExpr} {type : KType} :
+      KTyped condition .boolean → KTyped yes type → KTyped no type → KTyped (.branch condition yes no) type
+  | first {value : KExpr} {leftType rightType : KType} :
+      KTyped value (.pair leftType rightType) → KTyped (.first value) leftType
+  | second {value : KExpr} {leftType rightType : KType} :
+      KTyped value (.pair leftType rightType) → KTyped (.second value) rightType
+  | pair {left right : KExpr} {leftType rightType : KType} :
+      KTyped left leftType → KTyped right rightType → KTyped (.pair left right) (.pair leftType rightType)
+  | returned {value : KExpr} {type : KType} : KTyped value type → KTyped (.return value) type
+
+theorem typed_k_evaluation_is_normal (functions : StaticCall) {source : KExpr} {type : KType}
+    (typed : KTyped source type) : ∃ value, evalK functions [] source = .normal value ∧ HasValueType value type := by
+  induction typed with
+  | integer value => exact ⟨.integer value, rfl, .integer value⟩
+  | boolean value => exact ⟨.boolean value, rfl, .boolean value⟩
+  | nil => exact ⟨.nil, rfl, .nil⟩
+  | add _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left + right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | subtract _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left - right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | multiply _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.integer (left * right), by simp [evalK, leftEval, rightEval], .integer _⟩
+  | negate _ ih =>
+      rcases ih with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | integer number => exact ⟨.integer (-number), by simp [evalK, valueEval], .integer _⟩
+  | equal _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.boolean (leftValue == rightValue), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | notEqual _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.boolean (leftValue != rightValue), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | less _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left < right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | lessEqual _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left ≤ right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | greater _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left > right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | greaterEqual _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | integer left => cases rightType with
+        | integer right => exact ⟨.boolean (decide (left ≥ right)), by simp [evalK, leftEval, rightEval], .boolean _⟩
+  | not _ ih =>
+      rcases ih with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | boolean booleanValue =>
+        refine ⟨.boolean (!booleanValue), ?_, .boolean _⟩
+        by_cases hvalue : booleanValue <;> simp [evalK, valueEval, rubyTruthy, hvalue]
+  | andThen _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | boolean left => cases rightType with
+        | boolean right =>
+          refine ⟨.boolean (left && right), ?_, .boolean _⟩
+          by_cases hleft : left <;> by_cases hright : right <;>
+            simp [evalK, leftEval, rightEval, rubyTruthy, hleft, hright]
+  | orElse _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      cases leftType with
+      | boolean left => cases rightType with
+        | boolean right =>
+          refine ⟨.boolean (left || right), ?_, .boolean _⟩
+          by_cases hleft : left <;> by_cases hright : right <;>
+            simp [evalK, leftEval, rightEval, rubyTruthy, hleft, hright]
+  | branch _ _ _ ihCondition ihYes ihNo =>
+      rcases ihCondition with ⟨conditionValue, conditionEval, conditionType⟩
+      cases conditionType with
+      | boolean condition =>
+        by_cases hcondition : condition
+        · rcases ihYes with ⟨value, valueEval, valueType⟩
+          exact ⟨value, by simp [evalK, conditionEval, rubyTruthy, hcondition, valueEval], valueType⟩
+        · rcases ihNo with ⟨value, valueEval, valueType⟩
+          exact ⟨value, by simp [evalK, conditionEval, rubyTruthy, hcondition, valueEval], valueType⟩
+  | first _ ih =>
+      rcases ih with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | pair leftType rightType => exact ⟨_, by simp [evalK, valueEval], leftType⟩
+  | second _ ih =>
+      rcases ih with ⟨value, valueEval, valueType⟩
+      cases valueType with
+      | pair leftType rightType => exact ⟨_, by simp [evalK, valueEval], rightType⟩
+  | pair _ _ ihLeft ihRight =>
+      rcases ihLeft with ⟨leftValue, leftEval, leftType⟩
+      rcases ihRight with ⟨rightValue, rightEval, rightType⟩
+      exact ⟨.pair leftValue rightValue, by simp [evalK, leftEval, rightEval], .pair leftType rightType⟩
+  | returned _ ih => exact ih
+
+theorem typed_integer_example_has_a_normal_observation :
+    evalK (fun _ _ => .invalid) [] (.add (.integer 2) (.integer 3)) = .normal (.integer 5) := by
+  rfl
+
+theorem ill_typed_integer_add_has_no_derivation :
+    ¬ KTyped (.add (.integer 1) (.boolean true)) .integer := by
+  intro impossible
+  cases impossible with
+  | add _ rightTyped => cases rightTyped
+
 inductive Contract where
   | withdraw
 deriving Repr, DecidableEq
@@ -499,6 +665,49 @@ def observationsK (functions : StaticCall) (environment : Environment) (source :
 
 def observationsIR (functions : StaticCall) (environment : Environment) (body : IRExpr) : List Outcome :=
   [evalIR functions environment body]
+
+def observationsRuby (functions : StaticCall) (environment : Environment) (body : RubyExpr) : List Outcome :=
+  [evalRuby functions environment body]
+
+/-- Every finite KExpr tree has exactly one modeled observation. This is totality
+    of this recursion-free denotational fragment: StaticCall is a total Lean
+    function and `invalid` is an explicit modeled outcome. It does not establish
+    normal termination, successful typing, or correspondence for arbitrary Ruby. -/
+theorem k_observations_total_unique (functions : StaticCall) (environment : Environment) (source : KExpr) :
+    ∃ outcome, outcome ∈ observationsK functions environment source ∧
+      ∀ other, other ∈ observationsK functions environment source → other = outcome := by
+  refine ⟨evalK functions environment source, ?_, ?_⟩
+  · simp [observationsK]
+  · intro outcome observed
+    exact List.mem_singleton.mp observed
+
+theorem ir_observations_total_unique (functions : StaticCall) (environment : Environment) (body : IRExpr) :
+    ∃ outcome, outcome ∈ observationsIR functions environment body ∧
+      ∀ other, other ∈ observationsIR functions environment body → other = outcome := by
+  refine ⟨evalIR functions environment body, ?_, ?_⟩
+  · simp [observationsIR]
+  · intro outcome observed
+    exact List.mem_singleton.mp observed
+
+theorem ruby_observations_total_unique (functions : StaticCall) (environment : Environment) (body : RubyExpr) :
+    ∃ outcome, outcome ∈ observationsRuby functions environment body ∧
+      ∀ other, other ∈ observationsRuby functions environment body → other = outcome := by
+  refine ⟨evalRuby functions environment body, ?_, ?_⟩
+  · simp [observationsRuby]
+  · intro outcome observed
+    exact List.mem_singleton.mp observed
+
+theorem k_ir_observations_correspond (functions : StaticCall) (environment : Environment) (source : KExpr) :
+    observationsK functions environment source = observationsIR functions environment (lower source) := by
+  simp [observationsK, observationsIR, eval_preserved]
+
+theorem k_ruby_observations_correspond (functions : StaticCall) (environment : Environment) (source : KExpr) :
+    observationsK functions environment source = observationsRuby functions environment (eraseIR (lower source)) := by
+  simp [observationsK, observationsRuby, eval_preserved, erased_preserved]
+
+theorem invalid_is_still_a_unique_observation (functions : StaticCall) :
+    observationsK functions [] (.variable "unbound") = [.invalid] := by
+  simp [observationsK, evalK, lookup]
 
 def terminates (functions : StaticCall) (environment : Environment) (body : IRExpr) : Prop :=
   ∃ outcome, evalIR functions environment body = outcome
