@@ -52,6 +52,39 @@ class T38LspConsumerTest < Minitest::Test
     assert_equal 11, location.dig("range", "start", "character")
   end
 
+  def test_stdio_keeps_array_request_results_inside_json_rpc_responses
+    server = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { {} })
+    requests = [
+      { "jsonrpc" => "2.0", "id" => 1, "method" => "initialize", "params" => { "rootUri" => "file:///tmp" } },
+      { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => {
+        "uri" => "file:///tmp/external.rbvs", "version" => 1,
+        "text" => "module ExternalPolicy\n  def self.allowed?(user)\n    user\n  end\nend\n" } } },
+      { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => {
+        "uri" => "file:///tmp/app.rb", "version" => 1,
+        "text" => "ExternalPolicy.allowed?(true)\n" } } },
+      { "jsonrpc" => "2.0", "id" => 2, "method" => "textDocument/definition", "params" => {
+        "textDocument" => { "uri" => "file:///tmp/app.rb" }, "position" => { "line" => 0, "character" => 15 } } },
+      { "jsonrpc" => "2.0", "id" => 3, "method" => "textDocument/codeAction", "params" => {
+        "textDocument" => { "uri" => "file:///tmp/app.rb" },
+        "range" => { "start" => { "line" => 0, "character" => 0 }, "end" => { "line" => 0, "character" => 1 } },
+        "context" => { "diagnostics" => [] } } },
+      { "jsonrpc" => "2.0", "id" => 4, "method" => "shutdown", "params" => {} },
+      { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+    ]
+    input = StringIO.new(requests.map do |request|
+      body = JSON.generate(request)
+      "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+    end.join)
+    output = StringIO.new
+
+    assert_equal 0, RubyVow::LSP.run(input: input, output: output, server: server)
+    messages = parse_lsp_frames(output.string)
+    definition = messages.find { |message| message["id"] == 2 }
+    assert_equal "file:///tmp/external.rbvs", definition.dig("result", 0, "uri")
+    action = messages.find { |message| message["id"] == 3 }
+    assert_equal "quickfix", action.dig("result", 0, "kind")
+  end
+
   def test_external_sidecar_definition_link_and_code_action_are_available
     Dir.mktmpdir("rubyvow-lsp-contract") do |root|
       contract_path = File.join(root, "account.rbvs")
@@ -282,7 +315,10 @@ class T38LspConsumerTest < Minitest::Test
         assert_equal true, initialized.dig("capabilities", "definitionProvider")
         hover = messages.find { |message| message["id"] == 2 }.dig("result", "contents", "value")
         assert_includes hover, "RubyVow status:"
-        definition = messages.find { |message| message["id"] == 3 }.fetch("result").first
+        definition_response = messages.find { |message| message["id"] == 3 }
+        refute_nil definition_response, messages.inspect
+        refute_nil definition_response["result"], messages.inspect
+        definition = definition_response.fetch("result").first
         assert_equal contract_uri, definition.fetch("uri")
         assert_equal 1, definition.dig("range", "start", "line")
         assert_equal 11, definition.dig("range", "start", "character")

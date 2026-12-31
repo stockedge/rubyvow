@@ -289,6 +289,7 @@ module RubyVow
 
       def recheck_buffer(uri, text)
         report = nil
+        coverage = nil
         freshness_before = workspace_fingerprint(uri)
         Dir.mktmpdir("rubyvow-lsp-fix") do |directory|
           name = File.basename(URI(uri).path.to_s)
@@ -296,9 +297,9 @@ module RubyVow
           path = File.join(directory, name)
           File.binwrite(path, text)
           report = analyze(path, text, uri)
+          coverage = RubyVow::Consumers.verify_source_report(path, report) if report.is_a?(Hash)
         end
         return nil unless report.is_a?(Hash)
-        coverage = RubyVow::Consumers.verify_source_report(path, report)
         return nil unless coverage.fetch('valid') && freshness_before && freshness_before == workspace_fingerprint(uri)
         normalized = coverage.fetch('report')
         errors = Array(normalized["errors"])
@@ -468,14 +469,17 @@ module RubyVow
             workers.clear
           end
           if %w[textDocument/didOpen textDocument/didChange].include?(request.fetch("method"))
-            workers << Thread.new do
-              notification = server.handle(request.fetch("method"), request["params"] || {})
+            workers << Thread.new(request) do |notification_request|
+              notification = server.handle(notification_request.fetch("method"), notification_request["params"] || {})
               write_frame(output, output_lock, notification) if notification
             end
             next
           end
           result = server.handle(request.fetch("method"), request["params"] || {})
-          if result.is_a?(Array)
+          # Arrays returned for a request (definition/codeAction) are the
+          # request's JSON-RPC result. Only notification handlers use an array
+          # to publish several independent notifications.
+          if result.is_a?(Array) && !request.key?("id")
             result.each { |notification| write_frame(output, output_lock, notification) }
             next
           end
