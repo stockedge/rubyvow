@@ -4,6 +4,7 @@ module RubyVow
   module Runtime
     class TaskAlreadyAwaited < StandardError; end
     class TaskScopeError < StandardError; end
+    class TaskCancelled < TaskScopeError; end
 
     # A small event scheduler for repeatable task/service fixtures. It records
     # only declared logical events; wall-clock and external events return
@@ -15,21 +16,24 @@ module RubyVow
         raise ArgumentError, "program_digest must be a nonempty String" unless program_digest.is_a?(String) && !program_digest.empty?
         raise ArgumentError, "seed must be an Integer" unless seed.is_a?(Integer)
         raise ArgumentError, "max_events must be a positive Integer" unless max_events.is_a?(Integer) && max_events.positive?
+        raise ArgumentError, "choices must be an Array of Integers" unless choices.is_a?(Array) && choices.all? { |choice| choice.is_a?(Integer) }
         @program_digest = program_digest
         @seed = seed
         @max_events = max_events
-        @choices = choices.map { |choice| Integer(choice) }
+        @choices = choices.dup.freeze
         @events = []
         @trace = []
         @current_time = 0
       end
 
-      attr_reader :trace, :current_time
+      attr_reader :current_time
+
+      def trace = deep_copy(@trace)
 
       def schedule(time:, kind:, payload: nil, external: false)
         raise ArgumentError, "time must be a nonnegative Integer" unless time.is_a?(Integer) && time >= @current_time
         raise ArgumentError, "kind must be a nonempty String" unless kind.is_a?(String) && !kind.empty?
-        @events << Event.new(time: time, kind: kind, payload: payload, order: @events.length, external: !!external)
+        @events << Event.new(time: time, kind: kind, payload: deep_copy(payload), order: @events.length, external: !!external)
         self
       end
 
@@ -53,12 +57,20 @@ module RubyVow
           choices_used += 1 if same_time.length > 1
           return report("UNKNOWN", "event bound reached before the queue drained", "truncated" => true) if @trace.length >= @max_events && !@events.empty?
         end
+        if choices_used != @choices.length
+          return report("UNKNOWN", "schedule contains unused simultaneous-event choices", "choices_used" => choices_used)
+        end
         report("TESTED", "finite virtual event queue drained", "truncated" => false)
       end
 
       def replay(saved)
-        return report("UNKNOWN", "program digest changed", "reason" => "program_changed") unless saved.is_a?(Hash) && saved["program_digest"] == @program_digest
+        return report("UNKNOWN", "saved virtual schedule receipt is invalid", "reason" => "schedule_receipt_invalid") unless
+          saved.is_a?(Hash) && saved["schema"] == 1 && saved["kind"] == "rubyvow_virtual_schedule" &&
+          saved["status"] == "TESTED" && saved["trace"].is_a?(Array)
+        return report("UNKNOWN", "program digest changed", "reason" => "program_changed") unless saved["program_digest"] == @program_digest
         return report("UNKNOWN", "replay seed changed", "reason" => "seed_changed") unless saved["seed"] == @seed
+        return report("UNKNOWN", "replay event policy changed", "reason" => "schedule_policy_changed") unless
+          saved["max_events"] == @max_events && saved["choices"] == @choices
         result = run
         return result unless result.fetch("status") == "TESTED"
         if saved["trace"] != @trace
@@ -68,44 +80,73 @@ module RubyVow
       end
 
       def snapshot
-        { "program_digest" => @program_digest, "seed" => @seed, "trace" => @trace.dup }
+        { "schema" => 1, "kind" => "rubyvow_virtual_schedule", "status" => @last_status || "UNKNOWN",
+          "program_digest" => @program_digest, "seed" => @seed, "max_events" => @max_events,
+          "choices" => @choices.dup, "trace" => deep_copy(@trace) }
       end
 
       private
 
       def report(status, message, extra = {})
+        @last_status = status
         { "schema" => 1, "kind" => "rubyvow_virtual_schedule", "status" => status,
           "complete" => false, "seed" => @seed, "program_digest" => @program_digest,
-          "current_time" => @current_time, "message" => message, "trace" => @trace.dup }.merge(extra)
+          "current_time" => @current_time, "message" => message, "trace" => deep_copy(@trace),
+          "randomized" => false, "selection_policy" => "explicit_choices_then_insertion_order" }.merge(extra)
+      end
+
+      def deep_copy(value)
+        JSON.parse(JSON.generate(value))
+      rescue StandardError => error
+        raise ArgumentError, "virtual event payload is not JSON serializable: #{error.class}"
       end
     end
 
     class CancellationToken
-      def initialize
+      def initialize(on_cancel: nil)
+        @on_cancel = on_cancel
         @mutex = Mutex.new
         @cancelled = false
       end
 
-      def cancel! = @mutex.synchronize { @cancelled = true }
+      def cancel!
+        changed = @mutex.synchronize do
+          next false if @cancelled
+          @cancelled = true
+          true
+        end
+        @on_cancel.call if changed && @on_cancel
+        changed
+      end
       def cancelled? = @mutex.synchronize { @cancelled }
-      def check! = (raise TaskScopeError, "task cancellation requested" if cancelled?)
+      def check! = (raise TaskCancelled, "task cancellation requested" if cancelled?)
     end
 
     class Task
       attr_reader :index
 
-      def initialize(index, token, on_failure:, on_join:, &block)
+      def initialize(index, token, on_failure:, on_finish:, on_join:, &block)
         @index = index
         @token = token
+        @on_failure = on_failure
+        @on_finish = on_finish
         @on_join = on_join
         @mutex = Mutex.new
         @awaited = false
+        @block = block
+      end
+
+      def start
+        block = @block
+        @block = nil
         @thread = Thread.new do
           begin
             @value = block.call(@token)
-          rescue StandardError => error
+          rescue Exception => error
             @error = error
-            on_failure.call
+            @on_failure.call(@index, error)
+          ensure
+            @on_finish.call
           end
         end
       end
@@ -113,6 +154,7 @@ module RubyVow
       def await
         @mutex.synchronize do
           raise TaskAlreadyAwaited, "task #{@index} has already been awaited" if @awaited
+          raise TaskScopeError, "task #{@index} escaped its closed scope" if @scope_closed
           @awaited = true
         end
         @thread.join
@@ -130,6 +172,7 @@ module RubyVow
       def error = @error
       def awaited? = @mutex.synchronize { @awaited }
       def joined? = @mutex.synchronize { @joined }
+      def close_scope! = @mutex.synchronize { @scope_closed = true }
 
       private
 
@@ -146,11 +189,14 @@ module RubyVow
     # Structured, cooperative tasks. The scope joins every child before
     # returning; cancellation is visible only at explicit token checks.
     class TaskScope
-      def initialize(limit:)
+      def initialize(limit:, on_cancel: nil)
         raise ArgumentError, "limit must be a positive Integer" unless limit.is_a?(Integer) && limit.positive?
         @limit = limit
         @tasks = []
         @tokens = []
+        @failed_indices = []
+        @on_cancel = on_cancel
+        @cancel_requested = false
         @mutex = Mutex.new
         @closed = false
       end
@@ -160,12 +206,26 @@ module RubyVow
         raise TaskScopeError, "scope is closed" if @closed
         active = @tasks.count { |task| !task.joined? }
         raise TaskScopeError, "task limit #{@limit} exceeded" if active >= @limit
-        token = CancellationToken.new
-        @tokens << token
-        task = Task.new(@tasks.length, token,
-                        on_failure: -> { cancel_all },
-                        on_join: -> { @mutex.synchronize { @tokens.delete(token) } }, &block)
+        index = @tasks.length
+        token = CancellationToken.new(on_cancel: -> { @on_cancel.call(index) if @on_cancel })
+        cancel_on_creation = @mutex.synchronize do
+          failure_unhandled = @failed_indices.any? do |failed_index|
+            failed_task = @tasks[failed_index]
+            failed_task.nil? || !failed_task.awaited?
+          end
+          @cancel_requested = false if @cancel_requested && !failure_unhandled
+          @tokens << [index, token]
+          @cancel_requested && failure_unhandled
+        end
+        task = Task.new(index, token,
+                        on_failure: lambda do |failed_index, error|
+                          cancel_after_child_failure(failed_index) unless error.is_a?(TaskCancelled)
+                        end,
+                        on_finish: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } },
+                        on_join: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } }, &block)
         @tasks << task
+        token.cancel! if cancel_on_creation
+        task.start
         @tasks.last
       end
 
@@ -191,15 +251,18 @@ module RubyVow
         result = nil
         begin
           result = yield self
-        rescue StandardError => error
+        rescue Exception => error
           parent_error = error
           @tasks.each(&:cancel!)
         ensure
           @tasks.each(&:join)
           @closed = true
+          @tasks.each(&:close_scope!)
         end
         raise parent_error if parent_error
-        failed = @tasks.find { |task| task.error && !task.awaited? }
+        unhandled = @tasks.select { |task| task.error && !task.awaited? }
+        failed = unhandled.find { |task| !task.error.is_a?(TaskCancelled) }
+        failed ||= unhandled.first if @failed_indices.empty?
         raise failed.error if failed
         result
       end
@@ -210,8 +273,20 @@ module RubyVow
         raise TaskScopeError, "task does not belong to this scope" unless @tasks.include?(task)
       end
 
-      def cancel_all
-        tokens = @mutex.synchronize { @tokens.dup }
+      def cancel_all(except: nil)
+        tokens = @mutex.synchronize do
+          @cancel_requested = true
+          @tokens.filter_map { |index, token| token unless index == except }
+        end
+        tokens.each(&:cancel!)
+      end
+
+      def cancel_after_child_failure(failed_index)
+        tokens = @mutex.synchronize do
+          @failed_indices << failed_index unless @failed_indices.include?(failed_index)
+          @cancel_requested = true
+          @tokens.filter_map { |index, token| token unless index == failed_index }
+        end
         tokens.each(&:cancel!)
       end
     end

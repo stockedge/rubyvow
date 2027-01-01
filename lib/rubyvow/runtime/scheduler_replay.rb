@@ -18,13 +18,13 @@ module RubyVow
         end
         digest = Digest::SHA256.hexdigest(program_bytes)
         log = EventLog.new
-        scope = TaskScope.new(limit: limit)
+        scope = TaskScope.new(limit: limit, on_cancel: ->(index) { log.record("cancel_requested", "task" => index) })
         adapter = ScopeAdapter.new(scope, log, on_await)
         value = nil
         raised = nil
         begin
           value = scope.run { body.call(adapter) }
-        rescue StandardError => error
+        rescue Exception => error
           raised = { "class" => error.class.name, "message" => error.message }
         end
         joined = scope.all_tasks_joined?
@@ -116,7 +116,7 @@ module RubyVow
               value = block.call(observed)
               @log.record("finish", "task" => index, "outcome" => "return")
               value
-            rescue StandardError => error
+            rescue Exception => error
               @log.record("finish", "task" => index, "outcome" => "raise", "exception" => error.class.name)
               raise
             end

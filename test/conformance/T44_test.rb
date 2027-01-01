@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "timeout"
 require "rubyvow/runtime/tasks"
 require "rubyvow/runtime/resources"
 require "rubyvow/runtime/scheduler_replay"
 
 class T44TaskScopeReplayTest < Minitest::Test
   Runtime = RubyVow::Runtime
+  FatalTaskFailure = Class.new(Exception)
 
   def test_child_failure_cancels_sibling_and_join_finishes_before_provider_release
     sibling_token_queue = Queue.new
@@ -24,7 +26,7 @@ class T44TaskScopeReplayTest < Minitest::Test
       assert token.cancelled?
       continue_sibling << :continue
       assert_raises(Runtime::TaskScopeError) { scope.await(sibling) }
-      assert_equal ["RubyVow::Runtime::TaskScopeError", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
+      assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
     end
 
     release_events = []
@@ -62,6 +64,118 @@ class T44TaskScopeReplayTest < Minitest::Test
     end
   end
 
+  def test_scope_closes_unawaited_handles_and_propagates_non_standard_child_failures
+    escaped = nil
+    scope = Runtime::TaskScope.new(limit: 1)
+    scope.run { |owned| escaped = owned.fork { |_token| :done } }
+    assert scope.all_tasks_joined?
+    assert_raises(Runtime::TaskScopeError) { escaped.await }
+
+    fatal_scope = Runtime::TaskScope.new(limit: 1)
+    error = assert_raises(FatalTaskFailure) do
+      fatal_scope.run do |owned|
+        child = owned.fork { |_token| raise FatalTaskFailure, "fatal child failure" }
+        owned.await(child)
+      end
+    end
+    assert_equal "fatal child failure", error.message
+    assert fatal_scope.all_tasks_joined?
+    assert_equal FatalTaskFailure.name, fatal_scope.errors.first.fetch("class")
+  end
+
+  def test_child_failure_before_next_fork_cancels_the_new_sibling
+    scope = Runtime::TaskScope.new(limit: 2)
+    failed = nil
+    scope.run do |owned|
+      failed = owned.fork { |_token| raise "early child failure" }
+      Timeout.timeout(2) { Thread.pass until failed.error }
+      sibling = owned.fork { |token| token.check!; :unexpected }
+      assert_raises(Runtime::TaskScopeError) { owned.await(sibling) }
+      assert_raises(RuntimeError) { owned.await(failed) }
+    end
+    assert scope.all_tasks_joined?
+    assert_equal ["RuntimeError", "RubyVow::Runtime::TaskCancelled"], scope.errors.map { |item| item.fetch("class") }
+  end
+
+  def test_handled_child_failure_does_not_cancel_later_forks
+    Runtime::TaskScope.new(limit: 1).run do |scope|
+      failed = scope.fork { |_token| raise "handled failure" }
+      assert_raises(RuntimeError) { scope.await(failed) }
+      later = scope.fork { |token| token.check!; :ok }
+      assert_equal :ok, scope.await(later)
+    end
+  end
+
+  def test_non_standard_parent_exception_cancels_and_joins_cooperative_children_first
+    ready = Queue.new
+    never_released = Queue.new
+    scope = Runtime::TaskScope.new(limit: 1)
+    error = assert_raises(FatalTaskFailure) do
+      scope.run do |owned|
+        owned.fork do |token|
+          ready << :started
+          begin
+            Timeout.timeout(0.05) { never_released.pop }
+          rescue Timeout::Error
+            token.check!
+          end
+        end
+        ready.pop
+        raise FatalTaskFailure, "parent takes precedence"
+      end
+    end
+    assert_equal "parent takes precedence", error.message
+    assert scope.all_tasks_joined?
+    assert_equal "RubyVow::Runtime::TaskCancelled", scope.errors.first.fetch("class")
+  end
+
+  def test_cooperative_cancellation_error_does_not_mask_the_actual_child_failure
+    scope = Runtime::TaskScope.new(limit: 2)
+    error = assert_raises(RuntimeError) do
+      scope.run do |owned|
+        owned.fork do |token|
+          Timeout.timeout(2) { Thread.pass until token.cancelled? }
+          token.check!
+        end
+        owned.fork { |_token| raise "actual failure" }
+      end
+    end
+    assert_equal "actual failure", error.message
+    assert scope.all_tasks_joined?
+    assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
+  end
+
+  def test_unhandled_child_failures_choose_generation_order_and_retain_all_errors
+    ready = Queue.new
+    release_first = Queue.new
+    release_second = Queue.new
+    first_token_queue = Queue.new
+    scope = Runtime::TaskScope.new(limit: 2)
+    error = assert_raises(RuntimeError) do
+      scope.run do |owned|
+        first = owned.fork do |token|
+          first_token_queue << token
+          release_first.pop
+          raise "generation-first failure"
+        end
+        first_token = first_token_queue.pop
+        second = owned.fork do |_token|
+          ready << :second_started
+          release_second.pop
+          raise "generation-second failure"
+        end
+        ready.pop
+        release_second << :fail_second
+        Timeout.timeout(2) { Thread.pass until first_token.cancelled? }
+        release_first << :fail_first
+        :scope_exit
+      end
+    end
+    assert_equal "generation-first failure", error.message
+    assert scope.all_tasks_joined?
+    assert_equal ["generation-first failure", "generation-second failure"], scope.errors.map { |item| item.fetch("message") }
+  end
+
   def test_virtual_trace_replays_exactly_and_rejects_external_or_truncated_runs
     build = lambda do
       Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 9, max_events: 8, choices: [1])
@@ -73,6 +187,8 @@ class T44TaskScopeReplayTest < Minitest::Test
     report = first.run
     assert_equal "TESTED", report.fetch("status")
     assert_equal ["service_response", "input", "task_join"], report.fetch("trace").map { |item| item.fetch("kind") }
+    assert_equal false, report.fetch("randomized")
+    assert_equal "explicit_choices_then_insertion_order", report.fetch("selection_policy")
     replay = build.call.replay(first.snapshot)
     assert_equal "TESTED", replay.fetch("status")
     assert_equal report.fetch("trace"), replay.fetch("trace")
@@ -87,6 +203,53 @@ class T44TaskScopeReplayTest < Minitest::Test
     assert_equal "UNKNOWN", changed.replay(first.snapshot).fetch("status")
     changed_seed = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 10)
     assert_equal "UNKNOWN", changed_seed.replay(first.snapshot).fetch("status")
+
+    changed_policy = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 9, max_events: 7, choices: [1])
+      .schedule(time: 2, kind: "input", payload: { "order" => 7 })
+      .schedule(time: 2, kind: "service_response", payload: { "paid" => true })
+      .schedule(time: 5, kind: "task_join", payload: { "task" => 0 })
+    policy_result = changed_policy.replay(first.snapshot)
+    assert_equal "UNKNOWN", policy_result.fetch("status")
+    assert_equal "schedule_policy_changed", policy_result.fetch("reason")
+
+    unused_choice = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 9, choices: [0])
+    unused_choice.schedule(time: 1, kind: "only_event")
+    unused_report = unused_choice.run
+    assert_equal "UNKNOWN", unused_report.fetch("status")
+    assert_equal "schedule contains unused simultaneous-event choices", unused_report.fetch("message")
+  end
+
+  def test_virtual_schedule_copies_payloads_and_exposes_only_copies_of_trace
+    original = { "nested" => ["before"] }
+    scheduler = Runtime::VirtualScheduler.new(program_digest: "fixture-sha256", seed: 1)
+    scheduler.schedule(time: 1, kind: "input", payload: original)
+    original.fetch("nested") << "after_schedule"
+    report = scheduler.run
+    assert_equal ["before"], report.dig("trace", 0, "payload", "nested")
+    report.dig("trace", 0, "payload", "nested") << "mutated_report"
+    assert_equal ["before"], scheduler.trace.dig(0, "payload", "nested")
+    snapshot = scheduler.snapshot
+    snapshot.dig("trace", 0, "payload", "nested") << "mutated_snapshot"
+    assert_equal ["before"], scheduler.snapshot.dig("trace", 0, "payload", "nested")
+  end
+
+  def test_provider_releases_after_parent_exception_only_after_child_join
+    events = []
+    gate = Queue.new
+    provider = Runtime::ResourceScope.new([
+      { name: "App::Store", needs: [], acquire: ->(_) { events << :acquire; :store },
+        release: ->(_) { events << :release } }
+    ])
+    assert_raises(RuntimeError) do
+      provider.run do
+        Runtime.scope(limit: 1) do |scope|
+          scope.fork { |_token| gate.pop; events << :child_finished }
+          gate << :go
+          raise "parent failure"
+        end
+      end
+    end
+    assert_equal [:acquire, :child_finished, :release], events
   end
 
   def test_real_thread_replay_is_separate_and_requires_complete_event_consumption
@@ -128,5 +291,42 @@ class T44TaskScopeReplayTest < Minitest::Test
     assert_equal true, replay.fetch("all_events_consumed")
     assert_equal "cooperative_checkpoint", replay.dig("cancellation_bound", "kind")
     assert_equal false, replay.dig("cancellation_bound", "wall_clock_bound")
+  end
+
+  def test_real_scheduler_records_failure_sibling_cancel_checkpoint_and_join_events
+    ready = Queue.new
+    release = Queue.new
+    sibling_token_queue = Queue.new
+    sibling_token = nil
+    program = "scope(limit: 2) { fork { sibling }; fork { fail }; await(fail); await(sibling) }"
+    report = Runtime::SchedulerReplay.capture(
+      program_bytes: program, limit: 2,
+      on_await: lambda do |index|
+        if index == 1
+          Timeout.timeout(2) { Thread.pass until sibling_token.cancelled? }
+          release << :go
+        end
+      end
+    ) do |scope|
+      sibling = scope.fork do |token|
+        sibling_token_queue << token
+        ready << :started
+        release.pop
+        token.check!
+      end
+      ready.pop
+      sibling_token = sibling_token_queue.pop
+      failed = scope.fork { |_token| raise "child failure" }
+      assert_raises(RuntimeError) { scope.await(failed) }
+      assert_raises(Runtime::TaskScopeError) { scope.await(sibling) }
+      :handled
+    end
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    assert_equal true, report.fetch("all_tasks_joined")
+    events = report.fetch("events")
+    assert events.any? { |event| event["kind"] == "cancel_requested" && event["task"] == 0 }
+    assert events.any? { |event| event["kind"] == "cancel_observed" && event["task"] == 0 }
+    assert_equal 2, events.count { |event| event["kind"] == "finish" }
+    assert_equal true, events.last.dig("all_tasks")
   end
 end
