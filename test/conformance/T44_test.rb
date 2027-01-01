@@ -129,6 +129,26 @@ class T44TaskScopeReplayTest < Minitest::Test
     assert_equal "RubyVow::Runtime::TaskCancelled", scope.errors.first.fetch("class")
   end
 
+  def test_independent_parent_task_cancellation_keeps_parent_priority
+    ready = Queue.new
+    scope = Runtime::TaskScope.new(limit: 1)
+    error = assert_raises(Runtime::TaskCancelled) do
+      scope.run do |owned|
+        owned.fork do |token|
+          ready << :started
+          Timeout.timeout(2) { Thread.pass until token.cancelled? }
+          token.check!
+        end
+        ready.pop
+        raise Runtime::TaskCancelled, "independent parent cancellation"
+      end
+    end
+    assert_equal "independent parent cancellation", error.message
+    assert_nil error.cause_error
+    assert scope.all_tasks_joined?
+    assert_equal "RubyVow::Runtime::TaskCancelled", scope.errors.first.fetch("class")
+  end
+
   def test_cooperative_cancellation_error_does_not_mask_the_actual_child_failure
     scope = Runtime::TaskScope.new(limit: 2)
     error = assert_raises(RuntimeError) do
@@ -141,6 +161,26 @@ class T44TaskScopeReplayTest < Minitest::Test
       end
     end
     assert_equal "actual failure", error.message
+    assert scope.all_tasks_joined?
+    assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
+  end
+
+  def test_awaiting_a_cancelled_sibling_does_not_mask_the_root_child_failure
+    token_queue = Queue.new
+    scope = Runtime::TaskScope.new(limit: 2)
+    error = assert_raises(RuntimeError) do
+      scope.run do |owned|
+        sibling = owned.fork do |token|
+          token_queue << token
+          Timeout.timeout(2) { Thread.pass until token.cancelled? }
+          token.check!
+        end
+        token_queue.pop
+        owned.fork { |_token| raise "root child failure" }
+        owned.await(sibling)
+      end
+    end
+    assert_equal "root child failure", error.message
     assert scope.all_tasks_joined?
     assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
   end

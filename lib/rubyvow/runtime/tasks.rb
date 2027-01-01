@@ -4,7 +4,14 @@ module RubyVow
   module Runtime
     class TaskAlreadyAwaited < StandardError; end
     class TaskScopeError < StandardError; end
-    class TaskCancelled < TaskScopeError; end
+    class TaskCancelled < TaskScopeError
+      attr_reader :cause_error
+
+      def initialize(message = "task cancellation requested", cause_error: nil)
+        @cause_error = cause_error
+        super(message)
+      end
+    end
 
     # A small event scheduler for repeatable task/service fixtures. It records
     # only declared logical events; wall-clock and external events return
@@ -107,19 +114,24 @@ module RubyVow
         @on_cancel = on_cancel
         @mutex = Mutex.new
         @cancelled = false
+        @cause_error = nil
       end
 
-      def cancel!
+      def cancel!(cause: nil)
         changed = @mutex.synchronize do
           next false if @cancelled
           @cancelled = true
+          @cause_error = cause
           true
         end
         @on_cancel.call if changed && @on_cancel
         changed
       end
       def cancelled? = @mutex.synchronize { @cancelled }
-      def check! = (raise TaskCancelled, "task cancellation requested" if cancelled?)
+      def check!
+        cancelled, cause = @mutex.synchronize { [@cancelled, @cause_error] }
+        raise TaskCancelled.new(cause_error: cause) if cancelled
+      end
     end
 
     class Task
@@ -163,7 +175,7 @@ module RubyVow
         @value
       end
 
-      def cancel! = @token.cancel!
+      def cancel!(cause: nil) = @token.cancel!(cause: cause)
       def join
         @thread.join
         joined!
@@ -219,7 +231,7 @@ module RubyVow
         end
         task = Task.new(index, token,
                         on_failure: lambda do |failed_index, error|
-                          cancel_after_child_failure(failed_index) unless error.is_a?(TaskCancelled)
+                          cancel_after_child_failure(failed_index, error) unless error.is_a?(TaskCancelled)
                         end,
                         on_finish: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } },
                         on_join: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } }, &block)
@@ -253,16 +265,21 @@ module RubyVow
           result = yield self
         rescue Exception => error
           parent_error = error
-          @tasks.each(&:cancel!)
+          @tasks.each { |task| task.cancel!(cause: error) }
         ensure
           @tasks.each(&:join)
           @closed = true
           @tasks.each(&:close_scope!)
         end
-        raise parent_error if parent_error
         unhandled = @tasks.select { |task| task.error && !task.awaited? }
         failed = unhandled.find { |task| !task.error.is_a?(TaskCancelled) }
         failed ||= unhandled.first if @failed_indices.empty?
+        awaited_cancellation = parent_error.is_a?(TaskCancelled) && @tasks.any? do |task|
+          task.awaited? && task.error.equal?(parent_error)
+        end
+        raise failed.error if awaited_cancellation && parent_error.cause_error &&
+          failed && failed.error.equal?(parent_error.cause_error)
+        raise parent_error if parent_error
         raise failed.error if failed
         result
       end
@@ -281,13 +298,13 @@ module RubyVow
         tokens.each(&:cancel!)
       end
 
-      def cancel_after_child_failure(failed_index)
+      def cancel_after_child_failure(failed_index, failure_error)
         tokens = @mutex.synchronize do
           @failed_indices << failed_index unless @failed_indices.include?(failed_index)
           @cancel_requested = true
           @tokens.filter_map { |index, token| token unless index == failed_index }
         end
-        tokens.each(&:cancel!)
+        tokens.each { |token| token.cancel!(cause: failure_error) }
       end
     end
 
