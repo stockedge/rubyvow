@@ -132,16 +132,13 @@ module RubyVow
             name = argument.fetch(:name)
             record = resource(name)
             raise LinearResourceError, "resource #{name} was consumed" unless record[:live]
-            raise LinearResourceError, "resource #{name} is reserved by defer" if record[:deferred] && !cleanup
+            raise LinearResourceError, "resource #{name} is reserved by defer" if
+              record[:deferred] && record[:deferred] != 'errdefer' && !cleanup
             pending_moves << record
             record[:value]
           else
             raise LinearSourceUnsupported, "unsupported argument kind #{argument[:kind].inspect}"
           end
-        end
-        pending_moves.each do |record|
-          record[:live] = false
-          record[:deferred] = nil
         end
         begin
           result = receiver.public_send(method, *args)
@@ -153,6 +150,13 @@ module RubyVow
         end
         if borrowed_alias_visible?(borrowed_records, receiver, result)
           raise LinearResourceError, "allowed resource operation #{call[:receiver]}.#{method} retained a borrowed linear resource"
+        end
+        # A consuming operation discharges ownership only after it returns
+        # successfully. If it raises, the caller still owns the resource and
+        # an errdefer registered for that resource must remain armed.
+        pending_moves.each do |record|
+          record[:live] = false
+          record[:deferred] = nil
         end
         result
       end

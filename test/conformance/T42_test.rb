@@ -334,6 +334,41 @@ class T42LinearCleanupTest < Minitest::Test
       allowed_operations: allowed).fetch("status")
   end
 
+  def test_explicit_consumption_commits_only_after_success_and_preserves_errdefer_on_failure
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def consume(handle: linear Handle) -> Bool
+        errdefer Handles.close(move(handle))
+        Handles.consume(move(handle))
+        true
+      end
+    RBV
+    allowed = %w[Handles.consume Handles.close]
+    report = RubyVow::Analysis::LinearResources.analyze_source(source, allowed_operations: allowed)
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    exceptional = report.fetch("resource_cleanup_order").find { |path| path.first.fetch("outcome") == "exception" }
+    assert_equal ["handle"], exceptional.map { |item| item.fetch("resource") }
+    assert_equal "errdefer", exceptional.first.fetch("kind")
+
+    events = []
+    handles = Object.new
+    handles.define_singleton_method(:consume) { |_value| events << :consume; raise "consume failed" }
+    handles.define_singleton_method(:close) { |value| events << [:close, value] }
+    handle = Object.new
+    error = assert_raises(RuntimeError) do
+      Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: handle, Handles: handles }, target: "consume", allowed_operations: allowed)
+    end
+    assert_equal "consume failed", error.message
+    assert_equal [:consume, [:close, handle]], events
+
+    events.clear
+    handles.define_singleton_method(:consume) { |_value| events << :consume; :ok }
+    assert_equal true, Runtime::LinearScope.new.execute_source(source,
+      bindings: { handle: handle, Handles: handles }, target: "consume", allowed_operations: allowed)
+    assert_equal [:consume], events
+  end
+
   def test_malformed_or_unallowlisted_resource_source_fails_closed
     malformed = "# rubyvow: 2.0\nverified def write(handle: linear Handle) -> Bool\n true\nend\nextra\n"
     report = RubyVow::Analysis::LinearResources.analyze_source(malformed, allowed_operations: [])

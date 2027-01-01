@@ -353,6 +353,10 @@ module RubyVow
         coverage = RubyVow::Consumers.verify_source_report(path, result)
         result = coverage.fetch("report")
         result["command"] = command
+        if command == "report"
+          result["contract_report"] = contract_report(result, before_path: opts[:before],
+            current_path: path, approval_lock: opts[:approval_lock], coverage_valid: coverage.fetch("valid"))
+        end
         unless coverage.fetch("valid")
           # Missing, stale, or rejected evidence is an unknown result. Reserve
           # exit 4 for a failure of the independent checker itself; malformed
@@ -361,10 +365,6 @@ module RubyVow
           codes = Array(coverage["errors"])
           internal_failure = codes.include?("INDEPENDENT_CHECK_FAILED")
           return emit(result, internal_failure ? 4 : 3, opts[:format])
-        end
-        if command == "report"
-          result["contract_report"] = contract_report(result, before_path: opts[:before],
-            current_path: path, approval_lock: opts[:approval_lock])
         end
         # A checker result is only accepted when the exact contract and evidence fields exist.
         # This boundary intentionally refuses producer statuses without complete evidence.
@@ -406,27 +406,40 @@ module RubyVow
       0
     end
 
-    def self.contract_report(report, before_path: nil, current_path: nil, approval_lock: nil)
+    def self.contract_report(report, before_path: nil, current_path: nil, approval_lock: nil, coverage_valid: false)
       obligations = Array(report["obligations"])
-      contracts = obligations.map do |obligation|
-        item = stringify_keys(obligation)
-        { "id" => item["id"], "target" => item["target"], "guarantee" => item["claim"],
-          "status" => item["status"], "proof_scope" => item["scope"],
-          "counterexample" => item["counterexample"], "reason_codes" => Array(item["reason_codes"]),
-          "dependency_ids" => Array(item["dependency_ids"]),
-          "assumptions" => Array(item["assumptions"]) }
+      source_obligations = if current_path && File.file?(current_path)
+                             RubyVow::EvidenceChecker.expected_from_source(current_path).fetch(:obligations, [])
+                           else
+                             []
+                           end
+      proof_by_id = obligations.to_h { |item| [stringify_keys(item)["id"], stringify_keys(item)] }
+      contract_row = lambda do |source, proof|
+        proof ||= {}
+        { "id" => source["id"] || proof["id"], "target" => source["target"] || proof["target"],
+          "guarantee" => source["claim"] || proof["claim"], "status" => proof.fetch("status", "UNKNOWN"),
+          "proof_scope" => proof["scope"] || source["scope"], "assurance" => proof["assurance"],
+          "backend" => proof["backend"], "basis" => proof["basis"], "evidence" => proof["evidence"],
+          "counterexample" => proof["counterexample"], "reason_codes" => Array(proof["reason_codes"]),
+          "dependency_ids" => Array(proof["dependency_ids"] || source["dependency_ids"]),
+          "assumptions" => Array(proof["assumptions"]) }
       end
-      raw_dependencies = Array(report["dependencies"] || report["dependency_closure"] || report["assumption_closure"])
-      declared_dependency_count = raw_dependencies.length
+      source_ids = source_obligations.map { |item| item["id"] }
+      contracts = source_obligations.map { |source| contract_row.call(source, proof_by_id[source["id"]]) }
+      contracts.concat(obligations.map { |obligation| stringify_keys(obligation) }
+        .reject { |item| source_ids.include?(item["id"]) }
+        .map { |item| contract_row.call(item, item) })
+      raw_dependencies = Array(report["dependencies"] || report["dependency_closure"] || report["assumption_closure"]).dup
       obligations.each do |obligation|
         item = stringify_keys(obligation)
         raw_dependencies.concat(Array(item["dependency_ids"]))
         raw_dependencies.concat(Array(item["assumptions"]))
       end
-      declared_dependency_count = raw_dependencies.length if declared_dependency_count.zero? && !raw_dependencies.empty?
       raw_dependencies.concat(Array(report["tcb"]).map { |component| { "id" => component.to_s, "kind" => "tcb" } })
       dependencies = raw_dependencies.map do |dependency|
         entry = dependency.is_a?(Hash) ? stringify_keys(dependency) : { "id" => dependency.to_s }
+        entry["kind"] ||= "assumption" if entry["assumption"] == true
+        entry["kind"] ||= "dependency"
         independently_proved = entry["status"] == "PROVED" && entry["independently_verified"] == true && entry["trusted"] == true
         entry.merge("trust_status" => (independently_proved ? "TRUSTED" : "UNVERIFIED"),
                     "trusted" => independently_proved)
@@ -434,10 +447,23 @@ module RubyVow
       diff = if before_path && current_path
                stringify_keys(RubyVow::SpecDiff.compare(before_path, current_path, approval_path: approval_lock))
              end
+      independently_proved = lambda do |item|
+        item["status"] == "PROVED" && coverage_valid && self.adjudicate(report) == 0
+      end
       { "contracts" => contracts,
-        "unproved_contracts" => contracts.reject { |item| item["status"] == "PROVED" },
+        "guarantees" => contracts.select { |item| independently_proved.call(item) }.map do |item|
+          { "contract_id" => item["id"], "target" => item["target"], "claim" => item["guarantee"],
+            "scope" => item["proof_scope"], "assurance" => item["assurance"],
+            "backend" => item["backend"], "basis" => item["basis"] }
+        end,
+        "counterexamples" => contracts.filter_map do |item|
+          next unless item.key?("counterexample") && !item["counterexample"].nil?
+          { "contract_id" => item["id"], "target" => item["target"], "scope" => item["proof_scope"],
+            "input" => item["counterexample"], "reason_codes" => item["reason_codes"] }
+        end,
+        "unproved_contracts" => contracts.reject { |item| independently_proved.call(item) },
         "dependencies" => dependencies,
-        "dependency_status" => (declared_dependency_count.zero? ? "NOT_REPORTED" : (dependencies.all? { |item| item["trusted"] } ? "TRUSTED" : "UNVERIFIED")),
+        "dependency_status" => (dependencies.empty? ? "NOT_REPORTED" : (dependencies.all? { |item| item["trusted"] } ? "TRUSTED" : "UNVERIFIED")),
         "trusted_dependencies" => dependencies.select { |item| item["trusted"] },
         "unproved_dependencies" => dependencies.reject { |item| item["trusted"] },
         "proof_references" => Array(report["proof_ref"]),

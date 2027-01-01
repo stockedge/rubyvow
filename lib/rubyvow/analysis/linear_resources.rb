@@ -33,7 +33,7 @@ module RubyVow
         outcome = 'normal'
         linear = Array(linear_locals).map(&:to_s).to_set
         locals = source_locals.to_set
-        deferred = Set.new
+        deferred = {}
         nodes.each do |node|
           if node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::CaseNode) ||
               node.is_a?(Prism::BeginNode) || node.is_a?(Prism::WhileNode) || node.is_a?(Prism::UntilNode) ||
@@ -90,8 +90,8 @@ module RubyVow
             return failure('LINEAR_SOURCE_LOCAL', 'deferred operation reads an undeclared local') if
               lowered_call[:args].any? { |arg| arg[:kind] == 'local' && !locals.include?(arg[:name]) }
             name = lowered_call[:args].find { |arg| arg[:kind] == 'move' }.fetch(:name)
-            return failure('LINEAR_SOURCE_DEFER', "#{name} already has a deferred action") if deferred.include?(name)
-            deferred << name
+            return failure('LINEAR_SOURCE_DEFER', "#{name} already has a deferred action") if deferred.key?(name)
+            deferred[name] = node.name.to_s
             events << { 'op' => node.name.to_s, 'name' => name }
             instructions << { 'op' => node.name.to_s, 'name' => name, 'call' => lowered_call }
             next
@@ -113,7 +113,11 @@ module RubyVow
             borrowed = call[:args].select { |arg| arg[:kind] == 'borrow' }
             return failure('LINEAR_SOURCE_MOVE_ARITY', 'one operation may move at most one linear resource') if moved.length > 1
             return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', 'deferred linear resource can only be borrowed before scope exit') if
-              moved.any? { |arg| deferred.include?(arg[:name]) }
+              moved.any? { |arg| deferred.key?(arg[:name]) && deferred[arg[:name]] != 'errdefer' }
+            # A moved resource is consumed only when the operation completes.
+            # Its exceptional exit still owns the resource, so errdefer must
+            # remain armed on that path.
+            exception_events = events.dup
             moved.each { |arg| events << { 'op' => 'release', 'name' => arg.fetch(:name) } }
             borrowed.each { |arg| events << { 'op' => 'borrow', 'name' => arg.fetch(:name) } }
             call[:args].select { |arg| arg[:kind] == 'local' && linear.include?(arg[:name]) }.each do |arg|
@@ -122,7 +126,7 @@ module RubyVow
             # Every external operation may raise unless a separate effect
             # contract proves otherwise. Capture its exception exit before
             # later source statements can register cleanup.
-            exception_paths << { 'outcome' => 'exception', 'events' => events.dup + [{ 'op' => 'scope_exit' }] }
+            exception_paths << { 'outcome' => 'exception', 'events' => exception_events + [{ 'op' => 'scope_exit' }] }
             instructions << { 'op' => 'call', 'call' => call }
             next
           end

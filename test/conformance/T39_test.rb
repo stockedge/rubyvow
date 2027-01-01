@@ -5,9 +5,26 @@ require "json"
 require "tmpdir"
 require "fileutils"
 require_relative "../support/installed_rubyvow"
+require_relative "../../lib/rubyvow"
 
 class T39InstalledCLITest < Minitest::Test
   include InstalledRubyVow
+
+  def test_contract_report_preserves_false_counterexample_and_does_not_mutate_dependencies
+    report = { "status" => "REFUTED", "obligations" => [
+      { "id" => "Boolean.call:ensures:1", "claim" => "result == true", "status" => "REFUTED",
+        "counterexample" => false, "assumptions" => [], "dependency_ids" => ["external:bool"] }
+    ], "dependencies" => [{ "id" => "external:bool", "kind" => "service", "trusted" => false }],
+      "tcb" => ["CRuby"] }
+    original_dependencies = Marshal.load(Marshal.dump(report.fetch("dependencies")))
+
+    view = RubyVow::CLI.contract_report(report)
+
+    assert_equal false, view.fetch("counterexamples").first.fetch("input")
+    assert_equal "Boolean.call:ensures:1", view.fetch("unproved_contracts").first.fetch("id")
+    assert_equal "UNVERIFIED", view.fetch("dependency_status")
+    assert_equal original_dependencies, report.fetch("dependencies")
+  end
 
   def test_pbt_seeded_failure_shrinks_and_counterexample_replays_through_installed_gem
     with_installed_rubyvow do |invoke, _gem_root|
@@ -22,6 +39,7 @@ class T39InstalledCLITest < Minitest::Test
         assert_equal "REFUTED", report.fetch("status")
         assert_equal 17, report.fetch("seed")
         assert_equal 200, report.fetch("search_limit")
+        assert_equal({ "x" => { "type" => "integer", "min" => -40, "max" => 40 } }, report.fetch("generators"))
         assert_operator report.fetch("generated"), :>, 0
         assert_equal 0, report.fetch("rejected")
         assert_equal false, report.fetch("complete")
@@ -40,6 +58,11 @@ class T39InstalledCLITest < Minitest::Test
         assert_equal "REFUTED", replay.fetch("status")
         assert replay.fetch("reproduced")
         assert_equal report.fetch("counterexample"), replay.fetch("input")
+        out_of_domain = report.merge("counterexample" => { "x" => -900 })
+        out_of_domain_path = write_json(root, "out-of-domain-counterexample.json", out_of_domain)
+        _out_of_domain_out, _out_of_domain_error, out_of_domain_process = invoke.call("counterexample",
+          out_of_domain_path, "--format", "json")
+        assert_equal 2, out_of_domain_process.exitstatus
         tampered = report.merge("property" => "x > 0")
         tampered_path = write_json(root, "tampered-counterexample.json", tampered)
         tampered_out, _tampered_error, tampered_process = invoke.call("counterexample", tampered_path, "--format", "json")
@@ -120,6 +143,17 @@ class T39InstalledCLITest < Minitest::Test
         assert_equal 5, bounded.fetch("explored")
         refute bounded.fetch("complete")
 
+        early_failure_manifest = write_json(root, "early-failure-model.json", {
+          "property" => "x >= 0", "generators" => { "x" => { "type" => "integer", "min" => -4, "max" => 2 } }
+        })
+        early_output, early_error, early_process = invoke.call("model-check", early_failure_manifest, "--format", "json")
+        assert_equal 1, early_process.exitstatus, early_error
+        early = JSON.parse(early_output)
+        assert_equal "REFUTED", early.fetch("status")
+        assert_equal 1, early.fetch("explored")
+        assert_equal({ "x" => -4 }, early.fetch("counterexample"))
+        assert_equal({ "x" => { "type" => "integer", "min" => -4, "max" => 2 } }, early.fetch("generators"))
+
         bounded_path = write_json(root, "bounded-report.json", bounded)
         verify_out, _verify_error, verify_process = invoke.call("verify", bounded_path, "--format", "json")
         refute_equal 0, verify_process.exitstatus
@@ -167,13 +201,26 @@ class T39InstalledCLITest < Minitest::Test
         contract = view.fetch("contracts").first
         assert_includes contract.fetch("guarantee"), "result >= x"
         assert contract.key?("counterexample")
+        assert_empty view.fetch("guarantees")
+        if contract.fetch("counterexample")
+          assert_equal contract.fetch("counterexample"), view.fetch("counterexamples").first.fetch("input")
+        end
         refute_empty view.fetch("unproved_contracts")
-        assert_equal "NOT_REPORTED", view.fetch("dependency_status")
+        assert_equal contract.fetch("id"), view.fetch("unproved_contracts").first.fetch("id")
+        assert_equal "UNVERIFIED", view.fetch("dependency_status")
         assert_empty view.fetch("trusted_dependencies")
         assert_includes view.fetch("unproved_dependencies").map { |dependency| dependency.fetch("kind") }, "tcb"
         assert_equal "UNAPPROVED_CHANGE", view.dig("before_after", "status")
         assert_equal 1, view.dig("before_after", "changes").length
         assert_includes view.fetch("scope"), "no release trust"
+
+        positive_out, positive_error, positive_process = invoke.call("report", before, "--format", "json")
+        assert_equal 3, positive_process.exitstatus, positive_error
+        positive = JSON.parse(positive_out)
+        positive_view = positive.fetch("contract_report")
+        assert_equal "SMT_VALID", positive.fetch("status")
+        assert_empty positive_view.fetch("guarantees")
+        assert_equal "result == x", positive_view.fetch("unproved_contracts").first.fetch("guarantee")
 
         original = File.read(File.expand_path("../withdraw.rbv", __dir__))
         mutant = File.join(root, "mutant.rbv")
