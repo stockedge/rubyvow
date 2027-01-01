@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
+require_relative '../analysis/yield_counts'
+
 module RubyVow
   module Verification
     class Checker
-      def initialize(method, source_digest, path, transaction_model: nil, transaction_input: nil)
+      def initialize(method, source_digest, path, transaction_model: nil, transaction_input: nil, source: nil)
         @method, @source_digest, @path = method, source_digest, path
         @transaction_model, @transaction_input = transaction_model, transaction_input
+        @source = source
       end
 
       def run
@@ -24,7 +27,7 @@ module RubyVow
                 { code: code, message: obligation[:claim], line: @method[:body_line], column: 0 }
               end
             end
-            return { obligations: termination_obligations + exception_obligations + @transaction_obligations, errors: exception_errors }
+            return with_yield_obligation({ obligations: termination_obligations + exception_obligations + @transaction_obligations, errors: exception_errors })
           end
           return error_result('NO_NORMAL_EXIT', 'Normal postconditions cannot be proved when every path raises')
         end
@@ -133,7 +136,7 @@ module RubyVow
           }
         end
         no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
-        { obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []) + @transaction_obligations, errors: [] }
+        with_yield_obligation({ obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []) + @transaction_obligations, errors: [] })
       rescue IR::ParseError => e
         result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
         result[:obligations] << { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
@@ -336,11 +339,31 @@ module RubyVow
       end
 
       def unknown_result(code, message)
-        { obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        with_yield_obligation({ obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] })
       end
 
       def error_result(code, message)
-        { obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] }
+        with_yield_obligation({ obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'verification input is well formed and non-vacuous', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] })
+      end
+
+      def with_yield_obligation(result)
+        clause = Array(@method[:clauses]).find { |item| item[:kind] == 'yields' }
+        return result unless clause
+        target = @method[:target].to_s
+        report = if @source.is_a?(String)
+                   Analysis::YieldCounts.analyze(@source, target: target, bound: clause[:text], contract: @method)
+                 else
+                   { 'status' => 'UNKNOWN', 'complete' => false, 'reasons' => ['YIELD_SOURCE_UNAVAILABLE'] }
+                 end
+        status = report['status'] == 'REFUTED' ? 'REFUTED' : 'UNKNOWN'
+        result[:obligations] << {
+          id: "#{target}:yields", claim: "normal yield count satisfies #{clause[:text]}", status: status,
+          scope: 'source', requested_scope: 'source', backend: 'bounded_source_analysis',
+          assurance: status == 'REFUTED' ? 'counterexample' : 'unknown', assumptions: [], evidence: report,
+          counterexample: status == 'REFUTED' ? report : nil,
+          reason_codes: status == 'REFUTED' ? [] : (Array(report['reasons']).empty? ? ['YIELD_COUNT_UNVERIFIED'] : report['reasons'])
+        }
+        result
       end
 
       def parse(text) = IR::Expression.new(text)

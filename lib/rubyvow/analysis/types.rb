@@ -75,6 +75,12 @@ module RubyVow
         base_nondeterministic = base_clauses.any? { |clause| clause[:kind] == 'nondeterministic' }
         override_nondeterministic = override_clauses.any? { |clause| clause[:kind] == 'nondeterministic' }
         errors << 'OVERRIDE_EFFECT_EXPANSION' if override_nondeterministic && !base_nondeterministic
+        base_yields = base_clauses.select { |clause| clause[:kind] == 'yields' }
+        override_yields = override_clauses.select { |clause| clause[:kind] == 'yields' }
+        if base_yields.length > 1 || override_yields.length > 1 ||
+           (base_yields.any? && (override_yields.length != 1 || !yield_bound_subset?(override_yields.first[:text], base_yields.first[:text])))
+          errors << 'OVERRIDE_EFFECT_EXPANSION'
+        end
         # Non-pure rows need source evidence before the declared upper bounds
         # can establish substitutability. Pure body checking is handled by the
         # method verifier; keep that concern separate from override variance.
@@ -229,6 +235,13 @@ module RubyVow
           next false unless actual.is_a?(Array)
           (actual.map(&:to_s) - effect_names(clauses, kind)).empty?
         end
+      end
+
+      def yield_bound_subset?(override_bound, base_bound)
+        allowed = { 'once' => 0b010, 'at_most_once' => 0b011, 'many' => 0b111 }
+        base = allowed[base_bound.to_s]
+        override = allowed[override_bound.to_s]
+        base && override && (override & ~base).zero?
       end
 
       # Assignability is covariant at the outer value position. Mutable

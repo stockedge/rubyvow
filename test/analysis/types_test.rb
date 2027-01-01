@@ -241,6 +241,17 @@ class RubyVowTypesTest < Minitest::Test
     end
   end
 
+  def test_yield_override_bounds_must_narrow_without_dropping_parent_bound
+    base = method_signature([], 'Integer', [{ kind: 'yields', text: 'many' }])
+    child = method_signature([], 'Integer', [{ kind: 'yields', text: 'at_most_once' }])
+    refute_includes RubyVow::Analysis::Types.override_errors(base, child, TYPES), 'OVERRIDE_EFFECT_EXPANSION'
+
+    once = method_signature([], 'Integer', [{ kind: 'yields', text: 'once' }])
+    refute_includes RubyVow::Analysis::Types.override_errors(base, once, TYPES), 'OVERRIDE_EFFECT_EXPANSION'
+    assert_includes RubyVow::Analysis::Types.override_errors(once, base, TYPES), 'OVERRIDE_EFFECT_EXPANSION'
+    assert_includes RubyVow::Analysis::Types.override_errors(once, method_signature([], 'Integer', []), TYPES), 'OVERRIDE_EFFECT_EXPANSION'
+  end
+
   def test_boundary_revalidates_refinement_and_mutable_collection_after_call
     positive = RubyVow::Runtime::BoundaryMonitor.new(name: 'positive',
       parameters: { value: 'Positive' }, requires: [], ensures: [], return_type: 'Positive', types: TYPES)

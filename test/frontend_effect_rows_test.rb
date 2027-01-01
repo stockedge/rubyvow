@@ -174,6 +174,72 @@ class FrontendEffectRowsTest < Minitest::Test
     refute_equal 'nondeterministic true', parsed.methods.first&.fetch(:body)
   end
 
+  def test_yield_bounds_are_dialect_12_rows_and_keep_multi_statement_bodies
+    source = <<~'RBV'
+      # rubyvow: 1.2
+      class Blocks
+      verified def self.call() -> Integer
+          yields at_most_once
+          ensures result == 1
+          before = 0
+          if true
+            yield 1
+          else
+            yield 2
+          end
+          before + 1
+        end
+      end
+    RBV
+    result = RubyVow::Frontend::Source.new('blocks.rbv', source).parse
+    assert_empty result.errors, result.errors.inspect
+    assert_equal [{ kind: 'yields', text: 'at_most_once', line: 4 }], result.methods.first[:clauses].select { |c| c[:kind] == 'yields' }
+    assert_includes result.methods.first[:body], "yield 1"
+    assert_includes result.methods.first[:body], "yield 2"
+    assert_includes result.methods.first[:body], "before = 0"
+    assert_equal 'RUBYVOW_DIALECT_REQUIRED', RubyVow::Frontend::Source.new('old.rbv', source.sub('1.2', '1.1')).parse.errors.first[:code]
+
+    zero_yields = <<~'RBV'
+      # rubyvow: 1.2
+      class Blocks
+        verified def self.zero() -> Integer
+          yields once
+          ensures result == 1
+          first = 1
+          second = 2
+          return first + second
+        end
+      end
+    RBV
+    zero = RubyVow::Frontend::Source.new('zero.rbv', zero_yields).parse
+    assert_empty zero.errors, zero.errors.inspect
+    assert_equal "first = 1\nsecond = 2\nreturn first + second", zero.methods.first[:body]
+    assert zero.methods.first[:unsupported_body]
+  end
+
+  def test_yield_bounds_parse_in_comments_and_sidecars_and_reject_bad_or_duplicate
+    comment = "# @vow verified () -> Integer\n# @yields once\n# @ensures result == 1\ndef self.run; yield 1; end\n"
+    parsed = RubyVow::Frontend::Source.new('yield.rb', comment).parse
+    assert_empty parsed.errors, parsed.errors.inspect
+    assert_equal 'once', parsed.methods.first[:clauses].find { |c| c[:kind] == 'yields' }[:text]
+
+    Dir.mktmpdir('rubyvow-yields') do |dir|
+      impl = File.join(dir, 'yield.rb')
+      File.write(impl, "class YieldSidecar; def self.run; yield 1; end; end\n")
+      path = File.join(dir, 'yield.rbvs')
+      sidecar = "spec YieldSidecar.run\n  verified () -> Integer\n  yields many\n  ensures result == 1\nend\n"
+      File.write(path, sidecar)
+      side = RubyVow::Frontend::Source.new(path, sidecar, source_path: impl).parse
+      assert_empty side.errors, side.errors.inspect
+      assert_equal 'many', side.methods.first[:clauses].find { |c| c[:kind] == 'yields' }[:text]
+    end
+
+    ['yields', 'yields twice', "yields once\nyields many"].each do |bad_rows|
+      bad = "# rubyvow: 1.2\nclass Blocks\nverified def self.run() -> Integer\n#{bad_rows}\nensures result == 1\n1\nend\nend\n"
+      assert_includes RubyVow::Frontend::Source.new('bad.rbv', bad).parse.errors.map { |e| e[:code] }, 'INVALID_EFFECT_ROW'
+    end
+  end
+
   private
 
   def rows(method)

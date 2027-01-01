@@ -34,7 +34,7 @@ module RubyVow
           argument = nondeterministic[1].to_s.lstrip
           return !argument.match?(/\A[=.(|&+*\/%^~<>-]/)
         end
-        match = text.to_s.sub(/\s+#.*\z/, '').strip.match(/\A(?:needs|reads|writes|fails)(?:\s+(.*))?\z/)
+        match = text.to_s.sub(/\s+#.*\z/, '').strip.match(/\A(?:needs|reads|writes|fails|yields)(?:\s+(.*))?\z/)
         return false unless match
         argument = match[1].to_s.lstrip
         !argument.match?(/\A[=.(|&+*\/%^~<>-]/)
@@ -77,6 +77,9 @@ module RubyVow
                  elsif word == 'model' && !method_lines.include?(token.location.start_line) && line.match?(/\Amodel\s+[a-z_]\w*\s*->/)
                    '2.0'
                  elsif word == 'nondeterministic' && line.match?(/\Anondeterministic\s*(?:#.*)?\z/) &&
+                       extension_clause_line?(source, token.location.start_line)
+                   '1.2'
+                 elsif word == 'yields' && line.match?(/\Ayields\s+(?:once|at_most_once|many)\s*(?:#.*)?\z/) &&
                        extension_clause_line?(source, token.location.start_line)
                    '1.2'
                  end
@@ -124,7 +127,7 @@ module RubyVow
             signature_complete = true
           elsif active && !body_started && !stripped.empty? && !stripped.start_with?('#') &&
                 signature_complete &&
-                !stripped.match?(/\A(?:pure|nondeterministic|no_raise|(?:needs|reads|writes|fails)\b|(?:requires|ensures|ensures_commit|ensures_rollback|decreases)\b|ensures_on\b|proof\b)/)
+                !stripped.match?(/\A(?:pure|nondeterministic|yields\b|no_raise|(?:needs|reads|writes|fails)\b|(?:requires|ensures|ensures_commit|ensures_rollback|decreases)\b|ensures_on\b|proof\b)/)
             body_started = true
           end
         end
@@ -562,7 +565,8 @@ module RubyVow
             next
           end
           body = definition[:body]
-          unless body && Prism.parse(body).success? && Prism.parse(body).value.statements.body.length == 1
+          body_parse = body && Prism.parse(body)
+          unless body_parse&.success? && body_parse.value.statements.body.length == 1 || yield_body_valid?(body)
             errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in implementation body', line: definition[:line], column: 0 }
             next
           end
@@ -646,7 +650,7 @@ module RubyVow
             next
           end
           body_parse = Prism.parse(body)
-          unless body_parse.success? && body_parse.value.statements.body.length == 1
+          unless body_parse.success? && body_parse.value.statements.body.length == 1 || yield_body_valid?(body)
             errors << { code: 'UNSUPPORTED_BODY', message: 'Expected one supported expression in method body', line: definition[:line], column: 0 }
             next
           end
@@ -902,7 +906,7 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes nondeterministic]
+        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes nondeterministic yields]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
         validate_pure_effect_rows(clauses, pure_errors = [])
@@ -918,7 +922,19 @@ module RubyVow
           return [nil, i, err('MISSING_EXCEPTION_POST', "Missing ensures_on for #{missing.join(', ')}", start, 0)] unless missing.empty?
           return [nil, i, err('UNDECLARED_EXCEPTION', "ensures_on names undeclared exception #{extra.first}", start, 0)] unless extra.empty?
         end
-                if body.length != 1
+        if body.length != 1
+          complete_body = body.map { |part| part[:text] }.join("\n")
+          complete_parse = Prism.parse(complete_body)
+          if clauses.any? { |clause| clause[:kind] == 'yields' } || yield_body_valid?(complete_body)
+            target = [klass, singleton ? '.' : '#', name].compact.join
+            return [{ mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
+                      params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership),
+                      types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
+                      clauses: clauses, body: complete_body, body_line: body.first&.dig(:line),
+                      header_line: start + 1, header_end_line: header_end + 1,
+                      header_location: header_location, parameter_locations: parameter_locations,
+                      unsupported_body: true }, i, nil]
+          end
           target = [klass, singleton ? '.' : '#', name].compact.join
           method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
                      params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
@@ -931,7 +947,7 @@ module RubyVow
         # Prism parses the Ruby body independently. Contract expressions are parsed by
         # the restricted RubyVow expression parser, never evaluated as Ruby.
         parsed = Prism.parse(body.first[:text])
-        if !parsed.success?
+        if !parsed.success? && !yield_body_valid?(body.first[:text])
           syntax_error = parsed.errors.first
           return [nil, i, err('RUBY_SYNTAX', syntax_error.message, body.first[:line] - 1,
                               body.first.fetch(:column, 0) + syntax_error.location.start_offset)]
@@ -949,9 +965,24 @@ module RubyVow
         { code: code, message: message, line: line_index + 1, column: column }
       end
 
+      def prism_tree_contains_yield?(node)
+        return false unless node.respond_to?(:child_nodes)
+        return true if node.is_a?(Prism::YieldNode)
+        node.child_nodes.compact.any? { |child| prism_tree_contains_yield?(child) }
+      end
+
+      def yield_body_valid?(body)
+        parsed = Prism.parse("def __rubyvow_yield_probe__\n#{body}\nend")
+        parsed.success? && prism_tree_contains_yield?(parsed.value)
+      end
+
       EFFECT_NAME = /\A[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\z/
 
       def validate_pure_effect_rows(clauses, errors)
+        yield_rows = clauses.select { |clause| clause[:kind] == 'yields' }
+        if yield_rows.length > 1
+          errors << { code: 'INVALID_EFFECT_ROW', message: 'A method may declare only one yields row', line: yield_rows[1][:line], column: 0 }
+        end
         return unless clauses.any? { |c| c[:kind] == 'pure' } &&
                       clauses.any? { |c| (%w[needs reads writes fails].include?(c[:kind]) && c[:text] != 'none') || (c[:kind] == 'nondeterministic' && c[:text] == '') }
         line = clauses.find { |c| c[:kind] == 'pure' }[:line]
@@ -961,6 +992,14 @@ module RubyVow
       def parse_effect_clause(text, line, errors)
         text = text.sub(/\s+#.*\z/, '').rstrip
         return nil unless self.class.effect_row_directive?(text)
+        if text.match?(/\Ayields\b/)
+          match = text.match(/\Ayields\s+(once|at_most_once|many)\z/)
+          unless match
+            errors << { code: 'INVALID_EFFECT_ROW', message: 'yields requires once, at_most_once, or many', line: line, column: 0 }
+            return nil
+          end
+          return { kind: 'yields', text: match[1], line: line }
+        end
         return { kind: 'nondeterministic', text: '', line: line } if text.strip == 'nondeterministic'
         if text.match?(/\Anondeterministic\s+/)
           errors << { code: 'INVALID_EFFECT_ROW', message: 'nondeterministic takes no arguments', line: line, column: 0 }

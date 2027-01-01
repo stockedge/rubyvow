@@ -106,7 +106,14 @@ module RubyVow
         typed_method = if selected.one? && analyzed_definition_line.is_a?(Integer) && analyzed_definition_line.positive?
                          selected.first
                        end
+        yield_clauses = selected.one? ? Array(selected.first[:clauses]).select { |clause| clause[:kind].to_s == "yields" } : []
+        raise ArgumentError, "source yield bound is duplicated" if yield_clauses.length > 1
+        yield_bound = yield_clauses.first && yield_clauses.first[:text].to_s
+        if yield_bound && !%w[once at_most_once many].include?(yield_bound)
+          raise ArgumentError, "source yield bound is malformed"
+        end
         { source: analyzed, target: target, typed_method: typed_method,
+          yield_bound: yield_bound, yield_contract: selected.one? ? selected.first : nil,
           analyzed_definition_line: analyzed_definition_line,
           declared_effects: row,
           external_effects: external, binding_digests: bindings }

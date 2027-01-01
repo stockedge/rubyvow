@@ -54,6 +54,33 @@ class RubyVowBuildEffectRowsTest < Minitest::Test
     end
   end
 
+  def test_build_erases_yields_row_and_keeps_yield_body
+    Dir.mktmpdir('rubyvow-build-yields') do |root|
+      input = File.join(root, 'blocks.rbv')
+      output = File.join(root, 'out')
+      File.write(input, <<~'RBV')
+        # rubyvow: 1.2
+        class BlockRows
+          verified def self.call() -> Integer
+            yields at_most_once
+            ensures result == 1
+            if true
+              yield 1
+            else
+              yield 2
+            end
+            1
+          end
+        end
+      RBV
+      RubyVow::Build.build(inputs: [input], output: output)
+      generated = File.read(File.join(output, 'blocks.rb'))
+      refute_includes generated, 'yields at_most_once'
+      assert_includes generated, 'yield 1'
+      assert_includes generated, 'yield 2'
+    end
+  end
+
   def test_build_rejects_malformed_effect_rows_before_creating_output
     ["reads", "writes none, users", "fails users,", "needs Database + Clock"].each do |row|
       Dir.mktmpdir("rubyvow-build-malformed-effect") do |root|

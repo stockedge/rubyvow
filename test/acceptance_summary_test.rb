@@ -49,7 +49,7 @@ class AcceptanceSummaryTest < Minitest::Test
   end
 
   def test_cli_manifest_binds_new_direct_source_dependencies
-    %w[initializer.rb build.rb frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb].each do |path|
+    %w[initializer.rb build.rb frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb].each do |path|
       assert_includes RubyVow::Acceptance::CLI_SHARED_SOURCES, path
     end
   end
@@ -384,7 +384,7 @@ class AcceptanceSummaryTest < Minitest::Test
       "linear" => %w[test/conformance/T42_test.rb],
       "ownership" => %w[test/conformance/T29_test.rb]
     }
-    %w[lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb
+    %w[lib/rubyvow/build.rb lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb
        lib/rubyvow/runtime/linear_resources.rb lib/rubyvow/analysis/linear_resources.rb].each do |path|
       assert_includes RubyVow::Core::CHECKER_FILES, path
     end
@@ -426,6 +426,8 @@ class AcceptanceSummaryTest < Minitest::Test
       test/frontend_effect_rows_test.rb
       test/analysis/source_effect_soundness_test.rb
       test/analysis/effect_row_override_test.rb
+      test/analysis/yield_counts_test.rb
+      test/analysis/yield_runtime_comparison_test.rb
       test/analysis/override_checker_test.rb
       test/checker_digest_test.rb
     ], RubyVow::Acceptance::CORE_TESTS

@@ -62,12 +62,14 @@ module RubyVow
       test/frontend_effect_rows_test.rb
       test/analysis/source_effect_soundness_test.rb
       test/analysis/effect_row_override_test.rb
+      test/analysis/yield_counts_test.rb
+      test/analysis/yield_runtime_comparison_test.rb
       test/analysis/override_checker_test.rb
       test/checker_digest_test.rb
     ].freeze
     CLI_SHARED_SOURCES = %w[
       cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb initializer.rb build.rb
-      frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb
+      frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb
     ].freeze
     NAMED_SUITE_ADDITIONAL_TESTS = {
       "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],

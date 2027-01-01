@@ -11,6 +11,7 @@ require_relative "evidence_checker"
 require_relative "spec_diff"
 require_relative "analysis/source_effects"
 require_relative "analysis/effect_inputs"
+require_relative "analysis/yield_counts"
 require_relative "analysis/linear_resources"
 require_relative "consumers"
 require_relative "spec_packages"
@@ -222,6 +223,15 @@ module RubyVow
           report = RubyVow::Analysis::SourceEffects.analyze(input.fetch(:source), target: input.fetch(:target),
             declared_effects: input.fetch(:declared_effects), external_effects: input.fetch(:external_effects),
             typed_method: input.fetch(:typed_method), analyzed_definition_line: input.fetch(:analyzed_definition_line))
+          if input[:yield_bound]
+            yield_report = RubyVow::Analysis::YieldCounts.analyze(input.fetch(:source), target: input.fetch(:target),
+              bound: input.fetch(:yield_bound), contract: input.fetch(:yield_contract))
+            report["yield_counts"] = stringify_keys(yield_report)
+            report["status"] = "REFUTED" if report["yield_counts"]["status"] == "REFUTED"
+            # Yield counts do not establish the effects performed by the caller's block.
+            # Keep the aggregate open even when this count sub-check succeeds.
+            report["status"] = "UNKNOWN" unless report["status"] == "REFUTED"
+          end
           report["input_digest"] = Digest::SHA256.hexdigest(source_bytes)
           report["analyzed_source_digest"] = Digest::SHA256.hexdigest(input.fetch(:source))
           report["binding_digests"] = input.fetch(:binding_digests)

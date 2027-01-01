@@ -59,6 +59,64 @@ class CLISourceEffectsTest < Minitest::Test
     end
   end
 
+  def test_yield_count_violation_refutes_even_when_effect_analysis_is_incomplete
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "iterator.rb")
+      File.write(path, <<~RUBY)
+        class Iterator
+          # @vow verified () -> Integer
+          # @yields once
+          def self.call
+            yield 1
+            yield 2
+            2
+          end
+        end
+      RUBY
+
+      code, report = invoke(path)
+      assert_equal 1, code
+      assert_equal "REFUTED", report.dig("yield_counts", "status")
+      assert_equal "REFUTED", report.fetch("status")
+    end
+  end
+
+  def test_rbv_and_rbvs_yield_rows_reach_the_effects_report
+    Dir.mktmpdir do |dir|
+      rbv = File.join(dir, "iterator.rbv")
+      File.write(rbv, <<~RUBY)
+        # rubyvow: 1.2
+        class Iterator
+          verified def self.call() -> Integer
+            yields once
+            ensures result == 2
+            yield 1
+            yield 2
+            2
+          end
+        end
+      RUBY
+      code, report = invoke(rbv)
+      assert_equal 1, code
+      assert_equal "REFUTED", report.dig("yield_counts", "status")
+
+      rb = File.join(dir, "sidecar_iterator.rb")
+      File.write(rb, "class Iterator\n  def self.call\n    yield 1\n    yield 2\n    2\n  end\nend\n")
+      File.write(File.join(dir, "sidecar_iterator.rbvs"), <<~RUBY)
+        # rubyvow: 1.2
+        spec Iterator.call
+          verified () -> Integer
+          yields once
+          ensures result == 2
+        end
+      RUBY
+      code, report = invoke(rb)
+      assert_equal 1, code
+      assert_equal "REFUTED", report.dig("yield_counts", "status")
+      assert report.dig("binding_digests", "sidecar")
+    end
+  end
+
   def test_manifest_may_supply_external_contracts_without_repeating_source_bound
     Dir.mktmpdir do |dir|
       path = File.join(dir, "writer.rb")

@@ -9,6 +9,7 @@ require 'prism'
 require_relative 'version'
 
 require_relative 'frontend/source'
+require_relative 'build'
 require_relative 'ir/expression'
 require_relative 'verification/z3'
 require_relative 'verification/process_runner'
@@ -39,7 +40,7 @@ module RubyVow
     module_function
 
     CHECKER_FILES = %w[
-      lib/rubyvow/acceptance.rb lib/rubyvow/adapters/rubylemma.rb lib/rubyvow/cli.rb
+      lib/rubyvow/acceptance.rb lib/rubyvow/adapters/rubylemma.rb lib/rubyvow/build.rb lib/rubyvow/cli.rb
       lib/rubyvow/consumers.rb lib/rubyvow/core.rb lib/rubyvow/dependency_closure.rb
       lib/rubyvow/evidence.rb lib/rubyvow/evidence_checker.rb lib/rubyvow/ledger.rb lib/rubyvow/lsp.rb
       lib/rubyvow/spec_diff.rb lib/rubyvow/spec_packages.rb lib/rubyvow/version.rb
@@ -53,7 +54,7 @@ module RubyVow
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/override_checker.rb
       lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
-      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/effect_inputs.rb lib/rubyvow/analysis/ownership.rb
+      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/effect_inputs.rb lib/rubyvow/analysis/yield_counts.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
       lib/rubyvow/verification/loop_checker.rb
@@ -209,6 +210,21 @@ module RubyVow
         errors.concat((loop_result[:errors] || []).map { |e| e.merge(file: File.expand_path(path)) })
       end
       finite_collection_checks = source_fetch_domain_checks(input.methods, source, path, digest)
+      yield_contract_present = input.methods.any? do |method|
+        (method[:mode] == 'verified' || method[:mode] == 'total') &&
+          Array(method[:clauses]).any? { |clause| clause[:kind] == 'yields' }
+      end
+      checker_source = if !yield_contract_present
+                         nil
+                       elsif File.extname(path) == '.rbv'
+                         begin
+                           Build.erase(path, source, File.basename(path).sub(/\.rbv\z/, '.rb')).first
+                         rescue StandardError
+                           nil
+                         end
+                       else
+                         input.implementation_source || source
+                       end
       invalid_type_graph = input.errors.any? { |e| %w[UNKNOWN_TYPE CYCLIC_TYPE DUPLICATE_TYPE].include?(e[:code]) }
       input.methods.each do |method|
         next if invalid_type_graph
@@ -219,7 +235,7 @@ module RubyVow
         next if loop_source
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         result = Verification::Checker.new(method, digest, path, transaction_model: transaction_model,
-                                           transaction_input: transaction_input).run
+                                           transaction_input: transaction_input, source: checker_source).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
