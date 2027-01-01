@@ -126,15 +126,22 @@ module RubyVow
         if (feature_error = self.class.dialect_feature_error(source, dialect))
           return Result.new([], [feature_error])
         end
+        @source_lines = source.lines
+        @line_start_offsets = [0]
+        @source_lines.each { |line| @line_start_offsets << @line_start_offsets.last + line.bytesize }
         @tokens_by_line = Prism.lex(source).value.map(&:first).group_by { |token| token.location.start_line }
-        @data_end_line = @tokens_by_line.values.flatten.find { |token| token.type == :__END__ }&.location&.start_line
+        all_tokens = @tokens_by_line.values.flatten.sort_by { |token| token.location.start_offset }
+        @data_end_line = all_tokens.find { |token| token.type == :__END__ }&.location&.start_line
+        @opaque_lexical_ranges = lexical_opaque_ranges(all_tokens)
+        @lexically_masked_source = mask_lexical_ranges
+        @masked_lines = @lexically_masked_source.lines
         begin
           enum_declarations = Analysis::Enums.parse(lexically_masked_source)
         rescue ArgumentError => e
           errors << { code: 'INVALID_ENUM', message: e.message, line: 1, column: 0 }
         end
         methods = []
-        lines = source.lines
+        lines = @source_lines
         scan_lines = lexically_masked_lines(lines)
         @types = parse_type_declarations(scan_lines, errors)
         records = parse_record_declarations(scan_lines, errors, enum_declarations)
@@ -187,28 +194,63 @@ module RubyVow
       # regular expression, and __END__ data as declarations. Prism supplies
       # the lexical boundaries while preserving every original line number.
       def lexically_masked_lines(lines)
-        Array.new(lines.length) do |index|
-          number = index + 1
-          if @data_end_line && number >= @data_end_line
-            "\n"
-          elsif opaque_lexical_line?(number)
-            "\n"
-          else
-            lines[index]
-          end
-        end
+        @masked_lines || lines
       end
 
       def lexically_masked_source
-        lexically_masked_lines(source.lines).join
+        @lexically_masked_source || source
       end
 
       def opaque_lexical_line?(number)
-        tokens = Array(@tokens_by_line && @tokens_by_line[number])
-        first = tokens.find do |token|
-          !%i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type)
+        original = @source_lines&.[](number - 1).to_s
+        masked = @masked_lines&.[](number - 1).to_s
+        !original.strip.empty? && masked.strip.empty?
+      end
+
+      # Keep code around a literal on the same line (for example an ensures
+      # clause) while blanking literal bytes. A line wide mask can silently
+      # erase a real clause or method header.
+      def lexical_opaque_ranges(tokens)
+        ranges = []
+        literal_stack = []
+        heredoc_stack = []
+        tokens.each do |token|
+          type = token.type
+          if %i[STRING_BEGIN REGEXP_BEGIN].include?(type)
+            literal_stack << [token.location.start_offset, token.location.start_line]
+          elsif %i[STRING_END REGEXP_END].include?(type)
+            start_offset, start_line = literal_stack.pop
+            if start_offset && token.location.end_line > start_line
+              ranges << [start_offset, token.location.end_offset]
+            end
+          elsif type == :HEREDOC_START
+            # Heredocs have their own stack: their end token must never pop a
+            # surrounding percent literal or interpolated quoted string.
+            heredoc_stack << token.location.start_line
+          elsif type == :HEREDOC_END
+            start_line = heredoc_stack.pop
+            if start_line && start_line < token.location.start_line
+              first_body_offset = @line_start_offsets[start_line] || source.bytesize
+              ranges << [first_body_offset, token.location.end_offset]
+            end
+          end
         end
-        first && %i[STRING_CONTENT HEREDOC_END].include?(first.type)
+        ranges
+      end
+
+      def mask_lexical_ranges
+        bytes = source.bytes
+        ranges = @opaque_lexical_ranges.dup
+        if @data_end_line
+          end_offset = @line_start_offsets[@data_end_line - 1] || source.bytesize
+          ranges << [end_offset, bytes.length]
+        end
+        ranges.each do |start_offset, end_offset|
+          (start_offset...end_offset).each do |offset|
+            bytes[offset] = 32 unless [10, 13].include?(bytes[offset])
+          end
+        end
+        bytes.pack('C*').force_encoding(Encoding::UTF_8)
       end
 
       def source_code_line?(number)

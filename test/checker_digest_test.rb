@@ -48,6 +48,40 @@ class CheckerDigestTest < Minitest::Test
     FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
+  def test_checker_inventory_covers_every_transitive_core_dependency
+    root = File.expand_path("..", __dir__)
+    normalized_root = root.tr("\\", "/").sub(%r{/\z}, "")
+    visited = {}
+    pending = ["lib/rubyvow/core.rb"]
+    until pending.empty?
+      relative = pending.pop
+      next if visited[relative]
+      visited[relative] = true
+      source = File.read(File.join(root, relative))
+      source.scan(/require_relative\s+[\"']([^\"']+)[\"']/).flatten.each do |dependency|
+        path = File.expand_path(dependency, File.dirname(File.join(root, relative)))
+        path += ".rb" unless File.extname(path) == ".rb"
+        normalized_path = path.tr("\\", "/")
+        prefix = "#{normalized_root}/"
+        pending << normalized_path.delete_prefix(prefix) if normalized_path.start_with?(prefix)
+      end
+    end
+
+    refute_empty visited, "Core dependency traversal did not visit any files"
+    assert_includes visited, "lib/rubyvow/core.rb"
+    assert_equal RubyVow::Core::CHECKER_FILES.uniq, RubyVow::Core::CHECKER_FILES,
+      "checker digest inventory must not contain duplicate paths"
+    missing = visited.keys - RubyVow::Core::CHECKER_FILES
+    assert_empty missing, "Core dependencies are not covered by the checker digest"
+
+    isolated, = setup_copy
+    _stdout, stderr, status = Open3.capture3({ "RUBYOPT" => nil, "RUBYLIB" => nil },
+      RbConfig.ruby, "-I", File.join(isolated, "lib"), "-e", "require 'rubyvow/core'")
+    assert status.success?, "isolated Core load failed: #{stderr}"
+  ensure
+    FileUtils.remove_entry(isolated) if isolated && File.directory?(isolated)
+  end
+
   def test_environment_digest_binds_resolved_lean_and_z3_executable_bytes
     Dir.mktmpdir('rubyvow-tool-identity-') do |directory|
       tool = File.join(directory, 'lean-fixture.exe')

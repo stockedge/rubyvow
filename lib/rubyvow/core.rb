@@ -50,7 +50,8 @@ module RubyVow
       lib/rubyvow/runtime/services.rb lib/rubyvow/runtime/tasks.rb
       lib/rubyvow/frontend/source.rb
       lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb
-      lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
+      lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/override_checker.rb
+      lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
       lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
@@ -61,7 +62,8 @@ module RubyVow
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb lib/rubyvow/verification/recovery.rb
-      lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean lean/RubyVow/Soundness.lean
+      lib/rubyvow/verification/process_runner.rb
+      lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean lean/RubyVow/Soundness.lean
     ].freeze
 
     def self.identity

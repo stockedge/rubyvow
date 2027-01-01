@@ -92,6 +92,44 @@ class RubyVowBuildTest < Minitest::Test
     end
   end
 
+  def test_generated_location_diagnostic_uses_ruby_semantics_for_ordinary_files
+    Dir.mktmpdir("rubyvow-build-location-ruby") do |root|
+      input = File.join(root, "ordinary.rb")
+      output = File.join(root, "out")
+      source = <<~'RUBY'
+        # __FILE__ and require_relative in comments are inert
+        TEXT = "__FILE__ __dir__ require_relative 'fake'"
+        def require_relative(path); path; end
+        require_relative = :local
+        def self.call
+          [TEXT, self.require_relative(:local)]
+        end
+      RUBY
+      File.write(input, source)
+      RubyVow::Build.build(inputs: [input], output: output)
+      map = JSON.parse(File.read(File.join(output, "rubyvow-map.json")))
+      assert_empty map.dig("files", 0, "diagnostics")
+      assert_equal source, File.read(File.join(output, "ordinary.rb"))
+    end
+  end
+
+  def test_generated_location_diagnostic_finds_special_calls_in_both_build_modes
+    Dir.mktmpdir("rubyvow-build-location-sensitive") do |root|
+      [
+        ["ordinary.rb", "# __FILE__ comment\nTEXT = %q{__dir__ require_relative}\nPATH = __dir__\n"],
+        ["dialect.rbv", "# rubyvow: 1\nTEXT = %q{__FILE__ require_relative}\nPATH = require_relative(\"helper\")\n"]
+      ].each do |name, source|
+        input = File.join(root, name)
+        output = File.join(root, "out-#{name}")
+        File.write(input, source)
+        RubyVow::Build.build(inputs: [input], output: output)
+        map = JSON.parse(File.read(File.join(output, "rubyvow-map.json")))
+        diagnostics = map.dig("files", 0, "diagnostics")
+        assert_equal ["FILE_LOCATION_CHANGED"], diagnostics.map { |diagnostic| diagnostic.fetch("code") }, name
+      end
+    end
+  end
+
   def test_build_rejects_duplicate_constants_across_inputs
     Dir.mktmpdir("rubyvow-build-duplicates") do |root|
       left = File.join(root, "left.rb")

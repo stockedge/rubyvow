@@ -27,10 +27,15 @@ module RubyVow
       records.each do |entry|
         bytes, = erase(entry.fetch(:source_path), entry.fetch(:bytes), entry.fetch(:relative_output))
         parsed = Prism.parse(bytes)
-        class_names(parsed.value).each { |name| declared[name] << entry.fetch(:source_label) }
+        class_names(parsed.value).each do |name, line|
+          declared[name] << { source: entry.fetch(:source_label), line: line }
+        end
       end
-      duplicate = declared.find { |_name, sources| sources.uniq.length > 1 }
-      raise ArgumentError, "constant #{duplicate.first} would be loaded from multiple inputs" if duplicate
+      duplicate = declared.find { |_name, locations| locations.map { |location| location.fetch(:source) }.uniq.length > 1 }
+      if duplicate
+        places = duplicate.last.map { |location| "#{location.fetch(:source)}:#{location.fetch(:line)}" }.uniq.sort
+        raise ArgumentError, "constant #{duplicate.first} would be loaded from multiple inputs (#{places.join(', ')})"
+      end
 
       stage = "#{destination}.stage-#{Process.pid}-#{Thread.current.object_id}"
       raise ArgumentError, "build stage already exists" if File.exist?(stage)
@@ -166,7 +171,6 @@ module RubyVow
         end
       end
 
-      diagnostics.concat(location_diagnostic(source))
       output_lines = []
       line_map = []
       lines.each_with_index do |line, index|
@@ -185,6 +189,7 @@ module RubyVow
       if (hole = implementation_hole(parsed_output.value))
         raise ArgumentError, "IMPLEMENT_HOLE at #{hole.location.start_line}:#{hole.location.start_column}: unimplemented hole is not executable"
       end
+      diagnostics.concat(location_diagnostic(output))
       [output, line_map, diagnostics]
     end
 
@@ -257,23 +262,75 @@ module RubyVow
 
     def class_names(root)
       names = []
-      walk = lambda do |node|
-        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
-          path = node.is_a?(Prism::ClassNode) ? node.constant_path : node.constant_path
-          names << path.location.slice if path&.respond_to?(:location)
+      constant_path_name = lambda do |path|
+        case path
+        when Prism::ConstantReadNode
+          path.name.to_s
+        when Prism::ConstantPathNode
+          return nil if path.parent && !constant_path_name.call(path.parent)
+          parent = path.parent ? constant_path_name.call(path.parent) : nil
+          [parent, path.name].compact.join("::")
         end
-        node.child_nodes.compact.each { |child| walk.call(child) } if node.respond_to?(:child_nodes)
       end
-      walk.call(root)
+      walk = lambda do |node, scope|
+        return unless scope
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          path = node.constant_path
+          raw_name = constant_path_name.call(path)
+          if raw_name
+            absolute = path.location.slice.start_with?("::")
+            qualified = if absolute || path.is_a?(Prism::ConstantPathNode)
+                          raw_name
+                        else
+                          (scope + [raw_name]).join("::")
+                        end
+            names << [qualified, path.location.start_line]
+            nested_scope = qualified.split("::")
+            walk.call(node.body, nested_scope) if node.body
+            node.child_nodes.compact.each do |child|
+              next if child.equal?(node.body) || child.equal?(path)
+              walk.call(child, scope)
+            end
+            return
+          else
+            node.child_nodes.compact.each do |child|
+              next if child.equal?(node.constant_path)
+              walk.call(child, nil)
+            end
+            return
+          end
+        elsif node.is_a?(Prism::ConstantWriteNode)
+          names << [(scope + [node.name.to_s]).join("::"), node.location.start_line]
+        elsif node.is_a?(Prism::ConstantPathWriteNode)
+          path = constant_path_name.call(node.target)
+          names << [path, node.location.start_line] if path
+        elsif node.class.name.match?(/\APrism::Constant(?:Path)?(?:And|Or|Operator)WriteNode\z/)
+          path = node.respond_to?(:target) ? constant_path_name.call(node.target) : (scope + [node.name.to_s]).join("::")
+          names << [path, node.location.start_line] if path
+        end
+        node.child_nodes.compact.each { |child| walk.call(child, scope) } if node.respond_to?(:child_nodes)
+      end
+      walk.call(root, [])
       names
     end
 
     def location_diagnostic(source)
-      tokens = Prism.lex(source).value.map(&:first)
-      data_end_line = tokens.find { |token| token.type == :__END__ }&.location&.start_line
-      tokens = tokens.take_while { |token| !data_end_line || token.location.start_line < data_end_line }
-      if tokens.any? { |token| %w[__FILE__ __dir__].include?(token.value) && token.type.to_s.start_with?("KEYWORD") }
-        [{ "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__ or __dir__ may change in the generated output" }]
+      parsed = Prism.parse(source)
+      return [] unless parsed.success?
+
+      location_sensitive = false
+      walk = lambda do |node|
+        return if location_sensitive || !node.respond_to?(:child_nodes)
+        if node.is_a?(Prism::SourceFileNode) ||
+           (node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[__dir__ require_relative].include?(node.name))
+          location_sensitive = true
+          return
+        end
+        node.child_nodes.compact.each { |child| walk.call(child) }
+      end
+      walk.call(parsed.value)
+      if location_sensitive
+        [{ "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__, __dir__, or require_relative may behave differently in the generated output" }]
       else
         []
       end

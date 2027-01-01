@@ -1,32 +1,25 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
-module RubyVow
-  module Core
-    def self.check(_path) = {}
-  end
-end
 require_relative "../lib/rubyvow/cli"
 require "json"
 require "stringio"
 
 class RubyVowCliBoundaryTest < Minitest::Test
-  class << RubyVow::Core
-    alias_method :real_check_for_test, :check if method_defined?(:check)
-    attr_accessor :test_result
-    def check(_path) = test_result
-  end
-
   def with_cli(result)
-    RubyVow::Core.test_result = result
-    RubyVow::Core.define_singleton_method(:check) { |_path| test_result }
-    out = StringIO.new
-    old = $stdout
-    $stdout = out
-    code = RubyVow::CLI.run(["check", __FILE__, "--format", "json"])
-    [code, JSON.parse(out.string)]
-  ensure
-    $stdout = old
+    core = RubyVow::Core
+    original_check = core.method(:check)
+    core.define_singleton_method(:check) { |_path, **_options| result }
+    begin
+      out = StringIO.new
+      old = $stdout
+      $stdout = out
+      code = RubyVow::CLI.run(["check", __FILE__, "--format", "json"])
+      [code, JSON.parse(out.string)]
+    ensure
+      $stdout = old
+      core.define_singleton_method(:check, original_check)
+    end
   end
 
   def test_empty_obligation_set_is_unknown
