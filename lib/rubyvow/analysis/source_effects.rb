@@ -34,6 +34,7 @@ module RubyVow
                               Set.new
                             end
         builtin_shadowed = builtin_effect_shadowed?(parsed.value)
+        builtin_exception_shadowed = builtin_exception_shadowed?(parsed.value)
         uncertain_superclass = explicit_superclass_present?(parsed.value)
         root = methods[target.to_s]
         return unknown("TARGET_UNRESOLVED", "cannot resolve target #{target}", Digest::SHA256.hexdigest(source)) unless root
@@ -49,10 +50,12 @@ module RubyVow
         resolved_calls = []
         unresolved_calls = []
         chains = {}
-        visited = {}
-        walk = lambda do |method, chain|
-          return if visited[method[:target]]
-          visited[method[:target]] = true
+        visited = Set.new
+        walk = lambda do |method, chain, inherited_catches = Set.new|
+          inherited_catches = inherited_catches.to_set
+          context_key = [method[:target], inherited_catches.to_a.sort]
+          return if visited.include?(context_key)
+          visited << context_key
           if unchecked_targets.include?(method[:target]) || (rubyvow_unchecked && method.equal?(root))
             actual["unknown"] = true
             unresolved_calls << { "call" => "unchecked", "chain" => chain + ["unchecked"],
@@ -69,10 +72,11 @@ module RubyVow
               unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "dynamic dispatch" }
               next
             end
+            catches = inherited_catches | Array(call[:caught_exceptions]).to_set
             internal = resolve_internal(call, method, methods)
             if internal
               resolved_calls << { "call" => label, "target" => internal[:target], "visibility" => internal[:visibility], "chain" => chain + [internal[:target]] }
-              walk.call(internal, chain + [internal[:target]])
+              walk.call(internal, chain + [internal[:target]], catches)
             else
               builtin_effect = builtin_nondeterministic_effect(call)
               if builtin_effect
@@ -122,8 +126,12 @@ module RubyVow
                 unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "invalid external effect contract" }
                 next
               end
-              merge_effects!(actual, contract)
-              contract.each do |key, values|
+              effective_contract = contract.dup
+              effective_contract["fails"] = contract.fetch("fails").reject do |failure|
+                catches.any? { |caught| definitely_catches?(caught, failure, builtins_available: !builtin_exception_shadowed) }
+              end
+              merge_effects!(actual, effective_contract)
+              effective_contract.each do |key, values|
                 if key == "nondeterministic" && values == true
                   chains["nondeterministic:true"] ||= chain + [label]
                   next
@@ -137,7 +145,7 @@ module RubyVow
             end
           end
         end
-        walk.call(root, [root[:target]])
+        walk.call(root, [root[:target]], Set.new)
 
         extra = EFFECT_KEYS.flat_map { |key| (actual.fetch(key) - declared.fetch(key)).map { |item| "#{key}:#{item}" } }
         extra << "nondeterministic:true" if actual["nondeterministic"] && !declared["nondeterministic"]
@@ -223,7 +231,7 @@ module RubyVow
       end
       private_class_method :collect_methods
 
-      def collect_calls(node, source, calls = [])
+      def collect_calls(node, source, calls = [], caught_exceptions = [])
         return calls unless node
         if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
           return calls
@@ -233,7 +241,33 @@ module RubyVow
           receiver_text = receiver&.slice
           label = receiver_text ? "#{receiver_text}.#{node.name}" : node.name.to_s
           calls << { name: node.name, receiver: receiver, label: label, node: node,
+                     caught_exceptions: caught_exceptions,
                      unchecked_block: node.name == :unchecked && receiver.nil? && !node.block.nil? }
+        end
+        if node.is_a?(Prism::BeginNode)
+          rescue_nodes = []
+          clause = node.rescue_clause
+          while clause
+            rescue_nodes << clause
+            clause = clause.subsequent
+          end
+          # Every rescue arm handles failures from the protected body. Handler
+          # and ensure calls execute outside that protection and retain only
+          # catches inherited from an enclosing begin/rescue.
+          handled = rescue_nodes.flat_map { |rescue_node| rescue_exception_names(rescue_node) }
+          collect_calls(node.statements, source, calls, caught_exceptions + handled) if node.statements
+          rescue_nodes.each do |rescue_node|
+            collect_calls(rescue_node.statements, source, calls, caught_exceptions) if rescue_node.statements
+            rescue_node.exceptions.each { |exception| collect_calls(exception, source, calls, caught_exceptions) }
+          end
+          collect_calls(node.else_clause&.statements, source, calls, caught_exceptions) if node.else_clause
+          collect_calls(node.ensure_clause&.statements, source, calls, caught_exceptions) if node.ensure_clause
+          return calls
+        end
+        if node.is_a?(Prism::RescueModifierNode)
+          collect_calls(node.expression, source, calls, caught_exceptions + ["StandardError"])
+          collect_calls(node.rescue_expression, source, calls, caught_exceptions)
+          return calls
         end
         case node
         when Prism::SuperNode
@@ -264,10 +298,69 @@ module RubyVow
              Prism::GlobalVariableOrWriteNode
           calls << unsupported_call(node.slice.to_s, "state access is unresolved")
         end
-        node.child_nodes.compact.each { |child| collect_calls(child, source, calls) }
+        node.child_nodes.compact.each { |child| collect_calls(child, source, calls, caught_exceptions) }
         calls
       end
       private_class_method :collect_calls
+
+      def rescue_exception_names(rescue_node)
+        names = rescue_node.exceptions.map { |exception| exception.slice.to_s }
+        names.empty? ? ["StandardError"] : names
+      end
+      private_class_method :rescue_exception_names
+
+      BUILTIN_EXCEPTION_PARENTS = {
+        "NoMemoryError" => "Exception", "ScriptError" => "Exception", "SignalException" => "Exception",
+        "StandardError" => "Exception", "RuntimeError" => "StandardError", "ArgumentError" => "StandardError",
+        "TypeError" => "StandardError", "NameError" => "StandardError", "NoMethodError" => "NameError",
+        "IndexError" => "StandardError", "KeyError" => "IndexError", "RangeError" => "StandardError",
+        "ZeroDivisionError" => "StandardError", "IOError" => "StandardError", "EOFError" => "IOError",
+        "SystemCallError" => "StandardError", "EncodingError" => "StandardError", "LocalJumpError" => "StandardError"
+      }.freeze
+
+      def definitely_catches?(caught_name, failure_name, builtins_available: true)
+        caught_raw = caught_name.to_s
+        failure_raw = failure_name.to_s
+        unless builtins_available
+          # Once source-local shadowing is possible, only two explicitly
+          # absolute constant paths identify the same exception unambiguously.
+          return caught_raw == failure_raw && caught_raw.start_with?("::")
+        end
+        caught = caught_raw.sub(/\A::/, "")
+        failure = failure_raw.sub(/\A::/, "")
+        return true if caught == failure
+        return false unless !caught.include?("::") && !failure.include?("::")
+        return true if caught == "Exception"
+        return false unless BUILTIN_EXCEPTION_PARENTS.key?(failure)
+        parent = BUILTIN_EXCEPTION_PARENTS[failure]
+        while parent
+          return true if parent == caught
+          parent = BUILTIN_EXCEPTION_PARENTS[parent]
+        end
+        false
+      end
+      private_class_method :definitely_catches?
+
+      def builtin_exception_shadowed?(tree)
+        shadowed = false
+        visit = lambda do |node|
+          return if shadowed || !node
+          if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+            name = node.constant_path&.slice.to_s.sub(/\A::/, "").split("::").last
+            shadowed = true if BUILTIN_EXCEPTION_PARENTS.key?(name) || name == "Exception"
+          elsif node.is_a?(Prism::ConstantWriteNode) || node.is_a?(Prism::ConstantPathWriteNode)
+            name = node.name.to_s if node.respond_to?(:name)
+            name ||= node.slice.to_s.split("::").last.to_s.split(/[ =]/).first
+            shadowed = true if BUILTIN_EXCEPTION_PARENTS.key?(name) || name == "Exception"
+          elsif node.is_a?(Prism::CallNode) && %i[const_set class_eval module_eval eval using refine].include?(node.name)
+            shadowed = true
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) }
+        end
+        visit.call(tree)
+        shadowed
+      end
+      private_class_method :builtin_exception_shadowed?
 
       def builtin_nondeterministic_effect(call)
         receiver = call[:receiver]&.slice.to_s.sub(/\A::/, "")
