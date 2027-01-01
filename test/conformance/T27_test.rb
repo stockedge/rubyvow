@@ -10,6 +10,8 @@ class T27LoopInvariantTest < Minitest::Test
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert result[:obligations].first.dig(:evidence, :lean_valid)
     assert_includes result[:obligations].first.dig(:evidence, :lean_source), 'theorem rubyvow_loop_sum'
+    assert_includes result[:obligations].first.dig(:evidence, :lean_source), 'theorem rubyvow_list_take_step'
+    assert_includes result[:obligations].first.dig(:evidence, :lean_source), 'theorem rubyvow_source_body_step'
     assert_equal %w[sum:loop_invariant_init sum:loop_invariant_step sum:loop_exit_post sum:loop_index_safety sum:loop_total_decrease],
       result[:obligations].map { |obligation| obligation[:id] }
     assert result[:obligations].all? { |obligation| obligation[:evidence][:theorem_name] && obligation[:status] == 'CONDITIONAL' }
@@ -62,6 +64,7 @@ class T27LoopInvariantTest < Minitest::Test
     assert result[:obligations].first.dig(:evidence, :lean_valid)
     assert_equal :each, result.dig(:obligations, 0, :evidence, :lowered_model, :kind)
     assert_equal 'x', result.dig(:obligations, 0, :evidence, :lowered_model, :item)
+    assert_includes result.dig(:obligations, 0, :assumptions), 'each_with_index yields the immutable sequence element at its yielded index'
   end
 
   def test_source_invariant_order_is_irrelevant_but_each_obligation_is_bound
@@ -110,7 +113,7 @@ class T27LoopInvariantTest < Minitest::Test
     result = RubyVow::Verification::LoopChecker.new.check(left_first)
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert_equal :left, result.dig(:obligations, 0, :evidence, :lowered_model, :update_order)
-    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'x + acc = rubyvowSum (preList ++ [x])'
+    assert_includes result.dig(:obligations, 0, :evidence, :lean_source), 'item + acc = xs[index]'
     assert result.dig(:obligations, 0, :evidence, :kernel_valid)
   end
 
@@ -125,6 +128,11 @@ class T27LoopInvariantTest < Minitest::Test
     rejected = RubyVow::Verification::LoopChecker.new.check(ghost_in_io)
     assert_equal 'ERROR', rejected[:status]
     assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'GHOST_ESCAPE'
+
+    ghost_in_exception = loop_source.sub("  acc\nend", "  raise original.size\n  acc\nend")
+    escaped_exception = RubyVow::Verification::LoopChecker.new.check(ghost_in_exception)
+    assert_equal 'ERROR', escaped_exception[:status]
+    assert_includes escaped_exception.dig(:errors).map { |error| error[:code] }, 'GHOST_ESCAPE'
 
     ghost_alias = loop_source.sub('ghost original = xs', 'ghost xs = xs')
       .gsub('original.size', 'xs.size').gsub('original.take', 'xs.take')
@@ -182,6 +190,12 @@ class T27LoopInvariantTest < Minitest::Test
 
     out_of_bounds = loop_source.sub('xs[i]', 'xs[i + 1]')
     assert_includes RubyVow::Verification::LoopChecker.new.check(out_of_bounds).dig(:errors).map { |e| e[:code] }, 'UNSUPPORTED_LOOP'
+
+    reordered_body = loop_source.sub("acc = acc + xs[i]\n    i = i + 1", "i = i + 1\n    acc = acc + xs[i]")
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(reordered_body)[:status]
+
+    side_effect = loop_source.sub("acc = acc + xs[i]", "acc = acc + xs[i]\n    puts acc")
+    assert_equal 'ERROR', RubyVow::Verification::LoopChecker.new.check(side_effect)[:status]
   end
 
   def test_ghost_escape_cyclic_lemma_and_axiom_are_rejected

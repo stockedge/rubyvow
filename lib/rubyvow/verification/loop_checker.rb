@@ -61,7 +61,7 @@ module RubyVow
         obligations = loop_obligation_specs.map do |id, claim, theorem_name|
           { id: id, claim: claim, status: status, scope: 'translated_ir', requested_scope: 'source',
             backend: 'lean', assurance: kernel_valid ? 'kernel_checked_generated_model' : 'unknown',
-            assumptions: ['recognized source-to-structural-loop lowering'],
+            assumptions: source_lowering_assumptions(loop),
             trusted_components: ['RubyVow RV15 parser/lowering', 'Lean kernel'],
             evidence: evidence.merge(theorem_name: theorem_name), counterexample: nil,
             reason_codes: kernel_valid ? ['TRANSLATION_TCB'] : ['LEAN_LOOP_PROOF_FAILED'] }
@@ -183,11 +183,18 @@ module RubyVow
       def loop_obligation_specs
         [
           ['sum:loop_invariant_init', 'the loop index and accumulator invariants hold initially', 'rubyvow_loop_invariant_initial'],
-          ['sum:loop_invariant_step', 'one iteration preserves the prefix-sum accumulator and index invariant', 'rubyvow_accumulator_invariant_step'],
+          ['sum:loop_invariant_step', 'the source loop update preserves the prefix-sum accumulator and index invariant', 'rubyvow_source_body_step'],
           ['sum:loop_exit_post', 'loop exit establishes the full-sequence sum postcondition', 'rubyvow_loop_exit_full_prefix'],
           ['sum:loop_index_safety', 'the current index is within the sequence before element access', 'rubyvow_loop_index_safe'],
           ['sum:loop_total_decrease', 'the natural loop measure decreases on every iteration', 'rubyvow_loop_measure_decreases']
         ]
+      end
+
+      def source_lowering_assumptions(loop)
+        assumptions = ['recognized source-to-structural-loop lowering',
+          'source accumulator/index updates correspond to the generated list transition']
+        assumptions << 'each_with_index yields the immutable sequence element at its yielded index' if loop.fetch(:kind) == :each
+        assumptions
       end
 
       def source_lowering_model(loop)
@@ -271,29 +278,22 @@ module RubyVow
 
       def proof_source(loop)
         source_model = source_lowering_model(loop)
-        accumulator_step = if source_model.fetch(:update_order) == :left
-                             <<~LEAN.chomp
-                               theorem rubyvow_accumulator_invariant_step (preList : List Int) (x acc : Int)
-                                   (hacc : acc = rubyvowSum preList) :
-                                   x + acc = rubyvowSum (preList ++ [x]) ∧
-                                   (preList ++ [x]).length = preList.length + 1 := by
-                                 constructor
-                                 · calc
-                                     x + acc = acc + x := Int.add_comm x acc
-                                     _ = rubyvowSum (preList ++ [x]) := by rw [hacc, ← rubyvow_sum_append_one]
-                                 · simp
-                             LEAN
-                           else
-                             <<~LEAN.chomp
-                               theorem rubyvow_accumulator_invariant_step (preList : List Int) (acc x : Int)
-                                   (hacc : acc = rubyvowSum preList) :
-                                   acc + x = rubyvowSum (preList ++ [x]) ∧
-                                   (preList ++ [x]).length = preList.length + 1 := by
-                                 constructor
-                                 · rw [hacc, ← rubyvow_sum_append_one]
-                                 · simp
-                             LEAN
-                           end
+        source_step_calculation = if source_model.fetch(:update_order) == :left
+                                   <<~LEAN.chomp
+                                     calc
+                                       item + acc = xs[index]'hindex + rubyvowSum (xs.take index) := by rw [hitem, hacc]
+                                       _ = rubyvowSum (xs.take index) + xs[index]'hindex := Int.add_comm _ _
+                                       _ = rubyvowSum (xs.take index ++ [xs[index]'hindex]) := by rw [rubyvow_sum_append_one]
+                                       _ = rubyvowSum (xs.take (index + 1)) := by rw [← rubyvow_list_take_step xs index hindex]
+                                   LEAN
+                                 else
+                                   <<~LEAN.chomp
+                                     calc
+                                       acc + item = rubyvowSum (xs.take index) + xs[index]'hindex := by rw [hacc, hitem]
+                                       _ = rubyvowSum (xs.take index ++ [xs[index]'hindex]) := by rw [rubyvow_sum_append_one]
+                                       _ = rubyvowSum (xs.take (index + 1)) := by rw [← rubyvow_list_take_step xs index hindex]
+                                   LEAN
+                                 end
         <<~LEAN
           import Std
           set_option autoImplicit false
@@ -332,7 +332,31 @@ module RubyVow
             induction preList with
             | nil => simp [rubyvowSum]
             | cons head tail ih => simp [rubyvowSum, ih, Int.add_assoc]
-          #{accumulator_step}
+          theorem rubyvow_list_take_step (xs : List Int) (index : Nat) (hindex : index < xs.length) :
+              xs.take (index + 1) = xs.take index ++ [xs[index]'hindex] := by
+            induction xs generalizing index with
+            | nil => simp at hindex
+            | cons x xs ih =>
+              cases index with
+              | zero => simp
+              | succ index =>
+                have htail : index < xs.length := by simpa using hindex
+                have hpositive : 0 < index + 1 := by omega
+                rw [show index + 1 + 1 = (index + 1) + 1 by omega]
+                rw [List.take_succ_cons]
+                rw [List.take_cons hpositive]
+                rw [List.getElem_cons_succ]
+                rw [ih index htail]
+                simp
+          theorem rubyvow_source_body_step (xs : List Int) (index : Nat) (acc item : Int)
+              (hindex : index < xs.length)
+              (hacc : acc = rubyvowSum (xs.take index))
+              (hitem : item = xs[index]'hindex) :
+              #{source_model.fetch(:update_order) == :left ? 'item + acc' : 'acc + item'} =
+                  rubyvowSum (xs.take (index + 1)) ∧ index + 1 ≤ xs.length := by
+            constructor
+            · #{source_step_calculation.gsub("\n", "\n  ")}
+            · omega
           theorem rubyvow_index_invariant_step (preList : List Int) (x : Int) :
               (preList ++ [x]).length = preList.length + 1 := by simp
           theorem rubyvow_loop_measure_decreases (size index : Nat) (hindex : index < size) :
