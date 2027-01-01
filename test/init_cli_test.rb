@@ -41,14 +41,12 @@ class RubyVowInitCliTest < Minitest::Test
       $stdout = output
       check_code = RubyVow::CLI.run(["check", source, "--format", "json"])
       check_report = JSON.parse(output.string)
-      assert_includes [0, 3], check_code
+      assert_equal 0, check_code
+      assert_equal "CHECKED", check_report.fetch("status")
+      assert_equal "NOT_RUN", check_report.fetch("proof_status")
       assert_kind_of Array, check_report.fetch("obligations")
-      refute_empty check_report.fetch("obligations")
-      if ENV["RUBYVOW_Z3"] && File.file?(ENV.fetch("RUBYVOW_Z3"))
-        assert_equal "SMT_VALID", check_report.fetch("status")
-        assert_equal 3, check_code
-        assert_empty Array(check_report["errors"])
-      end
+      assert_empty check_report.fetch("obligations")
+      assert_empty Array(check_report["errors"])
     ensure
       $stdout = previous
     end

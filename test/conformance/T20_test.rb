@@ -161,8 +161,8 @@ class T20EvidenceFormatTest < Minitest::Test
       $stdout = output
       code = RubyVow::CLI.run(["check", path, "--format", "json"])
       report = JSON.parse(output.string)
-      assert_equal 2, code
-      assert_equal "ERROR", report.fetch("status")
+      assert_equal 3, code
+      assert_equal "UNKNOWN", report.fetch("status")
       assert_includes report.fetch("reason_codes"), "NO_VERIFIED_TARGET"
     ensure
       $stdout = old

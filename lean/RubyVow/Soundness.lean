@@ -68,6 +68,22 @@ def normalize : IntExpr → Affine
 def evalAffine (form : Affine) (balance amount : Int) : Int :=
   form.balanceCoeff * balance + form.amountCoeff * amount + form.constant
 
+/-- The affine normalizer preserves evaluation for the entire integer kernel.
+    Acceptance can check a normal form instead of relying on one spelling. -/
+theorem normalize_preserves_evaluation (expression : IntExpr) (balance amount : Int) :
+    eval expression balance amount = evalAffine (normalize expression) balance amount := by
+  induction expression with
+  | balance => simp [eval, normalize, evalAffine]
+  | amount => simp [eval, normalize, evalAffine]
+  | literal value => simp [eval, normalize, evalAffine]
+  | add left right leftIH rightIH =>
+      simp [eval, normalize, evalAffine, leftIH, rightIH,
+        Int.add_mul, Int.add_assoc, Int.add_comm, Int.add_left_comm]
+  | sub left right leftIH rightIH =>
+      simp [eval, normalize, evalAffine, leftIH, rightIH,
+        Int.sub_mul, Int.add_sub_assoc, Int.add_assoc, Int.add_comm, Int.add_left_comm]
+      omega
+
 def pre (balance amount : Int) : Prop :=
   balance >= 0 ∧ amount > 0 ∧ amount <= balance
 
@@ -81,21 +97,24 @@ def expected : Affine := ⟨1, -1, 0⟩
 
 def withdrawBody : IntExpr := .sub .balance .amount
 
--- The kernel checker accepts this initial slice only when both the syntax tree
--- and its computed affine normal form match the supported contract.
-def accept (body : IntExpr) : Bool := decide (body = withdrawBody ∧ normalize body = expected)
+-- The checker accepts any syntax tree whose independently proven affine form
+-- is the contract's balance-minus-amount result.
+def accept (body : IntExpr) : Bool := decide (normalize body = expected)
 
 theorem accept_soundness (body : IntExpr) (haccepted : accept body = true) :
     ∀ balance amount : Int, pre balance amount →
       contract balance amount (eval body balance amount) := by
-  have hchecked : body = withdrawBody ∧ normalize body = expected := of_decide_eq_true haccepted
+  have hchecked : normalize body = expected := of_decide_eq_true haccepted
   intro balance amount hpre
   unfold pre at hpre
-  rw [hchecked.1]
-  simp only [contract, eval, withdrawBody]
-  constructor
-  · trivial
-  · have hbalance : amount ≤ balance := hpre.2.2
+  have hvalue : eval body balance amount = balance - amount := by
+    have normalized := normalize_preserves_evaluation body balance amount
+    rw [hchecked] at normalized
+    simp [evalAffine, expected] at normalized
+    omega
+  refine ⟨?_, ?_⟩
+  · exact hvalue
+  · rw [hvalue]
     omega
 
 theorem withdraw_accepted : accept withdrawBody = true := by
@@ -108,5 +127,25 @@ theorem withdraw_accepted_is_valid : valid withdrawBody := by
 theorem accepted_domain_nonempty :
     ∃ balance amount : Int, pre balance amount := by
   exact ⟨2, 1, by unfold pre; omega⟩
+
+def equivalentWithdrawBody : IntExpr := .add .balance (.sub (.literal 0) .amount)
+
+theorem equivalent_withdraw_body_is_accepted : accept equivalentWithdrawBody = true := by
+  rfl
+
+theorem equivalent_withdraw_body_is_valid : valid equivalentWithdrawBody := by
+  intro balance amount hpre
+  exact accept_soundness equivalentWithdrawBody equivalent_withdraw_body_is_accepted balance amount hpre
+
+def wrongAddBody : IntExpr := .add .balance .amount
+
+theorem wrong_add_body_is_rejected : accept wrongAddBody = false := by
+  rfl
+
+#print axioms RubyVow.Acceptance.normalize_preserves_evaluation
+#print axioms RubyVow.Acceptance.accept_soundness
+#print axioms RubyVow.Acceptance.equivalent_withdraw_body_is_valid
+#print axioms RubyVow.Acceptance.accepted_domain_nonempty
+#print axioms RubyVow.Acceptance.wrong_add_body_is_rejected
 
 end RubyVow.Acceptance

@@ -195,4 +195,125 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       "checked_keys" => [obligations.first["id"]], "independent_checker" => true, "complete" => true }
     assert_equal 3, RubyVow::CLI.adjudicate(result)
   end
+
+  def test_source_derived_expected_types_accept_real_proofs_and_reject_tampering
+    report = proof_report
+    accepted = RubyVow::EvidenceChecker.verify(@path, report)
+    assert accepted[:valid], accepted[:errors].inspect
+
+    forged_precondition = Marshal.load(Marshal.dump(report))
+    forged_precondition.fetch("obligations").each do |obligation|
+      original = obligation.fetch("evidence").fetch("lean_source")
+      proof = original.gsub(/\(hpre : .*?\) →/, "(hpre : _root_.False) →")
+      refute_equal original, proof
+      obligation["evidence"]["lean_source"] = proof
+      obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    end
+    rejected = RubyVow::EvidenceChecker.verify(@path, forged_precondition)
+    refute rejected[:valid]
+    assert rejected[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
+  end
+
+  def test_source_body_and_admissibility_witness_are_independently_checked
+    report = proof_report
+    obligation = report.fetch("obligations").first
+    proof = obligation.fetch("evidence").fetch("lean_source").sub("Int.sub", "Int.add")
+    obligation["evidence"]["lean_source"] = proof
+    obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    rejected_body = RubyVow::EvidenceChecker.verify(@path, report)
+    refute rejected_body[:valid]
+    assert rejected_body[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
+
+    report = proof_report
+    obligation = report.fetch("obligations").first
+    proof = obligation.fetch("evidence").fetch("lean_source")
+      .sub("theorem rubyvow_post_1 : ((balance : _root_.Int)", "theorem rubyvow_post_1 : ((balance : _root_.Nat)")
+    refute_equal obligation.fetch("evidence").fetch("lean_source"), proof
+    obligation["evidence"]["lean_source"] = proof
+    obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    rejected_type = RubyVow::EvidenceChecker.verify(@path, report)
+    refute rejected_type[:valid]
+    assert rejected_type[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
+
+    report = proof_report
+    report.fetch("obligations").first.fetch("evidence")["witness"] = { "balance" => 0, "amount" => 1 }
+    rejected_witness = RubyVow::EvidenceChecker.verify(@path, report)
+    refute rejected_witness[:valid]
+    assert rejected_witness[:errors].any? { |error| error.start_with?("PROOF_ADMISSIBILITY_WITNESS_INVALID:") }
+  end
+
+  def test_boolean_literal_is_reconstructed_as_a_bool_in_boolean_comparisons
+    source = "# rubyvow: 1\nverified def active(flag: Bool) -> Bool\nrequires flag == true\nensures result == flag\nflag\nend\n"
+    Dir.mktmpdir("rubyvow-t50-bool") do |directory|
+      path = File.join(directory, "bool.rbv")
+      File.write(path, source)
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      model = expected.fetch(:proof_models).values.first
+      check = RubyVow::EvidenceChecker.independent_proof_check_source("", model, 1,
+        expected.fetch(:source), witness: { "flag" => true })
+      assert_includes check.fetch("expected_type"), "_root_.Bool.true"
+      assert check.fetch("witness_valid")
+    end
+  end
+
+  def test_real_core_artifact_rejects_forged_precondition_after_digest_refresh
+    z3 = ENV["RUBYVOW_Z3"]
+    assert z3 && !z3.empty?, "RUBYVOW_Z3 must identify the configured solver"
+    z3_available = File.file?(z3) || ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).any? do |directory|
+      File.file?(File.join(directory, z3)) || (Gem.win_platform? && File.file?(File.join(directory, "#{z3}.exe")))
+    end
+    assert z3_available, "configured Z3 executable is unavailable"
+    path = File.expand_path("../withdraw.rbv", __dir__)
+    produced = RubyVow::Core.check(path)
+    report = JSON.parse(JSON.generate(produced))
+    original = RubyVow::EvidenceChecker.verify(path, report)
+    assert original.fetch(:valid), original.fetch(:errors).inspect
+    assert report.fetch("obligations").any? { |obligation| obligation.dig("evidence", "lean_source").is_a?(String) }
+
+    changed = Marshal.load(Marshal.dump(report))
+    changed.fetch("obligations").each do |obligation|
+      evidence = obligation.fetch("evidence")
+      next unless evidence["lean_source"].is_a?(String)
+      proof = evidence.fetch("lean_source")
+      forged = proof.gsub(/\(hpre : .*?\) : /, "(hpre : False) : ")
+      refute_equal proof, forged
+      standalone = RubyVow::Verification::Lean.new.check(forged, timeout_seconds: 90)
+      assert standalone.fetch(:valid), standalone.fetch(:output)
+      evidence["lean_source"] = forged
+      obligation["artifact_digest"] = Digest::SHA256.hexdigest(forged)
+    end
+    rejected = RubyVow::EvidenceChecker.verify(path, changed)
+    refute rejected.fetch(:valid)
+    assert rejected.fetch(:errors).any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
+  end
+
+  private
+
+  def proof_report
+    expected = RubyVow::EvidenceChecker.expected_from_source(@path)
+    report = Marshal.load(Marshal.dump(@base))
+    report["obligations"].each_with_index do |obligation, index|
+      model = expected.fetch(:proof_models).fetch(obligation.fetch("id").split(":ensures:", 2).first)
+      ordinal = index + 1
+      expected_type = RubyVow::EvidenceChecker.independent_proof_check_source("", model, ordinal,
+        expected.fetch(:source), witness: { "balance" => 2, "amount" => 1 }).fetch("expected_type")
+      tactic = ordinal == 1 ? "rfl" : "exact _root_.Int.sub_nonneg.mpr hpre.right"
+      proof = "import Std\nset_option autoImplicit false\n" \
+        "theorem rubyvow_post_#{ordinal} : #{expected_type} := by\n" \
+        "  intro balance amount hpre\n  #{tactic}\n"
+      replay = RubyVow::EvidenceChecker.independent_proof_check_source(proof, model, ordinal,
+        expected.fetch(:source), witness: { "balance" => 2, "amount" => 1 })
+      checked = RubyVow::Verification::Lean.new.check(replay.fetch("source"), timeout_seconds: 90)
+      raise "T50 proof fixture failed: #{checked[:output]}" unless checked[:valid]
+      obligation["status"] = "PROVED"
+      obligation["basis"] = "relative_to_tcb"
+      obligation["backend"] = "lean"
+      obligation["assurance"] = "kernel_checked"
+      obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+      obligation["axioms"] = checked.fetch(:used_axioms)
+      obligation["evidence"] = { "lean_source" => proof, "witness" => { "balance" => 2, "amount" => 1 } }
+    end
+    report["checked_keys"] = report.fetch("expected_keys").dup
+    report
+  end
 end

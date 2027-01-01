@@ -29,7 +29,7 @@ class T51SolverStatusAndConflictTest < Minitest::Test
       ENV["RUBYVOW_QUARANTINE_PATH"] = quarantine_path
       output = StringIO.new
       $stdout = output
-      code = RubyVow::CLI.run(["check", path, "--format", "json"])
+      code = RubyVow::CLI.run(["verify", path, "--format", "json"])
       payload = JSON.parse(output.string)
       assert_equal 3, code
       assert_equal "CONDITIONAL", payload.fetch("status")
@@ -87,7 +87,7 @@ class T51SolverStatusAndConflictTest < Minitest::Test
       ENV["RUBYVOW_QUARANTINE_PATH"] = quarantine_path
       output = StringIO.new
       $stdout = output
-      code = RubyVow::CLI.run(["check", path, "--format", "json"])
+      code = RubyVow::CLI.run(["verify", path, "--format", "json"])
       payload = JSON.parse(output.string)
       assert_equal 4, code
       assert_equal "ERROR", payload.fetch("status")
@@ -150,7 +150,7 @@ class T51SolverStatusAndConflictTest < Minitest::Test
       ENV["RUBYVOW_QUARANTINE_PATH"] = File.join(dir, "quarantine.json")
       output = StringIO.new
       $stdout = output
-      code = RubyVow::CLI.run(["check", source_path, "--format", "json"])
+      code = RubyVow::CLI.run(["verify", source_path, "--format", "json"])
       payload = JSON.parse(output.string)
       assert_equal 4, code
       assert_equal "QUARANTINED", payload.dig("quarantine", "status")

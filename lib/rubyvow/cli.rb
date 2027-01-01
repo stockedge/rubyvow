@@ -379,6 +379,11 @@ module RubyVow
           return emit({ schema: 3, status: "ERROR", errors: [{ code: code, message: error.message }] }, 2, opts[:format])
         end
       end
+      # `check` is the syntax, dialect, static type/effect, override, and
+      # erasure-validation command. It intentionally does not invoke SMT/Lean
+      # or attach proof status. Use `verify` when solver-backed obligations
+      # are wanted.
+      return static_check(path, opts) if command == "check"
       begin
         result = RubyVow::Core.check(path, backend: opts[:backend])
         result = result.to_h if result.respond_to?(:to_h)
@@ -469,6 +474,152 @@ module RubyVow
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true
       0
+    end
+
+    def self.static_check(path, opts)
+      source = File.binread(path)
+      implementation_path = File.extname(path) == ".rbvs" ? path.sub(/\.rbvs\z/, ".rb") : nil
+      parsed = RubyVow::Frontend::Source.new(path, source, source_path: implementation_path).parse
+      errors = Array(parsed.errors).map do |item|
+        { code: item[:code], message: item[:message], file: File.expand_path(path),
+          line: item[:line], column: item[:column] }
+      end
+      methods = Array(parsed.methods)
+      no_target = !methods.any? { |method| %w[verified total].include?(method[:mode]) }
+      unresolved_static = []
+      unless errors.any?
+        override_source = parsed.implementation_source || source
+        RubyVow::Analysis::OverrideChecker.check(override_source, methods).each do |item|
+          errors << { code: item[:code], message: item[:message], file: item[:file] || File.expand_path(path),
+            line: item[:line], column: item[:column] }
+        end
+        methods.each do |method|
+          next unless %w[verified total].include?(method[:mode])
+          inferred = static_expression_type(method)
+          expected = { "Integer" => :integer, "Bool" => :boolean }.fetch(method[:return_type], nil)
+          if inferred[:status] == :invalid
+            errors << { code: "TYPE_MISMATCH", message: inferred[:message],
+              file: File.expand_path(path), line: method[:header_line], column: 0 }
+          elsif inferred[:status] == :unknown
+            unresolved_static << { target: method[:target], code: "STATIC_BODY_UNSUPPORTED", message: inferred[:message] }
+          elsif expected.nil?
+            unresolved_static << { target: method[:target], code: "STATIC_RETURN_TYPE_UNSUPPORTED",
+              message: "return type #{method[:return_type]} is outside the static expression checker" }
+          elsif expected && inferred[:type] != expected
+            errors << { code: "TYPE_MISMATCH", message: "body type #{inferred[:type]} does not match declared return type #{method[:return_type]}",
+              file: File.expand_path(path), line: method[:header_line], column: 0 }
+          end
+        end
+      end
+      unless errors.any?
+        emitted = if File.extname(path) == ".rbvs"
+                    parsed.implementation_source
+                  elsif File.extname(path) == ".rbv"
+                    RubyVow::Build.erase(path, source, File.basename(path).sub(/\.rbv\z/, ".rb")).first
+                  else
+                    source
+                  end
+        syntax = Prism.parse(emitted)
+        syntax.errors.each do |item|
+          errors << { code: "RUBY_SYNTAX", message: item.message, file: File.expand_path(path),
+            line: item.location.start_line, column: item.location.start_column }
+        end
+      end
+      if errors.any?
+        report = { schema: 3, command: "check", status: "ERROR", complete: false,
+          proof_status: "NOT_RUN", proof_scope: "not_requested", target: methods.filter_map do |method|
+            method[:target] if %w[verified total].include?(method[:mode])
+          end, reason_codes: errors.map { |item| item[:code] }.uniq, errors: errors }
+        return emit(report, 2, opts[:format])
+      end
+      if no_target
+        return emit({ schema: 3, command: "check", status: "UNKNOWN", complete: false,
+          proof_status: "NOT_RUN", proof_scope: "not_requested", target: [],
+          reason_codes: ["NO_VERIFIED_TARGET"], errors: [] }, 3, opts[:format])
+      end
+      unless unresolved_static.empty?
+        return emit({ schema: 3, command: "check", status: "UNKNOWN", complete: false,
+          proof_status: "NOT_RUN", proof_scope: "not_requested",
+          target: methods.filter_map { |method| method[:target] if %w[verified total].include?(method[:mode]) },
+          static_checks_completed: static_checks_for(path, body_types: false),
+          unresolved_checks: unresolved_static,
+          reason_codes: unresolved_static.map { |item| item[:code] }.uniq, errors: [] }, 3, opts[:format])
+      end
+      emit({ schema: 3, command: "check", status: "CHECKED", complete: false,
+        proof_status: "NOT_RUN", proof_scope: "not_requested",
+        target: methods.filter_map { |method| method[:target] if %w[verified total].include?(method[:mode]) },
+        static_checks: static_checks_for(path, body_types: true),
+        obligations: [], errors: [], reason_codes: [] }, 0, opts[:format])
+    rescue ArgumentError, EncodingError, SystemCallError => error
+      emit({ schema: 3, command: "check", status: "ERROR", proof_status: "NOT_RUN",
+        reason_codes: ["STATIC_CHECK_INPUT_INVALID"], errors: [{ code: "STATIC_CHECK_INPUT_INVALID", message: error.message }] }, 2, opts[:format])
+    end
+
+    def self.static_expression_type(method)
+      return { status: :unknown, message: "parameter types are outside the static expression checker" } unless
+        Array(method[:params]).all? { |parameter| %w[Integer Bool].include?(parameter[:type]) }
+      expression = RubyVow::IR::Expression.new(method[:body].to_s)
+      environment = method[:params].to_h do |parameter|
+        [parameter[:name], parameter[:type] == "Integer" ? :integer : :boolean]
+      end
+      infer_static_node(expression.tree, environment)
+    rescue RubyVow::IR::ParseError
+      { status: :unknown, message: "body is outside the supported static expression subset" }
+    end
+
+    def self.static_checks_for(path, body_types:)
+      checks = %w[frontend_dialect type_annotations effect_clause_shapes override_compatibility]
+      checks << "supported_expression_return_types" if body_types
+      checks << (File.extname(path) == ".rbv" ? "ruby_erasure_syntax" : "implementation_ruby_syntax")
+      checks
+    end
+
+    def self.infer_static_node(node, environment)
+      case node[0]
+      when :integer then { status: :known, type: :integer }
+      when :nil then { status: :known, type: :nil }
+      when :var
+        type = %w[true false].include?(node[1]) ? :boolean : environment[node[1]]
+        type ? { status: :known, type: type } : { status: :unknown, message: "unknown local #{node[1]}" }
+      when :unary
+        operand = infer_static_node(node[2], environment)
+        return operand unless operand[:status] == :known
+        wanted = node[1] == "!" ? :boolean : :integer
+        return { status: :invalid, message: "operator #{node[1]} requires #{wanted}, got #{operand[:type]}" } unless operand[:type] == wanted
+        { status: :known, type: wanted }
+      when :binary
+        left = infer_static_node(node[2], environment)
+        right = infer_static_node(node[3], environment)
+        return left unless left[:status] == :known
+        return right unless right[:status] == :known
+        operator = node[1]
+        wanted = if %w[+ - * < <= > >=].include?(operator)
+                   :integer
+                 elsif %w[&& ||].include?(operator)
+                   :boolean
+                 else
+                   left[:type]
+                 end
+        [left, right].each do |operand|
+          return { status: :invalid, message: "operator #{operator} requires #{wanted}, got #{operand[:type]}" } unless operand[:type] == wanted
+        end
+        if %w[== !=].include?(operator) && left[:type] != right[:type]
+          return { status: :invalid, message: "operator #{operator} requires matching operand types" }
+        end
+        { status: :known, type: %w[== != < <= > >= && ||].include?(operator) ? :boolean : :integer }
+      when :if
+        condition = infer_static_node(node[1], environment)
+        return condition unless condition[:status] == :known
+        return { status: :invalid, message: "conditional guard must be Bool, got #{condition[:type]}" } unless condition[:type] == :boolean
+        yes_type = infer_static_node(node[2], environment)
+        no_type = infer_static_node(node[3], environment)
+        return yes_type unless yes_type[:status] == :known
+        return no_type unless no_type[:status] == :known
+        return { status: :invalid, message: "conditional branches have different types" } unless yes_type[:type] == no_type[:type]
+        yes_type
+      else
+        { status: :unknown, message: "body node is outside the supported static expression subset" }
+      end
     end
 
     def self.contract_report(report, before_path: nil, current_path: nil, approval_lock: nil, coverage_valid: false)

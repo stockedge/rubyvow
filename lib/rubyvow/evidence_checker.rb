@@ -97,6 +97,7 @@ module RubyVow
       found = []
       contracts = []
       bodies = {}
+      proof_models = {}
       visit = lambda do |node, namespace|
         return unless node.respond_to?(:type)
         if node.type == :class_node
@@ -123,6 +124,16 @@ module RubyVow
               !(stmt.type == :call_node && %i[pure requires ensures].include?(stmt.name))
             end
             bodies[target] = method_body_node ? slice(source, method_body_node.location) : nil
+            parameters = Array(def_node.parameters&.keywords).map do |parameter|
+              { "name" => parameter.name.to_s,
+                "type" => parameter.value ? slice(source, parameter.value.location) : nil }
+            end
+            requires_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :requires }
+              .map { |stmt| Array(stmt.arguments&.arguments).first }
+            ensures_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures }
+              .map { |stmt| Array(stmt.arguments&.arguments).first }
+            proof_models[target] = { "parameters" => parameters, "requires" => requires_nodes,
+              "ensures" => ensures_nodes, "body" => method_body_node }
             claims = []
             preconditions = []
             walk = lambda do |child|
@@ -152,6 +163,7 @@ module RubyVow
       end
       result.value.compact_child_nodes.each { |node| visit.call(node, "") }
       { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies,
+        proof_models: proof_models,
         coverage_inventory: expected_coverage_inventory(source) }
     end
 
@@ -384,6 +396,160 @@ module RubyVow
         "reason_codes" => missing.empty? && extra.empty? ? [] : ["EXIT_INVENTORY_MISMATCH"] }
     end
 
+    def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil)
+      return nil unless proof_source.is_a?(String) && model.is_a?(Hash) && ordinal.positive?
+      parameters = model.fetch("parameters")
+      names = parameters.map { |item| item.fetch("name") }
+      bool_names = parameters.select { |item| item.fetch("type") == "Bool" }.map { |item| item.fetch("name") }
+      types = parameters.to_h do |item|
+        lean_type = { "Integer" => "_root_.Int", "Bool" => "_root_.Bool" }.fetch(item.fetch("type"))
+        [item.fetch("name"), lean_type]
+      end
+      body = independent_lean_term(model.fetch("body"), source, names, bool_names: bool_names)
+      return nil unless body
+      preconditions = model.fetch("requires").map { |node| independent_lean_term(node, source, names, bool_names: bool_names) }
+      postconditions = model.fetch("ensures").map do |node|
+        independent_lean_term(node, source, names, result_term: body, bool_names: bool_names)
+      end
+      return nil if preconditions.any?(&:nil?) || postconditions.any?(&:nil?) || ordinal > postconditions.length
+      precondition = preconditions.empty? ? "_root_.True" : preconditions.reduce { |left, right| "(_root_.And #{left} #{right})" }
+      binders = parameters.map { |item| "(#{item.fetch('name')} : #{types.fetch(item.fetch('name'))})" }
+      binders << "(hpre : #{precondition})"
+      expected_type = "(#{binders.join(' → ')} → #{postconditions.fetch(ordinal - 1)})"
+      theorem_name = "rubyvow_post_#{ordinal}"
+      # Add an ordinary named declaration so the strict Lean inventory audits
+      # its axioms too. The root qualification prevents a candidate namespace
+      # or local name from redirecting the theorem being checked.
+      check_name = "rubyvow_expected_type_check_#{ordinal}"
+      checked_source = proof_source + "\ntheorem #{check_name} : #{expected_type} := @_root_.#{theorem_name}\n"
+      { "source" => checked_source, "expected_type" => expected_type, "theorem" => theorem_name,
+        "witness_valid" => independent_witness_valid?(model, source, witness) }
+    rescue KeyError, ArgumentError, TypeError
+      nil
+    end
+
+    def independent_lean_term(node, source, parameter_names, result_term: nil, bool_names: [], bool_context: false)
+      return nil unless node.respond_to?(:type)
+      case node.type
+      when :integer_node
+        "(#{node.value} : _root_.Int)"
+      when :true_node then bool_context ? "_root_.Bool.true" : "_root_.True"
+      when :false_node then bool_context ? "_root_.Bool.false" : "_root_.False"
+      when :local_variable_read_node
+        parameter_names.include?(node.name.to_s) ? node.name.to_s : nil
+      when :parentheses_node
+        independent_lean_term(Array(node.body&.body).first, source, parameter_names,
+          result_term: result_term, bool_names: bool_names, bool_context: bool_context)
+      when :and_node, :or_node
+        left = independent_lean_term(node.left, source, parameter_names, result_term: result_term, bool_names: bool_names)
+        right = independent_lean_term(node.right, source, parameter_names, result_term: result_term, bool_names: bool_names)
+        return nil unless left && right
+        "(_root_.#{node.type == :and_node ? 'And' : 'Or'} #{left} #{right})"
+      when :not_node
+        value = independent_lean_term(node.receiver || node.statement, source, parameter_names,
+          result_term: result_term, bool_names: bool_names)
+        value && "(_root_.Not #{value})"
+      else
+        return nil unless node.type == :call_node
+        if node.receiver.nil? && node.arguments.nil?
+          return result_term if node.name == :result && result_term
+          return node.name.to_s if parameter_names.include?(node.name.to_s)
+          return nil
+        end
+        args = Array(node.arguments&.arguments)
+        bool_comparison = %i[== !=].include?(node.name) && args.length == 1 &&
+          [node.receiver, args.first].any? do |part|
+            part&.type == :true_node || part&.type == :false_node ||
+              (part&.type == :local_variable_read_node && bool_names.include?(part.name.to_s)) ||
+              (part&.type == :call_node && part.receiver.nil? && part.name == :result && result_term&.include?("Bool"))
+          end
+        left = independent_lean_term(node.receiver, source, parameter_names, result_term: result_term,
+          bool_names: bool_names, bool_context: bool_comparison)
+        right = args.length == 1 ? independent_lean_term(args.first, source, parameter_names,
+          result_term: result_term, bool_names: bool_names, bool_context: bool_comparison) : nil
+        return nil unless left
+        case node.name
+        when :+ then right && "(_root_.Int.add #{left} #{right})"
+        when :-
+          if right
+            "(_root_.Int.sub #{left} #{right})"
+          elsif node.receiver
+            "(_root_.Int.neg #{left})"
+          end
+        when :* then right && "(_root_.Int.mul #{left} #{right})"
+        when :== then right && "(_root_.Eq #{left} #{right})"
+        when :!= then right && "(_root_.Not (_root_.Eq #{left} #{right}))"
+        when :< then right && "(_root_.Int.lt #{left} #{right})"
+        when :<= then right && "(_root_.Int.le #{left} #{right})"
+        when :> then right && "(_root_.Int.lt #{right} #{left})"
+        when :>= then right && "(_root_.Int.le #{right} #{left})"
+        else nil
+        end
+      end
+    rescue StandardError
+      nil
+    end
+
+    def independent_witness_valid?(model, source, witness)
+      return false unless witness.is_a?(Hash)
+      parameters = model.fetch("parameters")
+      names = parameters.map { |item| item.fetch("name") }
+      return false unless witness.keys.map(&:to_s).sort == names.sort
+      values = witness.to_h { |key, value| [key.to_s, value] }
+      valid_types = parameters.all? do |item|
+        value = values.fetch(item.fetch("name"))
+        case item.fetch("type")
+        when "Integer" then value.is_a?(Integer)
+        when "Bool" then value == true || value == false
+        else false
+        end
+      end
+      return false unless valid_types
+      model.fetch("requires").all? { |node| independent_eval(node, source, values) == true }
+    rescue StandardError
+      false
+    end
+
+    def independent_eval(node, source, values)
+      return nil unless node.respond_to?(:type)
+      case node.type
+      when :integer_node then node.value
+      when :true_node then true
+      when :false_node then false
+      when :local_variable_read_node
+        values[node.name.to_s]
+      when :parentheses_node
+        independent_eval(Array(node.body&.body).first, source, values)
+      when :and_node
+        left = independent_eval(node.left, source, values)
+        left == true ? independent_eval(node.right, source, values) : left
+      when :or_node
+        left = independent_eval(node.left, source, values)
+        left == true ? true : independent_eval(node.right, source, values)
+      when :not_node
+        !independent_eval(node.statement, source, values)
+      when :call_node
+        return values[node.name.to_s] if node.receiver.nil? && node.arguments.nil? && values.key?(node.name.to_s)
+        left = independent_eval(node.receiver, source, values)
+        args = Array(node.arguments&.arguments)
+        right = args.length == 1 ? independent_eval(args.first, source, values) : nil
+        return nil if left.nil? || right.nil?
+        case node.name
+        when :+ then left + right
+        when :- then left - right
+        when :* then left * right
+        when :== then left == right
+        when :!= then left != right
+        when :< then left < right
+        when :<= then left <= right
+        when :> then left > right
+        when :>= then left >= right
+        else nil
+        end
+      else nil
+      end
+    end
+
     def verify(path, report, require_full_k: false)
       lean_timeout = configured_lean_timeout
       raise ArgumentError, "invalid Lean timeout configuration" if lean_timeout == :invalid
@@ -459,15 +625,19 @@ module RubyVow
             next
           end
           ordinal = want["id"].split(":ensures:", 2).last.to_i
-          body = expected[:bodies][want["target"]]
           begin
-            formula = IR::Expression.new(want["claim"].gsub(/\bresult\b/, "(#{body})")).lean
-            theorem_line = evidence["lean_source"].lines.find { |line| line.include?("theorem rubyvow_post_#{ordinal} ") }
-            unless theorem_line && theorem_line.include?(": #{formula} := by")
-              errors << "PROOF_CLAIM_MISMATCH:#{want['id']}"
+            proof_model = expected.fetch(:proof_models)[want["target"]]
+            independent = independent_proof_check_source(evidence["lean_source"], proof_model, ordinal,
+              expected.fetch(:source), witness: evidence["witness"])
+            unless independent
+              errors << "PROOF_EXPECTED_TYPE_UNSUPPORTED:#{want['id']}"
               next
             end
-            proof_check = Verification::Lean.new.check(evidence["lean_source"], timeout_seconds: lean_timeout || 90)
+            unless independent.fetch("witness_valid")
+              errors << "PROOF_ADMISSIBILITY_WITNESS_INVALID:#{want['id']}"
+              next
+            end
+            proof_check = Verification::Lean.new.check(independent.fetch("source"), timeout_seconds: lean_timeout || 90)
             errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless proof_check[:valid]
             errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}" if strict_schema3 && o["axioms"] != proof_check[:used_axioms]
           rescue StandardError

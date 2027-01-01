@@ -14,7 +14,7 @@ class RubyVowCliBoundaryTest < Minitest::Test
       out = StringIO.new
       old = $stdout
       $stdout = out
-      code = RubyVow::CLI.run(["check", __FILE__, "--format", "json"])
+      code = RubyVow::CLI.run(["verify", __FILE__, "--format", "json"])
       [code, JSON.parse(out.string)]
     ensure
       $stdout = old

@@ -16,6 +16,10 @@ class T49IndependentLeanKernelTest < Minitest::Test
     assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
     assert RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.values.all? { |type| result[:output].include?(type) }
     assert_includes result[:output], "RubyVow.Acceptance.accept_soundness"
+    assert_includes result[:output], "RubyVow.Acceptance.normalize_preserves_evaluation"
+    assert_includes result[:output], "RubyVow.Acceptance.equivalent_withdraw_body_is_valid"
+    assert_includes result[:output], "RubyVow.Acceptance.accepted_domain_nonempty"
+    assert_includes result[:output], "RubyVow.Acceptance.wrong_add_body_is_rejected"
   end
 
   def test_type_invalid_proof_cannot_pass_kernel_recheck
