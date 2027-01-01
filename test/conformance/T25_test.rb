@@ -79,6 +79,58 @@ class T25EnumExhaustivenessTest < Minitest::Test
     assert_equal ['Refunded'], coverage[:missing]
   end
 
+  def test_constructor_and_variant_payloads_are_typed_and_transitively_immutable
+    assert_raises(TypeError) { @payment.construct('Paid', amount: true) }
+    assert_raises(TypeError) { @payment.construct('Failed', reason: 3) }
+    assert_raises(ArgumentError) { @payment.construct('Paid', amount: 1, 'amount' => 2) }
+
+    external = +'declined'
+    value = @payment.construct('Failed', reason: external)
+    external.replace('changed')
+    assert_equal 'declined', value.payload.fetch('reason')
+    assert value.payload.fetch('reason').frozen?
+    assert value.payload.frozen?
+    assert_raises(FrozenError) { @payment.variants.fetch('Paid').fetch('amount').replace('String') }
+  end
+
+  def test_pattern_must_use_this_enum_and_bind_the_complete_payload
+    wrong_enum = <<~RUBY
+      case payment
+      in Other::Pending
+        0
+      in Payment::Paid(amount:)
+        amount
+      in Payment::Failed(reason:)
+        0
+      end
+    RUBY
+    assert_raises(ArgumentError) { @payment.analyze_match_source(wrong_enum) }
+
+    missing_payload = <<~RUBY
+      case payment
+      in Payment::Pending
+        0
+      in Payment::Paid
+        1
+      in Payment::Failed(reason:)
+        0
+      end
+    RUBY
+    assert_raises(ArgumentError) { @payment.analyze_match_source(missing_payload) }
+
+    unbound = <<~RUBY
+      case payment
+      in Payment::Pending
+        0
+      in Payment::Paid(amount: 30)
+        30
+      in Payment::Failed(reason:)
+        0
+      end
+    RUBY
+    assert_raises(ArgumentError) { @payment.analyze_match_source(unbound) }
+  end
+
   def test_invalid_enum_source_is_reported_by_the_frontend
     parsed = RubyVow::Frontend::Source.new('bad.rbv', "# rubyvow: 1.1\nenum Payment\n  Paid(amount: Float)\nend\n").parse
     assert_includes parsed.errors.map { |error| error[:code] }, 'INVALID_ENUM'

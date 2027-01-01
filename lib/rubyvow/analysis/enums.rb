@@ -6,21 +6,35 @@ module RubyVow
       Variant = Struct.new(:enum_name, :tag, :payload, :definition_digest, keyword_init: true) do
         def initialize(**args)
           super
+          self.enum_name = immutable_string(enum_name)
+          self.tag = immutable_string(tag)
+          self.definition_digest = immutable_string(definition_digest)
           self.payload = payload.to_h { |key, value| [key, value.is_a?(String) ? value.dup.freeze : value] }.freeze
           freeze
+        end
+
+        private
+
+        def immutable_string(value)
+          value.is_a?(String) ? value.dup.freeze : value
         end
       end
 
       Declaration = Struct.new(:name, :variants, :digest, keyword_init: true) do
         def initialize(**args)
           super
-          self.variants = variants.transform_values(&:freeze).freeze
+          self.name = name.dup.freeze
+          self.digest = digest.dup.freeze
+          self.variants = variants.to_h do |tag, fields|
+            [tag.dup.freeze, fields.to_h { |field, type| [field.dup.freeze, type.dup.freeze] }.freeze]
+          end.freeze
           freeze
         end
 
         def construct(tag, **payload)
           fields = variants[tag] or raise ArgumentError, "unknown #{name} tag #{tag}"
           normalized = payload.to_h { |field, value| [field.to_s, value] }
+          raise ArgumentError, "duplicate normalized payload field for #{tag}" unless normalized.length == payload.length
           raise ArgumentError, "payload fields for #{tag} must be #{fields.keys.join(', ')}" unless normalized.keys.sort == fields.keys.sort
           fields.each do |field, type|
             value = normalized.fetch(field)
@@ -60,21 +74,28 @@ module RubyVow
             pattern = condition.pattern
             guarded = pattern.is_a?(Prism::IfNode)
             pattern = pattern.statements.body.fetch(0) if guarded
-            tag, fields = if pattern.is_a?(Prism::HashPatternNode)
-                            [pattern.constant&.name&.to_s, pattern.elements.map { |element| element.key.unescaped.to_s }]
+            tag, fields, bindings = if pattern.is_a?(Prism::HashPatternNode)
+                            [constant_path(pattern.constant), pattern.elements.map { |element| element.key.unescaped.to_s },
+                             pattern.elements.map { |element| pattern_binding_name(element) }]
                           elsif pattern.is_a?(Prism::ConstantPathNode)
-                            [pattern.name.to_s, nil]
+                            [constant_path(pattern), nil, []]
                           else
-                            [nil, nil]
+                            [nil, nil, []]
                           end
-            raise ArgumentError, 'enum match pattern must name a direct variant' unless tag
+            prefix = "#{name}::"
+            raise ArgumentError, 'enum match pattern must name a direct variant of this enum' unless tag&.start_with?(prefix)
+            tag = tag.delete_prefix(prefix)
             expected_fields = variants[tag]
             raise ArgumentError, "unknown #{name} tag #{tag}" unless expected_fields
-            if fields && fields.sort != expected_fields.keys.sort
+            if fields.nil? && !expected_fields.empty?
+              raise ArgumentError, "#{tag} pattern must bind every payload field"
+            end
+            if fields && (fields.sort != expected_fields.keys.sort || fields.uniq.length != fields.length)
               raise ArgumentError, "#{tag} pattern fields #{fields.inspect} do not match #{expected_fields.keys.inspect}"
             end
+            raise ArgumentError, "#{tag} pattern must bind each payload field" if bindings.any?(&:nil?)
             line = source.lines[condition.location.start_line - 1].to_s
-            { tag: tag, guarded: guarded || line.match?(/\bif\b/), fields: fields }
+            { tag: tag, guarded: guarded || line.match?(/\bif\b/), fields: fields, bindings: bindings }
           end
           coverage = analyze_match(branches)
           { branches: branches, coverage: coverage, exhaustive: coverage[:exhaustive] }
@@ -89,6 +110,22 @@ module RubyVow
             return found if found
           end
           nil
+        end
+
+        def constant_path(node)
+          case node
+          when Prism::ConstantReadNode then node.name.to_s
+          when Prism::ConstantPathNode
+            parent = constant_path(node.parent)
+            parent ? "#{parent}::#{node.name}" : node.name.to_s
+          end
+        end
+
+        def pattern_binding_name(element)
+          return nil unless element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode)
+          value = element.value
+          value = value.value if value.is_a?(Prism::ImplicitNode)
+          value.is_a?(Prism::LocalVariableTargetNode) ? value.name.to_s : nil
         end
       end
 
