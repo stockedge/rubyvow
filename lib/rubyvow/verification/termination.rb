@@ -45,11 +45,12 @@ module RubyVow
         decl = params.map { |p| "(declare-const #{p} Int)" }.join("\n")
         z3 = Z3.new
         domain = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})")
+        domain_witness = find_witness(params, pre)
         if domain[:status] == :unsat
+          return [solver_replay_conflict('Entry-domain witness conflicts with solver UNSAT', domain_witness)] if domain_witness
           return [unknown('CONTRADICTORY_PRECONDITION', 'No admissible input for the total method')]
         end
         return [unknown('DOMAIN_UNKNOWN', domain[:detail])] unless domain[:status] == :sat
-        domain_witness = find_witness(params, pre)
         return [unknown('DOMAIN_WITNESS_NOT_FOUND', 'Could not replay an admissible input')] unless domain_witness
 
         recursive_domain = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})")
@@ -65,12 +66,14 @@ module RubyVow
         bad_callee = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})\n(assert (not #{callee_pre.smt}))")
         callee_witness = find_bad_callee(params, pre, guard, callee_pre)
         if callee_witness
+          return [solver_replay_conflict('Recursive-precondition counterexample conflicts with solver UNSAT', callee_witness)] if bad_callee[:status] == :unsat
           return [refuted('RECURSIVE_PRECONDITION_REFUTED', 'Recursive argument does not satisfy the callee precondition', callee_witness)]
         end
         return [unknown('CALLEE_PRECONDITION_UNKNOWN', bad_callee[:detail])] unless bad_callee[:status] == :unsat
 
         sat_bad = z3.check_unsat("(set-logic ALL)\n#{decl}\n(assert #{pre.smt})\n(assert #{guard.smt})\n(assert (or (< #{next_measure.smt} 0) (not (< #{next_measure.smt} #{measure}))))")
         bad = find_bad(params, pre, guard, next_measure, measure)
+        return [solver_replay_conflict('Measure counterexample conflicts with solver UNSAT', bad)] if bad && sat_bad[:status] == :unsat
         status = bad ? 'REFUTED' : sat_bad[:status] == :unsat ? 'SMT_VALID' : 'UNKNOWN'
         lean_src = sat_bad[:status] == :unsat ? lean_measure(params, pre, guard, next_measure, measure, callee_pre, domain_witness) : nil
         lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: 'Lean skipped because Z3 did not prove measure obligations' }
@@ -309,6 +312,15 @@ module RubyVow
 
       def refuted(code, message, counterexample)
         { id: "#{@method[:target]}:termination", claim: 'recursive call satisfies its precondition and strict decreasing measure', status: 'REFUTED', scope: 'ir', requested_scope: 'ir', backend: 'z3', assurance: 'independently_replayed_counterexample', basis: nil, axioms: [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Z3'], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: counterexample, reason_codes: [code], message: message }
+      end
+
+      def solver_replay_conflict(message, counterexample)
+        { id: "#{@method[:target]}:termination", claim: 'solver and concrete termination evidence agree',
+          status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'z3_plus_independent_replay',
+          assurance: 'conflicting_evidence_quarantined', basis: nil, axioms: [], assumptions: [],
+          trusted_components: ['Prism', 'RubyVow integer IR', 'Z3', 'concrete replay'], dependency_ids: [],
+          source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil,
+          counterexample: counterexample, reason_codes: ['SOLVER_REPLAY_CONFLICT'], message: message }
       end
     end
   end

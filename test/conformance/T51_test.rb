@@ -103,6 +103,92 @@ class T51SolverStatusAndConflictTest < Minitest::Test
     end
   end
 
+  def test_termination_solver_unsat_conflicting_with_concrete_measure_witness_is_quarantined
+    Dir.mktmpdir("rubyvow-t51-termination-conflict") do |dir|
+      responses = [
+        { status: :sat, detail: "satisfiable entry domain" },
+        { status: :sat, detail: "recursive branch is reachable" },
+        { status: :unsat, detail: "fault injection: false UNSAT for recursive callee precondition" }
+      ]
+      fake_solver = Object.new
+      fake_solver.define_singleton_method(:check_unsat) do |_script|
+        responses.shift || { status: :unknown, detail: "unexpected extra solver call" }
+      end
+      z3_class = RubyVow::Verification::Z3
+      z3_singleton = z3_class.singleton_class
+      original_new = z3_singleton.instance_method(:new)
+      z3_singleton.define_method(:new) { |**_options| fake_solver }
+      method = {
+        target: "T51Termination.count", name: "count",
+        body: "n > 0 ? count(n - 2) : 0",
+        params: [{ name: "n", type: "Integer" }],
+        clauses: [{ kind: "requires", text: "n >= 0" }, { kind: "decreases", text: "n" }]
+      }
+      begin
+        obligation = RubyVow::Verification::Termination.new(method, "source-digest").run.fetch(0)
+      ensure
+        z3_singleton.define_method(:new, original_new)
+      end
+      assert_equal "UNKNOWN", obligation[:status]
+      assert_equal ["SOLVER_REPLAY_CONFLICT"], obligation[:reason_codes]
+      assert_equal 1, obligation.dig(:counterexample, "n")
+      assert_equal 4, RubyVow::CLI.adjudicate("obligations" => [obligation])
+
+      report = { status: "UNKNOWN", obligations: [obligation] }
+      core_singleton = RubyVow::Core.singleton_class
+      original_check = core_singleton.instance_method(:check)
+      core_singleton.define_method(:check) { |_source_path, **_options| report }
+      source_path = File.join(dir, "source.rbv")
+      File.write(source_path, "# test source\n")
+      prior_stdout = $stdout
+      prior_quarantine_path = ENV["RUBYVOW_QUARANTINE_PATH"]
+      ENV["RUBYVOW_QUARANTINE_PATH"] = File.join(dir, "quarantine.json")
+      output = StringIO.new
+      $stdout = output
+      code = RubyVow::CLI.run(["check", source_path, "--format", "json"])
+      payload = JSON.parse(output.string)
+      assert_equal 4, code
+      assert_equal "QUARANTINED", payload.dig("quarantine", "status")
+      assert File.file?(ENV.fetch("RUBYVOW_QUARANTINE_PATH"))
+    ensure
+      $stdout = prior_stdout if prior_stdout
+      prior_quarantine_path ? ENV["RUBYVOW_QUARANTINE_PATH"] = prior_quarantine_path : ENV.delete("RUBYVOW_QUARANTINE_PATH")
+      core_singleton.define_method(:check, original_check) if core_singleton && original_check
+    end
+  end
+
+  def test_termination_domain_solver_unsat_conflicting_with_entry_witness_is_quarantined
+    method = {
+      target: "T51Termination.domain", name: "domain",
+      body: "n > 0 ? domain(n - 1) : 0",
+      params: [{ name: "n", type: "Integer" }],
+      clauses: [{ kind: "requires", text: "n >= 0" }, { kind: "decreases", text: "n" }]
+    }
+    obligation = termination_with_solver(method, [{ status: :unsat, detail: "fault injection: false empty domain" }])
+    assert_equal "UNKNOWN", obligation[:status]
+    assert_equal ["SOLVER_REPLAY_CONFLICT"], obligation[:reason_codes]
+    assert_equal 4, RubyVow::CLI.adjudicate("obligations" => [obligation])
+  end
+
+  def test_termination_measure_solver_unsat_conflicting_with_counterexample_is_quarantined
+    method = {
+      target: "T51Termination.measure", name: "measure",
+      body: "n > 0 ? measure(n - 2) : 0",
+      params: [{ name: "n", type: "Integer" }],
+      clauses: [{ kind: "decreases", text: "n" }]
+    }
+    obligation = termination_with_solver(method, [
+      { status: :sat, detail: "satisfiable entry domain" },
+      { status: :sat, detail: "recursive branch is reachable" },
+      { status: :unsat, detail: "callee precondition is true" },
+      { status: :unsat, detail: "fault injection: false UNSAT for decreasing measure" }
+    ])
+    assert_equal "UNKNOWN", obligation[:status]
+    assert_equal ["SOLVER_REPLAY_CONFLICT"], obligation[:reason_codes]
+    assert_equal 1, obligation.dig(:counterexample, "n")
+    assert_equal 4, RubyVow::CLI.adjudicate("obligations" => [obligation])
+  end
+
   def test_empty_successful_solver_output_is_unknown
     with_process_result(out: "", err: "", success: true, timeout: false) do
       result = RubyVow::Verification::Z3.new.check_unsat("(set-logic ALL)")
@@ -167,6 +253,19 @@ class T51SolverStatusAndConflictTest < Minitest::Test
   end
 
   private
+
+  def termination_with_solver(method, responses)
+    solver = Object.new
+    solver.define_singleton_method(:check_unsat) do |_script|
+      responses.shift || { status: :unknown, detail: "unexpected extra solver call" }
+    end
+    singleton = RubyVow::Verification::Z3.singleton_class
+    original_new = singleton.instance_method(:new)
+    singleton.define_method(:new) { |**_options| solver }
+    RubyVow::Verification::Termination.new(method, "source-digest").run.fetch(0)
+  ensure
+    singleton.define_method(:new, original_new) if singleton && original_new
+  end
 
   def report_for(status)
     obligation = { "id" => "T51.target:ensures:1", "claim" => "requires -> true", "status" => status,
