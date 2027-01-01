@@ -20,7 +20,8 @@ module RubyVow
 
       records = inputs.map { |path| input_record(path) }
       paths = records.map { |entry| entry.fetch(:relative_output) }
-      raise ArgumentError, "build output paths collide" unless paths.uniq.length == paths.length
+      path_keys = paths.map(&:downcase)
+      raise ArgumentError, "build output paths collide" unless path_keys.uniq.length == path_keys.length
       raise ArgumentError, "build output path collides with rubyvow-map.json" if paths.include?("rubyvow-map.json")
       raise ArgumentError, "build output collides with an input" if records.any? { |entry| File.expand_path(entry.fetch(:relative_output), destination) == entry.fetch(:source_path) }
       declared = Hash.new { |hash, name| hash[name] = [] }
@@ -75,7 +76,7 @@ module RubyVow
 
     def erase(path, bytes, output_path, rewrite_unchecked: true)
       extension = File.extname(path)
-      return [bytes, identity_line_map(bytes), location_diagnostic(bytes)] if extension == ".rb"
+      return [bytes, identity_line_map(bytes), location_diagnostic(bytes, identity_line_map(bytes))] if extension == ".rb"
       source = bytes.dup.force_encoding(Encoding::UTF_8)
       raise ArgumentError, "#{File.basename(path)} is not valid UTF-8" unless source.valid_encoding?
 
@@ -88,7 +89,8 @@ module RubyVow
           detail = first ? "#{first[:code]} at #{first[:line]}:#{first[:column]}: #{first[:message]}" : parsed.errors.first.message
           raise ArgumentError, detail
         end
-        return [bytes, identity_line_map(bytes), location_diagnostic(source)]
+        line_map = identity_line_map(bytes)
+        return [bytes, line_map, location_diagnostic(source, line_map)]
       end
       dialect = marker.fetch(:version)
       unless Frontend::Source::DIALECTS.include?(dialect)
@@ -231,7 +233,7 @@ module RubyVow
         output, line_map = prepend_declared_runtime(output, line_map, record_declarations, exception_declarations,
                                                      class_names(parsed_output.value).map(&:first))
       end
-      diagnostics.concat(location_diagnostic(output))
+      diagnostics.concat(location_diagnostic(output, line_map))
       [output, line_map, diagnostics]
     end
 
@@ -535,26 +537,30 @@ module RubyVow
       names
     end
 
-    def location_diagnostic(source)
+    def location_diagnostic(source, line_map = nil)
       parsed = Prism.parse(source)
       return [] unless parsed.success?
 
       location_sensitive = false
+      line_sensitive = false
+      source_lines = line_map.to_h { |entry| [entry.fetch("generated_line"), entry.fetch("source_line")] } if line_map
       walk = lambda do |node|
-        return if location_sensitive || !node.respond_to?(:child_nodes)
+        return if (location_sensitive && line_sensitive) || !node.respond_to?(:child_nodes)
         if node.is_a?(Prism::SourceFileNode) ||
            (node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[__dir__ require_relative].include?(node.name))
           location_sensitive = true
-          return
+        elsif node.is_a?(Prism::SourceLineNode)
+          generated_line = node.location.start_line
+          original_line = source_lines && source_lines[generated_line]
+          line_sensitive = true if original_line && original_line != generated_line
         end
         node.child_nodes.compact.each { |child| walk.call(child) }
       end
       walk.call(parsed.value)
-      if location_sensitive
-        [{ "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__, __dir__, or require_relative may behave differently in the generated output" }]
-      else
-        []
-      end
+      diagnostics = []
+      diagnostics << { "code" => "FILE_LOCATION_CHANGED", "message" => "__FILE__, __dir__, or require_relative may behave differently in the generated output" } if location_sensitive
+      diagnostics << { "code" => "LINE_NUMBER_CHANGED", "message" => "__LINE__ may evaluate differently in the generated output" } if line_sensitive
+      diagnostics
     rescue StandardError
       []
     end

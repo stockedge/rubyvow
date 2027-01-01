@@ -130,6 +130,39 @@ class RubyVowBuildTest < Minitest::Test
     end
   end
 
+  def test_line_number_diagnostic_tracks_erased_lines_without_changing_ordinary_ruby
+    Dir.mktmpdir("rubyvow-build-line-number") do |root|
+      ordinary = File.join(root, "ordinary.rb")
+      ordinary_bytes = "class RubyVowLineNumberOrdinary; def self.call; __LINE__; end; end\r\n".b
+      File.binwrite(ordinary, ordinary_bytes)
+      ordinary_output = File.join(root, "ordinary-out")
+      RubyVow::Build.build(inputs: [ordinary], output: ordinary_output)
+      assert_equal ordinary_bytes, File.binread(File.join(ordinary_output, "ordinary.rb"))
+      ordinary_map = JSON.parse(File.read(File.join(ordinary_output, "rubyvow-map.json")))
+      assert_empty ordinary_map.dig("files", 0, "diagnostics")
+
+      dialect = File.join(root, "line.rbv")
+      File.write(dialect, <<~RUBY)
+        # rubyvow: 1
+        class RubyVowLineNumberDialect
+          SOURCE_FILE = __FILE__
+          SOURCE_DIR = __dir__
+          verified def self.call() -> Integer
+            ensures result > 0
+            __LINE__
+          end
+        end
+      RUBY
+      dialect_output = File.join(root, "dialect-out")
+      RubyVow::Build.build(inputs: [dialect], output: dialect_output)
+      dialect_map = JSON.parse(File.read(File.join(dialect_output, "rubyvow-map.json")))
+      assert_equal ["FILE_LOCATION_CHANGED", "LINE_NUMBER_CHANGED"],
+                   dialect_map.dig("files", 0, "diagnostics").map { |entry| entry.fetch("code") }
+      load File.join(dialect_output, "line.rb")
+      assert_equal 5, RubyVowLineNumberDialect.call
+    end
+  end
+
   def test_build_rejects_duplicate_constants_across_inputs
     Dir.mktmpdir("rubyvow-build-duplicates") do |root|
       left = File.join(root, "left.rb")
@@ -352,6 +385,34 @@ class RubyVowBuildTest < Minitest::Test
         RubyVow::Build.build(inputs: [first, collision], output: File.join(root, "collision-out"))
       end
       assert_match(/paths collide/, error.message)
+    end
+  end
+
+  def test_build_rejects_case_insensitive_output_collisions_and_qualified_constant_duplicates
+    Dir.mktmpdir("rubyvow-build-case-collision") do |root|
+      left_dir = File.join(root, "left")
+      right_dir = File.join(root, "right")
+      Dir.mkdir(left_dir)
+      Dir.mkdir(right_dir)
+      left = File.join(left_dir, "Shared.rbv")
+      right = File.join(right_dir, "shared.rb")
+      File.write(left, "# rubyvow: 1\nclass RubyVowCaseCollision; end\n")
+      File.write(right, "class RubyVowOther; end\n")
+      error = assert_raises(ArgumentError) do
+        RubyVow::Build.build(inputs: [left, right], output: File.join(root, "case-out"))
+      end
+      assert_match(/paths collide/, error.message)
+      refute File.exist?(File.join(root, "case-out"))
+
+      first = File.join(left_dir, "first.rb")
+      second = File.join(right_dir, "second.rb")
+      File.write(first, "module RubyVowNamespaceCollision; class Entry; end; end\n")
+      File.write(second, "class RubyVowNamespaceCollision::Entry; end\n")
+      error = assert_raises(ArgumentError) do
+        RubyVow::Build.build(inputs: [first, second], output: File.join(root, "constant-out"))
+      end
+      assert_match(/constant RubyVowNamespaceCollision::Entry/, error.message)
+      refute File.exist?(File.join(root, "constant-out"))
     end
   end
 

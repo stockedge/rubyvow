@@ -145,10 +145,12 @@ class RubyVowCliBoundaryTest < Minitest::Test
       fake_suites = RubyVow::Acceptance::SUITES.map do |name|
         { name: name, status: "PROVED", independent_checker: true, exit_code: 0, expected: 1, executed: 1, evidence_digest: "a" * 64, command: "test" }
       end
+      assurance = RubyVow::Acceptance.final_report_assurance
       doc = { schema: 3, run_id: "tamper", target: "2.0", status: "PROVED", complete: true,
         independent_checker: true, source_digest: "x", plan_digest: "y", suites: fake_suites,
         repository_manifest: repository_manifest, repository_manifest_digest: repository_manifest_digest,
-        sources: [] }
+        sources: [], final_report_assurance: assurance,
+        final_report_assurance_digest: RubyVow::Acceptance.final_report_assurance_digest(assurance) }
       File.write(input, JSON.generate(doc))
       oldout = $stdout; sink = StringIO.new; $stdout = sink
       code = RubyVow::Evidence.replay(["--input", input])
