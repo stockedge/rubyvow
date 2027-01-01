@@ -17,10 +17,14 @@ events for literal Hash/Array construction, typed `owned`/`readonly`/`immutable`
 parameters, local moves, `move x` arguments to a same-source verified owned
 parameter, `deep_copy`, explicit `drop`, `borrow`/`borrow mut` blocks, nested
 verified-class constructors, nested reads/writes, and bounded `if` branches.
-Each feasible branch is checked separately; loan scopes end on exceptional
-exit. A returned or closure-captured view is refuted. Dynamic calls, moves to
-unverified sinks, unknown conditions, and syntax outside this subset return
-`UNKNOWN`.
+Each feasible branch is checked separately. A terminal `return` or `raise`
+stops that branch's shared suffix while other fallthrough branches are still
+checked. Borrow cleanup is applied on exceptional exit; selected `begin` /
+`rescue` / `ensure` cases propagate exceptions to the nearest matching rescue
+and account for ensure events before a terminal exit. A returned or
+closure-captured view is refuted. Dynamic raises, calls outside the supported
+source subset, moves to unverified sinks, unknown conditions, and unsupported
+syntax return `UNKNOWN`.
 
 `TESTED` is bounded ownership analysis evidence. It is not a kernel proof or a
 claim about ordinary Ruby runtime aliasing. An `owned` method parameter is an
@@ -28,5 +32,8 @@ explicit boundary assumption, recorded in the result; the adapter does not
 prove that every caller satisfies that type. Array and Hash parameters have
 opaque contents, so nested alias and deep-copy claims on them remain `UNKNOWN`.
 The verified-class constructor subset requires every declared field and only
-checks literal field values. The lower-level IR checker remains available for
-explicit reference-graph tests.
+checks literal field values. Rescue matching and branch traversal handle the
+tested Prism shapes; this is not a complete Ruby exception or control-flow
+semantics. The lower-level IR checker remains available for explicit
+reference-graph tests. See [T29 source cases](../../test/conformance/T29_test.rb)
+and the [ownership implementation](../../lib/rubyvow/analysis/source_ownership.rb).

@@ -31,16 +31,31 @@ table shapes outside this fixture subset.
 `test/conformance/T34_test.rb` requires explicit `RUBYVOW_RUBY`, `GEM_HOME`,
 `GEM_PATH`, and `RUBYVOW_PG_URL`. The URL must name a local scratch database
 whose name begins `rubyvow_`. The harness creates a random schema and drops
-only that schema on exit. It verifies Thread/Mutex, Fiber yield/resume, and
-Ractor immutable transfer and move invalidation. Two PostgreSQL pool
-connections synchronize after reading the same counter value to reproduce a
-lost update; an atomic increment control retains both updates.
+only that schema on exit. It runs
+[`rv22_concurrency_integration_test.rb`](../../test/integration/rv22_concurrency_integration_test.rb)
+against the configured runtime and database. The fixture checks Thread/Mutex,
+Fiber yield/resume and a fixed Fiber interleaving, Ractor immutable transfer
+and move invalidation, and a PostgreSQL race using two distinct pool
+connections. Both connections read the same counter before release, producing
+a lost update; a concurrent atomic SQL increment retains both updates.
 
-The lock cycle and scheduler cap are explicit finite controls. The scheduler
-enumerates 20 interleavings of two three event streams, then confirms that a
-cap of five reports `UNKNOWN:SEARCH_TRUNCATED`. This suite has no fairness or
-progress assumptions. It does not claim that every Ruby memory model schedule
-or arbitrary SQL isolation behavior has been checked.
+[`ConcurrencyModel`](../../lib/rubyvow/runtime/concurrency_model.rb) enumerates
+submitted per-actor event streams in order. The fixture checks 20 schedules
+for two three-event streams and all 6 read/write interleavings for two actors,
+then replays a lost-update witness on real Ruby threads one event at a time.
+The replay compares the observed trace with the witness and reports the
+resulting shared value. A supplied access trace is audited for a common lock;
+the fixture also records a real opposing Mutex lock request with `try_lock` so
+it can inspect a bounded cycle without hanging. A schedule cap of five must
+return `UNKNOWN:SEARCH_TRUNCATED`, never a complete result.
+
+These are finite schedule and fixture checks. They do not prove all Ruby
+memory-model schedules, fairness, arbitrary thread programs, or general SQL
+isolation behavior. A unit pass of
+[`concurrency_model_test.rb`](../../test/runtime/concurrency_model_test.rb)
+does not replace T34's two-connection PostgreSQL control. The repository docs
+do not claim a retained successful T34 run unless its explicit environment
+and no-skip output are recorded separately.
 
 Example environment for a dedicated local PostgreSQL cluster:
 

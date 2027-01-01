@@ -9,11 +9,15 @@ explicit fixture expectations.
 PostgreSQL `where` with
 `NULL`, inner joins with duplicate rows, `merge`, `find_by` with multiple
 matches and no match, `exists?`, `count`, `pluck`, `to_a`, and the point at
-which a lazy relation emits a SELECT. The ActiveRecord trace records each
-notification in execution order with statement class, SQL, cached status, and
-typed bind names. Bind digests are recorded by default; callers may opt in to
-primitive post-cast bind values for controlled test fixtures. Unsupported bind
-objects or values make the observation incomplete. A parameterized string
+which a lazy relation emits a SELECT when the relation is materialized inside
+the capture block. Constructing a lazy relation alone does not produce a query
+event, and work outside the block is not included. The
+[`ActiveRecordTrace.capture`](../../lib/rubyvow/rails/active_record.rb) adapter
+records each `sql.active_record` notification in execution order with
+statement class, SQL, cached status, and typed bind names. Bind digests are
+recorded by default; callers may opt in to primitive post-cast bind values for
+controlled test fixtures. Unsupported SQL classes, bind objects, or bind
+values make the observation incomplete. A parameterized string
 containing SQL syntax is checked to remain a single bound value and return no
 outsider rows. Its tenant-filter mutation removes the
 tenant predicate and has an explicit outsider-row counterexample. The same
@@ -27,6 +31,15 @@ from an ordinary exception, explicit `ActiveRecord::Rollback`, `after_commit`
 observation, `update_all`, an SQL notification trace, and an external IO marker
 that remains after a transaction rollback. The trace only describes SQL
 observed during the wrapped block.
+
+`test/conformance/T30_test.rb` is the dual-adapter gate for the SQLite and
+PostgreSQL relation fixtures, typed relational IR controls, and the separate
+finite Lean relation model. It requires explicit Ruby/gem paths and a local
+scratch PostgreSQL database with the `rubyvow_*` prefix. Its SQL fixture
+compares selected relation results and typed binds; the Lean tenant model is
+independent of the ActiveRecord lowering. A T30 run is finite test evidence,
+not proof that every ActiveRecord relation, SQL dialect, schema, or tenant
+policy maps to the IR.
 
 The PostgreSQL branches are opt-in through `RUBYVOW_PG_URL`. They were also run
 against a temporary local PostgreSQL 16.16 cluster in `work/`, using fresh

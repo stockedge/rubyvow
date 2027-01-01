@@ -6,6 +6,36 @@ The workflow requests only `contents: read`, uses `pull_request`, disables check
 
 The workflow passes the candidate `examples/verified_withdraw.rbv` path as data to `--replay-source` as a trigger. The trusted checkout independently enumerates every target-bearing candidate `.rbv` source, binds each hash to the candidate inventory, and regenerates and replays each source with its own checker; the requested path must be in that set. It never executes candidate Ruby or candidate-supplied Lean. The schema-3 receipt lists every required source and its targets. Missing or unproved source evidence produces `UNKNOWN` with `ALL_TARGET_REPLAY_INCOMPLETE`; incomplete translation replay produces `CONDITIONAL` with `TRANSLATION_REPLAY_INCOMPLETE`; either result exits nonzero. It always has `promotion_eligible: false` and `release_promotion: false` and does not establish external approval. The existing `--evidence/--manifest` path still rejects inline candidate Lean source and remains a release-gate diagnostic path.
 
+## RV38 protected source scope and multiline headers
+
+The trusted [`ProtectedSourceBaseline`](../../lib/rubyvow/soundness/protected_source_baseline.rb)
+derives its expected target scope from the pinned trusted checkout, then reads
+candidate source bytes as inventory-bound data. It compares target identity,
+verified/total mode, the complete method header, clause records, and selected
+call/exit records with their branch paths. A candidate path may split a trusted
+path across a condition only when both `true` and `false` branches cover the
+same call or exit record. One-sided moves, missing records, added records, and
+duplicate-count loss are rejected. Expression-only implementation edits are
+not compared byte-for-byte here; they still pass only if the trusted
+FullK/Prism replay independently checks the current source and its contract.
+
+The `.rbv` frontend and independent Prism inventory support typed parameter
+lists spanning lines, with the return annotation on the closing-parameter
+line. The protected baseline binds the header through that line, and frontend
+results retain the header and parameter source locations. Missing closing
+parentheses or malformed return headers produce a source diagnostic; they do
+not silently disappear from the parser's method list. The proof producer also
+compares its frontend-derived method against a raw Prism inventory of receiver,
+parameters, return type, clauses, and body. See the focused
+[`FullK multiline tests`](../../test/named/full_k_proof_test.rb) and
+[`protected baseline tests`](../../test/ci/trusted_candidate_replay_test.rb).
+
+These source checks remain restricted to the supported RubyVow method and
+control-flow subset. They do not enumerate every Ruby construct or prove the
+truth of the trusted baseline's business intent. The workflow remains
+candidate-only and non-promoting; this description is not a claim that the
+full RV38 acceptance gate or external approval has completed.
+
 For a local smoke run, prepare separate trusted and candidate checkouts and set these variables to their actual commit IDs and workspace:
 
 ```powershell
