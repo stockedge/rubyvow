@@ -409,6 +409,15 @@ class T29SourceOwnershipTest < Minitest::Test
       { name: 'value', type: 'Array[Hash[String, Integer]]', ownership: 'owned' },
       { name: 'view', type: 'Array[Integer]', ownership: 'readonly' }
     ], parsed.methods.fetch(0).fetch(:params)
+
+    symbol_source = source.sub('Hash[String, Integer]', 'Hash[Symbol, Integer]')
+    symbol_parsed = RubyVow::Frontend::Source.new('ownership_types.rbv', symbol_source).parse
+    assert_empty symbol_parsed.errors
+    assert_equal 'Array[Hash[Symbol, Integer]]', symbol_parsed.methods.fetch(0).fetch(:params).first.fetch(:type)
+
+    unowned_symbol = source.sub('owned Array[Hash[String, Integer]]', 'Array[Hash[Symbol, Integer]]')
+    unowned_parsed = RubyVow::Frontend::Source.new('ownership_types.rbv', unowned_symbol).parse
+    assert_includes unowned_parsed.errors.map { |error| error[:code] }, 'UNKNOWN_TYPE'
   end
 
   def test_owned_readonly_and_immutable_parameters_bind_source_authority
@@ -425,6 +434,17 @@ class T29SourceOwnershipTest < Minitest::Test
     assert_equal [{ 'parameter' => 'value', 'ownership' => 'owned' }], owned_result.fetch('assumptions')
     assert_equal false, owned_result.fetch('complete')
 
+    symbol_owned = owned.sub('Hash[String, Integer]', 'Hash[Symbol, Integer]')
+    symbol_owned_result = analyze_source(symbol_owned, target: '#release')
+    assert_equal 'TESTED', symbol_owned_result.fetch('status')
+    assert_equal [{ 'parameter' => 'value', 'ownership' => 'owned' }], symbol_owned_result.fetch('assumptions')
+
+    parsed_symbol_owned = RubyVow::Frontend::Source.new('ownership_types.rbv', symbol_owned).parse
+    method = parsed_symbol_owned.methods.fetch(0)
+    scalar_check = RubyVow::Verification::Checker.new(method, Digest::SHA256.hexdigest(symbol_owned), 'ownership_types.rbv').run
+    assert_equal 'UNKNOWN', scalar_check.fetch(:obligations).find { |item| item[:id].end_with?(':verification') }.fetch(:status)
+    assert_includes scalar_check.fetch(:errors).map { |item| item.fetch(:code) }, 'TYPE_BACKEND_UNSUPPORTED'
+
     readonly = <<~RBV
       # rubyvow: 1.2
       verified def inspect(value: readonly Hash[String, Integer]) -> Integer
@@ -436,6 +456,11 @@ class T29SourceOwnershipTest < Minitest::Test
     readonly_result = analyze_source(readonly, target: '#inspect')
     assert_equal 'REFUTED', readonly_result.fetch('status')
     assert_includes readonly_result.fetch('errors').map { |item| item.fetch('code') }, 'WRITE_WITHOUT_OWNERSHIP'
+
+    symbol_readonly = readonly.sub('Hash[String, Integer]', 'Hash[Symbol, Integer]').sub('value["score"]', 'value[:score]')
+    symbol_readonly_result = analyze_source(symbol_readonly, target: '#inspect')
+    assert_equal 'REFUTED', symbol_readonly_result.fetch('status')
+    assert_includes symbol_readonly_result.fetch('errors').map { |item| item.fetch('code') }, 'WRITE_WITHOUT_OWNERSHIP'
 
     immutable = readonly.sub('readonly Hash', 'immutable Hash')
     immutable_result = analyze_source(immutable, target: '#inspect')

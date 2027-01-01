@@ -672,6 +672,39 @@ module RubyVow
         end
       end
 
+      # Symbol is admitted only as a scalar leaf in ownership graph types.
+      # The expression proof backend does not assign Symbol an SMT sort, so
+      # this must not widen ordinary verification's known scalar types.
+      def known_ownership_type?(type, declarations)
+        return true if Analysis::Types.known_type?(type, declarations)
+        node = Analysis::Types.parse_type(type)
+        return false unless node
+        case node[:kind]
+        when :nullable
+          known_ownership_type_node?(node[:inner], declarations)
+        when :generic
+          arity = { 'Array' => 1, 'Hash' => 2 }[node[:name]]
+          arity && node[:args].length == arity && node[:args].all? do |argument|
+            known_ownership_type_node?(argument, declarations)
+          end
+        when :name
+          node[:name] == 'Symbol'
+        when :nil
+          true
+        else
+          false
+        end
+      end
+
+      def known_ownership_type_node?(node, declarations)
+        Analysis::Types.known_type?(Analysis::Types.format_type(node), declarations) ||
+          (node[:kind] == :name && node[:name] == 'Symbol') ||
+          (node[:kind] == :nullable && known_ownership_type_node?(node[:inner], declarations)) ||
+          (node[:kind] == :generic &&
+            { 'Array' => 1, 'Hash' => 2 }.fetch(node[:name], nil) == node[:args].length &&
+            node[:args].all? { |argument| known_ownership_type_node?(argument, declarations) })
+      end
+
       def contract_type_declarations
         known = (@types || {}).merge(@records || {})
         Array(@verified_class_names).each { |name| known[name] ||= { kind: 'class' } }
@@ -697,8 +730,16 @@ module RubyVow
         return [nil, start, err('INVALID_TYPE_ANNOTATION', 'Return type annotation is malformed', start, 0)] unless parsed_return
         known_types = (@types || {}).merge(@records || {})
         Array(@verified_class_names).each { |name| known_types[name] ||= { kind: 'class' } }
-        all_types = params.map { |parameter| parameter[:type] } + [parsed_return&.dig(:type).to_s]
-        unknown = all_types.find { |type| !Analysis::Types.known_type?(type, known_types) }
+        unknown_parameter = params.find do |parameter|
+          known = if parameter[:ownership]
+                    known_ownership_type?(parameter[:type], known_types)
+                  else
+                    Analysis::Types.known_type?(parameter[:type], known_types)
+                  end
+          !known
+        end
+        unknown = unknown_parameter&.dig(:type)
+        unknown ||= parsed_return[:type] unless Analysis::Types.known_type?(parsed_return[:type], known_types)
         if unknown
           return [nil, start, err('UNKNOWN_TYPE', "Unknown method type #{unknown}", start, 0)]
         end
