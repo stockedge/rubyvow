@@ -5,6 +5,8 @@ require "optparse"
 require "digest"
 require "pathname"
 require "fileutils"
+require "securerandom"
+require "find"
 require_relative "evidence_checker"
 require_relative "spec_diff"
 require_relative "analysis/source_effects"
@@ -18,6 +20,14 @@ require_relative "build"
 module RubyVow
   module CLI
     EXIT = Consumers::EXIT_CODES
+    class PublicationInvalidated < StandardError
+      attr_reader :reason_codes
+
+      def initialize(message, reason_codes: [])
+        @reason_codes = Array(reason_codes).select { |code| code.is_a?(String) && code.match?(/\A[A-Z0-9_]{1,96}\z/) }.uniq
+        super(message)
+      end
+    end
     COMMANDS = %w[init build check effects resources verify prove infer spec-diff equiv prove-equivalent assumptions report proof-report lsp specs pbt model-check counterexample synthesize repair].freeze
 
     def self.run(argv)
@@ -348,10 +358,37 @@ module RubyVow
         return emit({ schema: 3, status: "UNSUPPORTED", command: "build",
           message: "dependency closure checker is unavailable" }, 3, opts[:format])
       end
+      output = File.expand_path(opts[:output])
+      parent = File.dirname(output)
+      unless File.directory?(parent)
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_OUTPUT_PARENT_MISSING",
+          message: "verified build output parent directory must already exist" }] }, 2, opts[:format])
+      end
+      lock_path = "#{output}.lock"
+      lock_token = SecureRandom.hex(24)
+      publication_lock = nil
       begin
-        report = JSON.parse(File.read(opts[:evidence]), allow_duplicate_key: false)
-        manifest = JSON.parse(File.read(opts[:manifest]), allow_duplicate_key: false)
-        checked = RubyVow::DependencyClosure.check(report: report, manifest: manifest)
+        publication_lock = File.open(lock_path, File::WRONLY | File::CREAT | File::EXCL, 0o600)
+        publication_lock.write(lock_token)
+        publication_lock.flush
+        publication_lock.fsync
+      rescue Errno::EEXIST
+        return emit({ schema: 3, status: "UNKNOWN", command: "build", errors: [{ code: "BUILD_OUTPUT_LOCKED",
+          message: "verified build output is being published by another process" }] }, 3, opts[:format])
+      rescue StandardError => error
+        publication_lock.close unless publication_lock.nil? || publication_lock.closed?
+        File.delete(lock_path) if File.file?(lock_path) && File.binread(lock_path) == lock_token
+        return emit({ schema: 3, status: "ERROR", command: "build", errors: [{ code: "BUILD_LOCK_FAILURE",
+          message: "could not initialize verified build publication lock: #{error.class}" }] }, 4, opts[:format])
+      end
+      begin
+        evidence_bytes = File.binread(opts[:evidence])
+        manifest_bytes = File.binread(opts[:manifest])
+        report = JSON.parse(evidence_bytes, allow_duplicate_key: false)
+        manifest = JSON.parse(manifest_bytes, allow_duplicate_key: false)
+        checked = RubyVow::DependencyClosure.check(
+          report: JSON.parse(evidence_bytes, allow_duplicate_key: false),
+          manifest: JSON.parse(manifest_bytes, allow_duplicate_key: false))
         checked = stringify_keys(checked)
         unless checked["status"] == "VALID" && checked["valid"] == true
           status = checked["status"] == "REJECTED" ? "ERROR" : "UNKNOWN"
@@ -360,8 +397,6 @@ module RubyVow
         end
 
         root = File.expand_path(".")
-        output = File.expand_path(opts[:output])
-        parent = File.dirname(output)
         if File.exist?(output) || File.symlink?(output)
           return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_OUTPUT_EXISTS",
             message: "verified build output already exists" }] }, 2, opts[:format])
@@ -372,7 +407,22 @@ module RubyVow
         end
         files = manifest.fetch("source_manifest")
         generated = Array(checked["generated_artifacts"])
-        stage = "#{output}.stage-#{Process.pid}-#{Thread.current.object_id}"
+        expected_stage_files = {}
+        files.each do |record|
+          relative = record.fetch("path")
+          canonical = Pathname(relative).cleanpath.to_s.tr("\\", "/")
+          raise ArgumentError, "duplicate build stage path" if expected_stage_files.key?(canonical)
+          expected_stage_files[canonical] = record.fetch("digest")
+        end
+        manifest.fetch("generated_artifacts").each do |record|
+          relative = record.fetch("path")
+          canonical = Pathname(relative).cleanpath.to_s.tr("\\", "/")
+          raise ArgumentError, "duplicate build stage path" if expected_stage_files.key?(canonical)
+          artifact = generated.find { |entry| entry["target"] == record.fetch("target") }
+          raise ArgumentError, "generated artifact target missing from checked evidence" unless artifact
+          expected_stage_files[canonical] = artifact.fetch("digest")
+        end
+        stage = "#{output}.stage-#{Process.pid}-#{Thread.current.object_id}-#{SecureRandom.hex(8)}"
         raise ArgumentError, "verified build stage path already exists" if File.exist?(stage)
         FileUtils.mkdir(stage)
         begin
@@ -413,6 +463,48 @@ module RubyVow
             source = File.expand_path(record.fetch("path"), root)
             raise ArgumentError, "build source changed while staging: #{record.fetch('path')}" unless Digest::SHA256.file(source).hexdigest == record.fetch("digest")
           end
+          validate_staged_tree!(stage, expected_stage_files)
+          refreshed = begin
+            stringify_keys(RubyVow::DependencyClosure.check(
+              report: JSON.parse(evidence_bytes, allow_duplicate_key: false),
+              manifest: JSON.parse(manifest_bytes, allow_duplicate_key: false)))
+          rescue StandardError => error
+            raise PublicationInvalidated.new("build evidence could not be revalidated before publication",
+              reason_codes: ["DEPENDENCY_REVALIDATION_EXCEPTION"])
+          end
+          unless refreshed["status"] == "VALID" && refreshed["valid"] == true
+            codes = Array(refreshed["errors"]).filter_map do |item|
+              item["code"] if item.is_a?(Hash) && item["code"].is_a?(String)
+            end
+            codes << "DEPENDENCY_REVALIDATION_NOT_VALID" if codes.empty?
+            raise PublicationInvalidated.new("build evidence or approval changed before publication", reason_codes: codes)
+          end
+          unless refreshed["digest"] == checked["digest"] && publication_material(refreshed) == publication_material(checked)
+            codes = ["DEPENDENCY_CLOSURE_DIGEST_CHANGED"]
+            codes << "TRUSTED_CHECKER_APPROVAL_CHANGED" if refreshed["checker_approval"] != checked["checker_approval"]
+            raise PublicationInvalidated.new("revalidated closure identity changed before publication", reason_codes: codes)
+          end
+          inputs_unchanged = begin
+            File.binread(opts[:evidence]) == evidence_bytes && File.binread(opts[:manifest]) == manifest_bytes
+          rescue StandardError
+            false
+          end
+          unless inputs_unchanged
+            raise PublicationInvalidated.new("build evidence or manifest changed during final revalidation",
+              reason_codes: ["BUILD_INPUT_CHANGED_AFTER_REVALIDATION"])
+          end
+          lock_owned = begin
+            File.file?(lock_path) && !File.symlink?(lock_path) && File.binread(lock_path) == lock_token
+          rescue StandardError
+            false
+          end
+          raise PublicationInvalidated.new("verified build publication lock was lost",
+            reason_codes: ["BUILD_OUTPUT_LOCK_LOST"]) unless lock_owned
+          validate_staged_tree!(stage, expected_stage_files)
+          if File.exist?(output) || File.symlink?(output)
+            raise PublicationInvalidated.new("verified build output appeared during staging",
+              reason_codes: ["BUILD_OUTPUT_APPEARED_DURING_STAGING"])
+          end
           File.rename(stage, output)
         rescue StandardError
           FileUtils.rm_rf(stage) if File.exist?(stage)
@@ -420,10 +512,20 @@ module RubyVow
         end
         emit({ schema: 3, status: "VERIFIED_BUILD_STAGED", command: "build", verified: true,
           output: output, source_count: files.length, dependency_closure: checked }, 0, opts[:format])
+      rescue PublicationInvalidated => error
+        emit({ schema: 3, status: "UNKNOWN", command: "build", errors: [{ code: "BUILD_PUBLICATION_INVALIDATED",
+          message: error.message, reason_codes: error.reason_codes }] }, 3, opts[:format])
       rescue JSON::ParserError, KeyError, ArgumentError => error
         emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_INPUT_INVALID", message: error.message }] }, 2, opts[:format])
       rescue StandardError => error
         emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
+      ensure
+        publication_lock.close unless publication_lock.nil? || publication_lock.closed?
+        begin
+          File.delete(lock_path) if File.file?(lock_path) && File.binread(lock_path) == lock_token
+        rescue Errno::ENOENT
+          nil
+        end
       end
     end
 
@@ -444,6 +546,49 @@ module RubyVow
     rescue StandardError => error
       emit({ schema: 1, status: "ERROR", command: "build",
         errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
+    end
+
+    def self.validate_staged_tree!(stage, expected_files)
+      actual_files = []
+      actual_directories = []
+      Find.find(stage) do |entry|
+        next if entry == stage
+        stat = File.lstat(entry)
+        raise PublicationInvalidated.new("staged build contains a symbolic link", reason_codes: ["BUILD_STAGE_SYMLINK"]) if stat.symlink?
+        relative = Pathname(entry).relative_path_from(Pathname(stage)).to_s.tr("\\", "/")
+        if stat.directory?
+          actual_directories << relative
+        elsif stat.file?
+          actual_files << relative
+        else
+          raise PublicationInvalidated.new("staged build contains an unsupported filesystem entry",
+            reason_codes: ["BUILD_STAGE_ENTRY_INVALID"])
+        end
+      end
+      expected_directories = expected_files.keys.flat_map do |relative|
+        parts = relative.split("/")
+        (1...parts.length).map { |length| parts.take(length).join("/") }
+      end.uniq.sort
+      unless actual_files.sort == expected_files.keys.sort && actual_directories.sort == expected_directories
+        raise PublicationInvalidated.new("staged build file inventory changed", reason_codes: ["BUILD_STAGE_INVENTORY_MISMATCH"])
+      end
+      expected_files.each do |relative, digest|
+        path = File.join(stage, relative)
+        unless File.file?(path) && !File.symlink?(path) && Digest::SHA256.file(path).hexdigest == digest
+          raise PublicationInvalidated.new("staged build content changed: #{relative}", reason_codes: ["BUILD_STAGE_CONTENT_MISMATCH"])
+        end
+      end
+      true
+    rescue Errno::ENOENT, Errno::EACCES => error
+      raise PublicationInvalidated.new("staged build could not be verified", reason_codes: ["BUILD_STAGE_UNREADABLE"])
+    end
+
+    def self.publication_material(result)
+      artifacts = Array(result["generated_artifacts"]).map do |artifact|
+        { "target" => artifact["target"], "path" => artifact["path"],
+          "digest" => artifact["digest"], "bytes" => artifact["bytes"] }
+      end.sort_by { |artifact| [artifact["target"].to_s, artifact["path"].to_s] }
+      { "dependency_closure" => Array(result["dependency_closure"]), "generated_artifacts" => artifacts }
     end
 
     def self.stringify_keys(value)

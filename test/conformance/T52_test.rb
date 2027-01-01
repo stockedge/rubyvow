@@ -21,6 +21,21 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
     assert_match(/unapproved theorem axioms/, bad[:output])
   end
 
+  def test_fixed_init_import_is_allowed_and_other_imports_fail_closed
+    init = RubyVow::Verification::Lean.new.check("import Init\ntheorem init_closed : True := by trivial\n")
+    assert init[:valid], init[:output]
+    external = RubyVow::Verification::Lean.new.check("import Lean\ntheorem external_closed : True := by trivial\n")
+    refute external[:valid]
+    assert_match(/only the fixed Init and Std imports/, external[:output])
+  end
+
+  def test_closed_audit_accepts_concatenated_shipped_k_semantics
+    root = File.expand_path("../..", __dir__)
+    semantics = File.read(File.join(root, "lean", "RubyVow", "KSemantics.lean"), encoding: "UTF-8")
+    checked = RubyVow::Verification::Lean.new.check(semantics + "\ntheorem t52_appended_closed : True := by trivial\n")
+    assert checked[:valid], checked[:output]
+  end
+
   def test_native_decide_and_same_named_foreign_axiom_are_rejected
     native = RubyVow::Verification::Lean.new.check("import Std\ntheorem native_proof : 0 = 0 := by native_decide\n")
     refute native[:valid]
@@ -34,6 +49,72 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
     LEAN
     refute foreign[:valid]
     assert foreign[:used_axioms].include?("Foreign.propext")
+  end
+
+  def test_same_line_theorem_attributes_do_not_hide_axiom_dependencies
+    source = <<~LEAN
+      import Std
+      axiom hidden : False
+      @[simp] theorem dependent_false : False := hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    bytes = source.b.dup
+    hidden = RubyVow::Verification::Lean.new.check(source)
+    refute hidden[:valid], hidden[:output]
+    assert_includes hidden[:used_axioms], "hidden", hidden.inspect
+    assert_match(/unapproved theorem axioms/, hidden[:output])
+    assert_equal bytes, source.b
+  end
+
+  def test_closed_proof_discovery_covers_namespaces_and_lemmas
+    hidden = RubyVow::Verification::Lean.new.check(<<~LEAN)
+      import Std
+      namespace Hidden
+      axiom hidden : False
+      theorem dependent_false : False := hidden
+      end Hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    refute hidden[:valid], hidden[:output]
+    assert_includes hidden[:used_axioms], "Hidden.hidden", hidden.inspect
+  end
+
+  def test_escaped_theorem_name_is_audited
+    escaped = RubyVow::Verification::Lean.new.check(<<~LEAN)
+      import Std
+      axiom hidden : False
+      theorem «dependent false» : False := hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    refute escaped[:valid]
+    assert_includes escaped[:used_axioms], "hidden", escaped.inspect
+  end
+
+  def test_newline_separated_theorem_modifiers_fail_closed
+    malformed = RubyVow::Verification::Lean.new.check(<<~LEAN)
+      import Std
+      axiom hidden : False
+      @[simp]
+      theorem dependent_false : False := hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    refute malformed[:valid]
+  end
+
+  def test_lean_commands_that_can_generate_hidden_declarations_are_rejected
+    generated = RubyVow::Verification::Lean.new.check(<<~LEAN)
+      import Std
+      axiom hidden : False
+      macro "make_false" : command => `(theorem generated_false : False := hidden)
+      make_false
+      theorem unrelated : True := by trivial
+    LEAN
+    refute generated[:valid]
+    assert_match(/can generate declarations/, generated[:output])
+    same_line = RubyVow::Verification::Lean.new.check(
+      'import Std\ntheorem unrelated : True := by trivial; macro "make_false" : command => `(theorem bad : False := by sorry)\n')
+    refute same_line[:valid]
+    assert_match(/can generate declarations/, same_line[:output])
   end
 
   def test_entry_witness_is_concrete_and_satisfies_all_requires

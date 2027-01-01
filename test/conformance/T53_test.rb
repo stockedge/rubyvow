@@ -6,6 +6,7 @@ require "json"
 require "stringio"
 require "fileutils"
 require_relative "../../lib/rubyvow/acceptance"
+require_relative "../../lib/rubyvow/cli"
 
 class T53AtomicAcceptancePublicationTest < Minitest::Test
   def test_atomic_write_replaces_complete_output
@@ -48,6 +49,128 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
       refute File.exist?(path + ".lock")
       assert_empty Dir.glob(File.join(dir, ".final.json.tmp-*"))
     end
+  end
+
+  def test_verified_build_refuses_an_output_locked_by_another_publisher
+    Dir.mktmpdir("rubyvow-t53-build-lock") do |dir|
+      evidence = File.join(dir, "evidence.json")
+      manifest = File.join(dir, "manifest.json")
+      output = File.join(dir, "verified")
+      lock = output + ".lock"
+      File.write(evidence, "{}")
+      File.write(manifest, JSON.generate(schema: 1, artifact_kind: "release_source",
+        source_manifest: [], generated_artifacts: []))
+      File.write(lock, "owned by another process")
+      stdout = StringIO.new
+      old = $stdout
+      $stdout = stdout
+      code = RubyVow::CLI.run(["build", "--verified", "--evidence", evidence,
+        "--manifest", manifest, "--output", output, "--format", "json"])
+      report = JSON.parse(stdout.string)
+      assert_equal 3, code
+      assert_equal "UNKNOWN", report.fetch("status")
+      assert_equal "BUILD_OUTPUT_LOCKED", report.dig("errors", 0, "code")
+      assert File.exist?(lock)
+      refute File.exist?(output)
+      assert_empty Dir.glob(output + ".stage-*")
+    ensure
+      $stdout = old
+    end
+  end
+
+  def test_verified_build_rejects_evidence_mutated_during_initial_check
+    with_valid_dependency_closure do |evidence, _manifest, calls|
+      File.write(evidence, "{\"changed\":true}")
+    end
+  end
+
+  def test_verified_build_rechecks_approval_before_atomic_promotion
+    calls = with_dependency_closure_revalidation do |calls|
+      calls[:count] += 1
+      calls[:count] == 1 ? valid_closure : { status: "REJECTED", valid: false, digest: "b" * 64,
+        errors: [{ code: "TRUSTED_CHECKER_APPROVAL_INVALID", message: "test-only invalidated approval" }] }
+    end
+    assert_includes calls.fetch(:result).dig("errors", 0, "reason_codes"), "TRUSTED_CHECKER_APPROVAL_INVALID"
+  end
+
+  def test_repeat_valid_closure_with_reissued_approval_keeps_same_publication_material
+    first = RubyVow::CLI.stringify_keys(valid_closure).merge("digest" => "a" * 64, "dependency_closure" => %w[base target],
+      "checker_approval" => { "approval_file_sha256" => "1" * 64 })
+    refreshed = RubyVow::CLI.stringify_keys(valid_closure).merge("digest" => "b" * 64, "dependency_closure" => %w[base target],
+      "checker_approval" => { "approval_file_sha256" => "2" * 64 })
+
+    assert_equal "VALID", first.fetch("status")
+    assert_equal "VALID", refreshed.fetch("status")
+    assert_equal RubyVow::CLI.publication_material(first), RubyVow::CLI.publication_material(refreshed)
+  end
+
+  def test_verified_build_succeeds_when_pristine_repeat_check_has_same_closure_identity
+    Dir.mktmpdir("rubyvow-t53-repeat-success") do |dir|
+      evidence = File.join(dir, "evidence.json")
+      manifest = File.join(dir, "manifest.json")
+      output = File.join(dir, "verified")
+      File.write(evidence, "{}")
+      File.write(manifest, JSON.generate(schema: 1, artifact_kind: "release_source",
+        source_manifest: [], generated_artifacts: []))
+      calls = []
+      closure = RubyVow::CLI.stringify_keys(valid_closure).merge("digest" => "a" * 64,
+        "dependency_closure" => ["base", "target"])
+      singleton = RubyVow::DependencyClosure.singleton_class
+      original = singleton.instance_method(:check)
+      singleton.define_method(:check) do |report:, manifest:|
+        calls << [JSON.generate(report), JSON.generate(manifest)]
+        if calls.length == 1
+          report["run_id"] = "checker-side-mutation"
+          manifest["targets"] = ["checker-side-mutation"]
+        end
+        closure
+      end
+      stdout = StringIO.new
+      old = $stdout
+      $stdout = stdout
+      code = RubyVow::CLI.run(["build", "--verified", "--evidence", evidence,
+        "--manifest", manifest, "--output", output, "--format", "json"])
+      result = JSON.parse(stdout.string)
+      assert_equal 0, code, result.inspect
+      assert_equal "VERIFIED_BUILD_STAGED", result.fetch("status")
+      assert_equal 2, calls.length
+      assert_equal calls.first, calls.last
+      assert File.directory?(output)
+      refute File.exist?(output + ".lock")
+    ensure
+      $stdout = old if old
+      singleton.define_method(:check, original) if singleton && original
+    end
+  end
+
+  def test_verified_build_rechecks_input_bytes_after_second_closure_check
+    calls = with_dependency_closure_revalidation do |state|
+      state[:count] += 1
+      File.write(state.fetch(:evidence), "{\"changed_during_replay\":true}") if state[:count] == 2
+      valid_closure
+    end
+    assert_equal 2, calls.fetch(:count)
+  end
+
+  def test_verified_build_rejects_lost_lock_after_second_closure_check
+    calls = with_dependency_closure_revalidation do |state|
+      state[:count] += 1
+      File.delete(state.fetch(:output) + ".lock") if state[:count] == 2
+      valid_closure
+    end
+    assert_equal 2, calls.fetch(:count)
+  end
+
+  def test_verified_build_rejects_modified_stage_after_second_closure_check
+    calls = with_dependency_closure_revalidation do |state|
+      state[:count] += 1
+      if state[:count] == 2
+        stage = Dir.glob(state.fetch(:output) + ".stage-*").fetch(0)
+        File.write(File.join(stage, "unexpected"), "tampered")
+      end
+      valid_closure
+    end
+    assert_equal 2, calls.fetch(:count)
   end
 
   def test_unsupported_suite_publication_cannot_become_proved
@@ -111,5 +234,53 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     assert_match(/unknown target compatibility value/, report.dig("errors", 0, "message"))
   ensure
     $stdout = old_stdout if old_stdout
+  end
+
+  private
+
+  def valid_closure
+    { status: "VALID", valid: true, digest: "a" * 64, generated_artifacts: [] }
+  end
+
+  def with_valid_dependency_closure
+    with_dependency_closure_revalidation do |calls|
+      calls[:count] += 1
+      yield(calls.fetch(:evidence), calls.fetch(:manifest), calls) if calls[:count] == 1
+      valid_closure
+    end
+  end
+
+  def with_dependency_closure_revalidation
+    Dir.mktmpdir("rubyvow-t53-build-recheck") do |dir|
+      evidence = File.join(dir, "evidence.json")
+      manifest = File.join(dir, "manifest.json")
+      output = File.join(dir, "verified")
+      File.write(evidence, "{}")
+      File.write(manifest, JSON.generate(schema: 1, artifact_kind: "release_source",
+        source_manifest: [], generated_artifacts: []))
+      calls = { count: 0, evidence: evidence, manifest: manifest, output: output }
+      singleton = RubyVow::DependencyClosure.singleton_class
+      original = singleton.instance_method(:check)
+      singleton.define_method(:check) do |report:, manifest:|
+        yield calls
+      end
+      stdout = StringIO.new
+      old = $stdout
+      $stdout = stdout
+      code = RubyVow::CLI.run(["build", "--verified", "--evidence", evidence,
+        "--manifest", manifest, "--output", output, "--format", "json"])
+      result = JSON.parse(stdout.string)
+      assert_equal 3, code
+      assert_equal "UNKNOWN", result.fetch("status")
+      assert_equal "BUILD_PUBLICATION_INVALIDATED", result.dig("errors", 0, "code")
+      refute File.exist?(output)
+      refute File.exist?(output + ".lock")
+      assert_empty Dir.glob(output + ".stage-*")
+      calls[:result] = result
+      calls
+    ensure
+      $stdout = old if old
+      singleton.define_method(:check, original) if singleton && original
+    end
   end
 end

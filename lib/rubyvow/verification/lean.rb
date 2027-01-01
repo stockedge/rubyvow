@@ -14,7 +14,9 @@ module RubyVow
 
       def check(source, timeout_seconds: 90)
         source = source.to_s.gsub(/\r\n?/, "\n")
-        declarations = theorem_names(source)
+        inventory = theorem_inventory(source)
+        return { valid: false, output: inventory.fetch(:error), failure_kind: 'rejected' } if inventory[:error]
+        declarations = inventory.fetch(:names)
         return { valid: false, output: "RubyVow rejects Lean input with no auditable theorem or lemma" } if declarations.empty?
         type_checks = APPROVED_AXIOM_TYPES.keys.map { |name| "#check #{name}" }
         audit = (type_checks + declarations.map { |name| "#print axioms #{name}" }).join("\n")
@@ -53,10 +55,18 @@ module RubyVow
 
       private
 
-      def theorem_names(source)
+      def theorem_inventory(source)
+        code = mask_lean_comments_and_strings(source)
+        return { names: [], error: 'RubyVow rejects Lean source that can generate declarations during elaboration' } if
+          code.match?(/(?:\A|[;\n])\s*(?:macro(?:_rules)?|syntax|declare_syntax_cat|elab|run_cmd|initialize|builtin_initialize|#eval)\b/m)
+        imports = code.scan(/^\s*import\s+(.+)$/).flatten.flat_map { |line| line.split(/\s+/) }
+        return { names: [], error: 'RubyVow permits only the fixed Init and Std imports in Lean proof input' } if
+          (imports - %w[Init Std]).any?
+
         namespace = []
         names = []
-        source.each_line do |line|
+        pending = +''
+        code.each_line do |line|
           if (match = line.match(/^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)/))
             namespace.concat(match[1].split("."))
           elsif (match = line.match(/^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*(?:--.*)?$/))
@@ -66,11 +76,99 @@ module RubyVow
             else
               namespace.pop unless namespace.empty?
             end
-          elsif (match = line.match(/^\s*(?:private\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)/))
-            names << (namespace.empty? ? match[1] : (namespace + match[1].split(".")).join("."))
+          else
+            if !pending.empty?
+              combined = pending + line
+              declaration = /^\s*(?:(?:@\[[^\]]*\]\s*)|(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:theorem|lemma)\s+/
+              if combined.match?(declaration)
+                candidate = combined
+                pending = +''
+              elsif pending.lstrip.start_with?('@[') && !pending.include?(']')
+                pending = combined
+                next
+              else
+                pending = +''
+                candidate = line
+              end
+            elsif line.match?(/^\s*(?:@\[|(?:private|protected|noncomputable|unsafe|partial)\s*\z)/) &&
+                !line.match?(/\b(?:theorem|lemma)\b/)
+              pending << line
+              next
+            else
+              candidate = line
+            end
+            segment = '(?:[A-Za-z_][A-Za-z0-9_\x27]*|«[^»\n]+»)'
+            declaration = /^\s*(?:(?:@\[[^\]]*\]\s*)|(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:theorem|lemma)\s+(#{segment}(?:\.#{segment})*)/
+            if (match = candidate.match(declaration)) && valid_lean_qname?(match[1])
+              local_name = match[1]
+              names << (namespace.empty? ? local_name : (namespace + [local_name]).join("."))
+            elsif candidate.match?(/^\s*(?:(?:@\[[^\]]*\]\s*)|(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:theorem|lemma)\b/)
+              return { names: [], error: 'RubyVow could not safely enumerate a Lean theorem or lemma declaration' }
+            end
           end
         end
-        names.uniq
+        keyword_count = code.scan(/\b(?:theorem|lemma)\b/).length
+        return { names: [], error: 'RubyVow found a theorem or lemma command it could not safely enumerate' } unless keyword_count == names.length
+        { names: names.uniq, error: nil }
+      end
+
+      def valid_lean_qname?(name)
+        segments = name.scan(/«[^»]*»|[^.]+/)
+        return false if segments.empty? || segments.join('.') != name
+        segments.all? do |segment|
+          segment.match?(/\A[A-Za-z_][A-Za-z0-9_']*\z/) ||
+            (segment.start_with?("\u00ab") && segment.end_with?("\u00bb") && segment.length > 2)
+        end
+      end
+
+      def mask_lean_comments_and_strings(source)
+        output = source.dup
+        index = 0
+        block_depth = 0
+        in_string = false
+        while index < source.length
+          if in_string
+            if source[index] == '\\'
+              output[index] = ' '
+              output[index + 1] = ' ' if index + 1 < source.length && source[index + 1] != "\n"
+              index += 2
+              next
+            elsif source[index] == '"'
+              in_string = false
+            end
+            output[index] = ' ' unless source[index] == "\n"
+            index += 1
+          elsif block_depth.positive?
+            if source[index, 2] == '/-'
+              block_depth += 1
+              output[index, 2] = '  '
+              index += 2
+            elsif source[index, 2] == '-/'
+              block_depth -= 1
+              output[index, 2] = '  '
+              index += 2
+            else
+              output[index] = ' ' unless source[index] == "\n"
+              index += 1
+            end
+          elsif source[index, 2] == '/-'
+            block_depth = 1
+            output[index, 2] = '  '
+            index += 2
+          elsif source[index, 2] == '--'
+            while index < source.length && source[index] != "\n"
+              output[index] = ' '
+              index += 1
+            end
+          elsif source[index] == '"'
+            in_string = true
+            output[index] = ' '
+            index += 1
+          else
+            index += 1
+          end
+        end
+        output
       end
     end
   end
