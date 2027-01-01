@@ -58,8 +58,11 @@ module RubyVow
       def theorem_inventory(source)
         code = mask_lean_comments_and_strings(source)
         return { names: [], error: 'RubyVow rejects Lean source that can generate declarations during elaboration' } if
-          code.match?(/(?:\A|[;\n])\s*(?:macro(?:_rules)?|syntax|declare_syntax_cat|elab|run_cmd|initialize|builtin_initialize|#eval)\b/m)
-        imports = code.scan(/^\s*import\s+(.+)$/).flatten.flat_map { |line| line.split(/\s+/) }
+          code.match?(/\b(?:macro(?:_rules)?|syntax|declare_syntax_cat|elab|run_cmd|initialize|builtin_initialize|example)\b|#eval\b/)
+        import_commands = code.scan(/^\s*import\s+(.+)$/)
+        return { names: [], error: 'RubyVow found a Lean import command it could not safely enumerate' } unless
+          code.scan(/\bimport\b/).length == import_commands.length
+        imports = import_commands.flatten.flat_map { |line| line.split(/\s+/) }
         return { names: [], error: 'RubyVow permits only the fixed Init and Std imports in Lean proof input' } if
           (imports - %w[Init Std]).any?
 
@@ -109,6 +112,8 @@ module RubyVow
         end
         keyword_count = code.scan(/\b(?:theorem|lemma)\b/).length
         return { names: [], error: 'RubyVow found a theorem or lemma command it could not safely enumerate' } unless keyword_count == names.length
+        return { names: [], error: 'RubyVow rejects duplicate theorem names that cannot be audited independently' } unless
+          names.uniq.length == names.length
         { names: names.uniq, error: nil }
       end
 

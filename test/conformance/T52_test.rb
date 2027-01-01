@@ -117,6 +117,31 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
     assert_match(/can generate declarations/, same_line[:output])
   end
 
+  def test_unchecked_anonymous_example_is_rejected
+    example = RubyVow::Verification::Lean.new.check(<<~LEAN)
+      import Std
+      axiom hidden : False
+      example : False := hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    refute example[:valid]
+    assert_match(/can generate declarations/, example[:output])
+  end
+
+  def test_duplicate_theorem_names_are_rejected_before_lean_replay
+    source = <<~LEAN
+      import Std
+      namespace Hidden
+      axiom hidden : False
+      private theorem duplicate : False := hidden
+      theorem duplicate : True := by trivial
+      end Hidden
+      theorem unrelated : True := by trivial
+    LEAN
+    inventory = RubyVow::Verification::Lean.new.send(:theorem_inventory, source)
+    assert_match(/duplicate theorem names/, inventory.fetch(:error))
+  end
+
   def test_entry_witness_is_concrete_and_satisfies_all_requires
     with_source(<<~RBV) do |path|
       # rubyvow: 1
