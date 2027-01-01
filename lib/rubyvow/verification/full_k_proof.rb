@@ -689,10 +689,10 @@ module RubyVow
                   end
                 else
                   emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term,
-                    expected_source_term, expected_shapes_term, expected_total,
-                    bridge_source_expression: bridge.fetch(:source_bridge_expression),
-                    bridge_output_expression: bridge.fetch(:output_bridge_expression))
+                    expected_source_term, expected_shapes_term, expected_total)
                 end
+        proof = append_translation_composition(proof, bridge.fetch(:source_bridge_expression),
+          bridge.fetch(:output_bridge_expression))
         checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
           diagnostic = sanitized_lean_diagnostic(checked[:output])
@@ -1523,9 +1523,9 @@ module RubyVow
         [semantics, generated].join("\n")
       end
 
-      def emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil, bridge_source_expression: nil, bridge_output_expression: nil)
+      def emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
-        semantics = full_k_bridge_semantics(root)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
@@ -1625,20 +1625,13 @@ module RubyVow
 
           #{theorem_lines.map { |line| line.sub("(hpre : #{pre_prop})", "(hpre : #{parameter_pre_prop})") }.join("\n")}
         LEAN
-        if bridge_source_expression && bridge_output_expression
-          generated = append_translation_composition(generated, bridge_source_expression, bridge_output_expression)
-        end
         [semantics, generated].join("\n")
       end
 
-      def full_k_bridge_semantics(root)
-        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+      def append_translation_composition(generated, source_expression, output_expression)
+        root = File.expand_path('../../..', __dir__)
         bridge = File.read(File.join(root, 'lean', 'RubyVow', 'PrismBridge.lean'), encoding: 'UTF-8')
           .sub(/^import RubyVow\.KSemantics\s*/, '')
-        [semantics, bridge].join("\n")
-      end
-
-      def append_translation_composition(generated, source_expression, output_expression)
         composition = <<~LEAN
 
           open RubyVow.PrismBridge
@@ -1666,7 +1659,7 @@ module RubyVow
               functions policy contract expectedTargets expectedSource expectedContract expectedShapes
               expectedTotal certificate accepted
         LEAN
-        generated + composition
+        [generated, bridge, composition].join("\n")
       end
 
       def find_witness(params, requires)

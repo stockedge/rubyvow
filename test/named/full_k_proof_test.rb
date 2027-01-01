@@ -67,6 +67,7 @@ class FullKProofTest < Minitest::Test
     assert_equal 'PROVED', method[:status]
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
     assert_includes method[:proof], '(.notEqual (.variable "result") (.nil))'
+    assert_includes method[:proof], 'theorem rubyvowFullKTranslationComposition'
     refute_includes method[:used_axioms], 'sorryAx'
   end
 
@@ -277,6 +278,7 @@ class FullKProofTest < Minitest::Test
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
     assert_match(/\A[0-9a-f]{64}\z/, method[:bridge_digest])
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
+    assert_includes method[:proof], 'theorem rubyvowFullKTranslationComposition'
     assert_equal false, proof[:promotion_eligible]
   end
 
@@ -325,6 +327,7 @@ class FullKProofTest < Minitest::Test
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
     assert_match(/\A[0-9a-f]{64}\z/, method[:bridge_digest])
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
+    assert_includes method[:proof], 'theorem rubyvowFullKTranslationComposition'
     assert_equal false, proof[:promotion_eligible]
   end
 
@@ -457,6 +460,17 @@ class FullKProofTest < Minitest::Test
         'policy_digest' => expected.fetch(:digest), 'obligations' => [],
         'expected_keys' => [], 'checked_keys' => []
       }
+      consumer_goal = {
+        'targets' => expected.fetch(:obligations).map do |item|
+          item.fetch('id').sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '')
+        end.uniq.sort,
+        'goals' => expected.fetch(:obligations).map do |item|
+          { 'id' => item.fetch('id'), 'claim' => "requires -> #{item.fetch('claim')}" }
+        end.sort_by { |item| item.fetch('id') }
+      }
+      consumer_goal_digest = Digest::SHA256.hexdigest(JSON.generate(consumer_goal))
+      base['goal_digest'] = consumer_goal_digest
+      base['proof_ref'] = []
 
       # Runtime/IR coverage checking does not infer release assurance from the
       # syntax dialect. A trusted release caller must request Full K explicitly.
@@ -467,7 +481,10 @@ class FullKProofTest < Minitest::Test
         'input_manifest' => [{ 'path' => File.expand_path(path), 'digest' => expected.fetch(:digest) }],
         'checker_digest' => RubyVow::Core.checker_digest,
         'environment_digest' => RubyVow::Core.environment_digest,
-        'goal_digest' => 'b' * 64, 'proof_ref' => [],
+        'goal_digest' => consumer_goal_digest, 'proof_ref' => [],
+        'tcb' => ['Prism parser', 'RubyVow source lowering', 'Z3 executable',
+          'CRuby parser correspondence', 'Lean kernel'],
+        'replay_result' => 'UNKNOWN', 'reason_codes' => [],
         'complete' => false, 'independent_checker' => false
       )
       consumer = RubyVow::Consumers.verify_source_report(path, consumer_report)
@@ -528,6 +545,7 @@ class FullKProofTest < Minitest::Test
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
     assert_includes method[:proof], 'normal_exit_nonvacuous'
     assert_includes method[:proof], 'exception_exit_nonvacuous'
+    assert_includes method[:proof], 'theorem rubyvowFullKTranslationComposition'
     assert_equal false, proof[:promotion_eligible]
   end
 
