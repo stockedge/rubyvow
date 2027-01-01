@@ -4,9 +4,57 @@ require 'minitest/autorun'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
+require_relative '../../lib/rubyvow/spec_packages'
 
 class RubyVowIsolatedPackageTest < Minitest::Test
   ROOT = File.expand_path('../..', __dir__)
+
+  def test_rbs_route_resolution_checks_receiver_kind_and_ignores_comments
+    rbs = <<~RBS
+      # def type: () -> String
+      module ActiveRecord
+        module Type
+          class Text
+            def type: () -> String
+            def self.type: () -> Integer
+          end
+        end
+      end
+    RBS
+
+    assert_equal ['def type: () -> String'], RubyVow::SpecPackages.rbs_declaration_for(
+      rbs, 'ActiveRecord::Type::Text', 'type', method_kind: :instance
+    )
+    assert_equal ['def self.type: () -> Integer'], RubyVow::SpecPackages.rbs_declaration_for(
+      rbs, 'ActiveRecord::Type::Text', 'type', method_kind: :singleton
+    )
+    assert_empty RubyVow::SpecPackages.rbs_declaration_for(rbs, 'ActiveRecord::Type', 'type', method_kind: :instance)
+    overloaded = <<~RBS
+      module PG
+        def self.library_version: () -> Integer
+          | () -> String
+      end
+    RBS
+    declaration = RubyVow::SpecPackages.rbs_declaration_for(overloaded, 'PG', 'library_version', method_kind: :singleton).fetch(0)
+    assert_raises(ArgumentError) do
+      RubyVow::SpecPackages.validate_monitor_compatibility!({ 'dynamic_monitor' => {
+        'parameters' => {}, 'return_type' => 'Integer', 'requires' => ['true'], 'ensures' => ['result > 0']
+      } }, declaration)
+    end
+  end
+
+  def test_monitor_compatibility_rejects_malformed_and_mismatched_parameters
+    route = { 'dynamic_monitor' => { 'parameters' => { 'value' => 'Array[String]' },
+      'return_type' => 'String', 'requires' => ['true'], 'ensures' => ['result != nil'] } }
+    declaration = 'def call: (value: Array[String, Integer]) -> String'
+    assert_raises(ArgumentError) { RubyVow::SpecPackages.validate_monitor_compatibility!(route, declaration) }
+
+    route['dynamic_monitor']['parameters'] = { 'value' => 'Array[String, Integer]' }
+    assert RubyVow::SpecPackages.validate_monitor_compatibility!(route, declaration)
+    route['dynamic_monitor']['parameters'] = { 'value' => 'Array[String, Integer]' }
+    malformed = 'def call: (value: Array[String, Integer], value: String) -> String'
+    assert_raises(ArgumentError) { RubyVow::SpecPackages.validate_monitor_compatibility!(route, malformed) }
+  end
 
   def test_built_gem_installs_and_loads_without_checkout_on_load_path
     Dir.mktmpdir('rubyvow-package-suite') do |dir|

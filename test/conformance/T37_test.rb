@@ -60,6 +60,138 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     end
   end
 
+  def test_store_lock_rejects_manifest_edits_even_when_payload_digest_is_recomputed
+    Dir.mktmpdir("rubyvow-t37-manifest-lock") do |root|
+      source = package(root)
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      assert_equal "TESTED", installed.fetch("status")
+      manifest_path = File.join(installed.fetch("package_path"), "package.json")
+      manifest = JSON.parse(File.read(manifest_path))
+      manifest.dig("provenance")["source"] = "substituted after install"
+      manifest.dig("gem")["version_range"] = ">= 1.2.3, < 2.0"
+      manifest["verification_scope"] = ["expanded scope"]
+      contracts_path = File.join(installed.fetch("package_path"), manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contracts_path))
+      contracts.first["target"] = "Example#changed"
+      File.write(contracts_path, JSON.generate(contracts))
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contracts_path).hexdigest
+      File.write(manifest_path, JSON.pretty_generate(manifest))
+
+      assert_equal "ERROR", RubyVow::SpecPackages.audit(store: store).fetch("status")
+      listed = RubyVow::SpecPackages.list(store: store)
+      assert_equal "ERROR", listed.fetch("status")
+      route = RubyVow::SpecPackages.contract_route(store: store, package_id: "example-1.2.3", target: "Example#call")
+      assert_equal "UNKNOWN", route.fetch("status")
+      assert_equal "PACKAGE_ROUTE_INVALID", route.dig("reason_codes", 0)
+    end
+  end
+
+  def test_store_identity_must_match_directory_manifest_and_route_argument
+    Dir.mktmpdir("rubyvow-t37-package-identity") do |root|
+      source = package(root)
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      assert_equal "TESTED", installed.fetch("status")
+      package_dir = installed.fetch("package_path")
+      manifest_path = File.join(package_dir, "package.json")
+      manifest = JSON.parse(File.read(manifest_path))
+      manifest["package_id"] = "other-1.2.3"
+      File.write(manifest_path, JSON.pretty_generate(manifest))
+      assert_equal "ERROR", RubyVow::SpecPackages.audit(store: store).fetch("status")
+      route = RubyVow::SpecPackages.contract_route(store: store, package_id: "example-1.2.3", target: "Example#call")
+      assert_equal "UNKNOWN", route.fetch("status")
+      assert_equal "PACKAGE_ROUTE_INVALID", route.dig("reason_codes", 0)
+    end
+  end
+
+  def test_generic_monitor_routes_share_strict_rbs_contract_and_effect_validation
+    cases = {
+      "duplicate target" => ->(contracts, _effects) { contracts.fetch("routes") << contracts.fetch("routes").first.dup },
+      "version suffix spoof" => ->(contracts, _effects) { contracts.fetch("routes").first["external_spec"] = "example@1.2.3.attacker" },
+      "missing effects" => ->(_contracts, effects) { effects.clear },
+      "incompatible return" => ->(contracts, _effects) { contracts.dig("routes", 0, "dynamic_monitor")["return_type"] = "String" },
+      "routes schema missing" => ->(contracts, _effects) { contracts.delete("schema") },
+      "empty routes" => ->(contracts, _effects) { contracts["routes"].clear },
+      "unmatched RBS end" => ->(_contracts, _effects) {},
+      "unclosed RBS scope" => ->(_contracts, _effects) {}
+    }
+    cases.each do |label, mutation|
+      Dir.mktmpdir("rubyvow-t37-generic-route") do |root|
+        source = generic_routed_package(root)
+        manifest = JSON.parse(File.read(source))
+        contracts_path = File.join(root, manifest.dig("contracts", "path"))
+        effects_path = File.join(root, manifest.dig("effects", "path"))
+        contracts = JSON.parse(File.read(contracts_path))
+        effects = JSON.parse(File.read(effects_path))
+        mutation.call(contracts, effects)
+        if label == "unmatched RBS end"
+          rbs_path = File.join(root, manifest.dig("rbs", "path"))
+          File.write(rbs_path, File.read(rbs_path) + "end\n")
+          manifest.dig("rbs")["sha256"] = Digest::SHA256.file(rbs_path).hexdigest
+        elsif label == "unclosed RBS scope"
+          rbs_path = File.join(root, manifest.dig("rbs", "path"))
+          File.write(rbs_path, File.read(rbs_path).sub(/end\s*\z/, ""))
+          manifest.dig("rbs")["sha256"] = Digest::SHA256.file(rbs_path).hexdigest
+        end
+        File.write(contracts_path, JSON.generate(contracts))
+        File.write(effects_path, JSON.generate(effects))
+        manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contracts_path).hexdigest
+        manifest.dig("effects")["sha256"] = Digest::SHA256.file(effects_path).hexdigest
+        File.write(source, JSON.pretty_generate(manifest))
+        result = RubyVow::SpecPackages.install(source, store: File.join(root, "store"))
+        assert_equal "ERROR", result.fetch("status"), label
+      end
+    end
+  end
+
+  def test_generic_route_rejects_non_gem_artifact_even_with_rehashed_manifest
+    Dir.mktmpdir("rubyvow-t37-generic-artifact-kind") do |root|
+      source = generic_routed_package(root)
+      manifest = JSON.parse(File.read(source))
+      artifact_path = File.join(root, manifest.dig("artifact", "path"))
+      renamed_path = artifact_path.sub(/\.gem\z/, ".bin")
+      FileUtils.mv(artifact_path, renamed_path)
+      manifest.dig("artifact")["path"] = File.basename(renamed_path)
+      manifest.dig("artifact")["sha256"] = Digest::SHA256.file(renamed_path).hexdigest
+      File.write(source, JSON.pretty_generate(manifest))
+      result = RubyVow::SpecPackages.install(source, store: File.join(root, "store"))
+      assert_equal "ERROR", result.fetch("status")
+    end
+  end
+
+  def test_generic_routed_gem_exposes_monitor_without_trust_or_proof
+    Dir.mktmpdir("rubyvow-t37-generic-route-valid") do |root|
+      source = generic_routed_package(root)
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      assert_equal "TESTED", installed.fetch("status")
+      route = RubyVow::SpecPackages.contract_route(store: store, package_id: "example-1.2.3", target: "Example#call")
+      assert_equal "DYNAMIC_MONITOR_ONLY", route.fetch("status")
+      refute route.dig("trusted_contract", "trusted")
+      assert_equal "UNKNOWN", route.dig("individual_proof", "status")
+    end
+  end
+
+  def test_generic_route_requires_unique_rbs_parameter_names_and_supported_types
+    Dir.mktmpdir("rubyvow-t37-generic-param") do |root|
+      source = generic_routed_package(root)
+      manifest = JSON.parse(File.read(source))
+      contracts_path = File.join(root, manifest.dig("contracts", "path"))
+      contracts = JSON.parse(File.read(contracts_path))
+      contracts.dig("routes", 0, "dynamic_monitor")["parameters"] = { "x" => "Integer" }
+      rbs_path = File.join(root, manifest.dig("rbs", "path"))
+      rbs = File.read(rbs_path).sub("def call: () -> Integer", "def call: (x: String, x: Integer) -> Integer")
+      File.write(rbs_path, rbs)
+      File.write(contracts_path, JSON.generate(contracts))
+      manifest.dig("rbs")["sha256"] = Digest::SHA256.file(rbs_path).hexdigest
+      manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contracts_path).hexdigest
+      File.write(source, JSON.pretty_generate(manifest))
+      result = RubyVow::SpecPackages.install(source, store: File.join(root, "store"))
+      assert_equal "ERROR", result.fetch("status")
+    end
+  end
+
   def test_cli_specs_install_list_audit_round_trip
     Dir.mktmpdir("rubyvow-t37-cli") do |root|
       manifest = package(root)
@@ -471,6 +603,27 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     path
   end
 
+  def generic_routed_package(root)
+    source = package(root)
+    manifest = JSON.parse(File.read(source))
+    external_spec = "example@1.2.3"
+    target = "Example#call"
+    rbs_path = File.join(root, manifest.dig("rbs", "path"))
+    contracts_path = File.join(root, manifest.dig("contracts", "path"))
+    effects_path = File.join(root, manifest.dig("effects", "path"))
+    File.write(rbs_path, "# @rubyvow-external-spec #{external_spec}\n# @rubyvow-target #{target}\nclass Example\n  def call: () -> Integer\nend\n")
+    File.write(contracts_path, JSON.generate({ "schema" => 1, "routes" => [{
+      "target" => target, "external_spec" => external_spec, "rbs_signature" => "def call:",
+      "dynamic_monitor" => { "parameters" => {}, "return_type" => "Integer", "requires" => ["true"], "ensures" => ["result >= 0"] }
+    }] }))
+    File.write(effects_path, JSON.generate({ target => { "reads" => [], "writes" => [], "fails" => [] } }))
+    %w[rbs contracts effects].each do |field|
+      manifest.dig(field)["sha256"] = Digest::SHA256.file(File.join(root, manifest.dig(field, "path"))).hexdigest
+    end
+    File.write(source, JSON.pretty_generate(manifest))
+    source
+  end
+
   def real_family_manifest(artifact_dir, family, output_root)
     artifact = File.join(artifact_dir, family.fetch("artifact"))
     raise "real artifact digest changed: #{family.fetch('family')}" unless Digest::SHA256.file(artifact).hexdigest == family.fetch("sha256")
@@ -493,15 +646,16 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
                                     else raise "unknown real dependency family #{family.fetch('family')}"
                                     end
     rbs_namespace = rbs_class.split("::")
+    rbs_signature = target.include?(".") ? "def self.#{method}:" : "def #{method}:"
     rbs_text = "# @rubyvow-external-spec #{external_spec}\n# @rubyvow-target #{target}\n" +
       rbs_namespace.each_with_index.map { |name, index| "#{'  ' * index}#{index == rbs_namespace.length - 1 ? kind : 'module'} #{name}\n" }.join +
-      "#{'  ' * rbs_namespace.length}def #{method}: () -> #{return_type}\n" +
+      "#{'  ' * rbs_namespace.length}#{rbs_signature} () -> #{return_type}\n" +
       rbs_namespace.each_index.to_a.reverse.map { |index| "#{'  ' * index}end\n" }.join
     {
       "rbs" => ["#{family.fetch('name')}.rbs", rbs_text],
       "contracts" => ["contracts.json", JSON.generate({ "schema" => 1, "routes" => [{
         "id" => "#{family.fetch('family')}.contract.v1", "target" => target, "external_spec" => external_spec,
-        "rbs_signature" => "def #{method}:",
+        "rbs_signature" => rbs_signature,
         "dynamic_monitor" => { "parameters" => {}, "return_type" => return_type, "requires" => ["true"], "ensures" => [
           family.fetch("family") == "authorization" ? "result != nil" :
             (family.fetch("family") == "active_record" ? "result != nil" : "result >= 1")

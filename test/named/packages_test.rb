@@ -29,4 +29,40 @@ class NamedPackagesTest < Minitest::Test
       refute report.fetch("trusted")
     end
   end
+
+  def test_manifest_metadata_rejects_malformed_flags_scope_provenance_and_ranges
+    base = {
+      "schema" => 1,
+      "gem" => { "name" => "forged", "version" => "1.0", "version_range" => "= 1.0", "platform" => "ruby" },
+      "dependencies" => [], "verification_scope" => ["metadata integrity"],
+      "provenance" => { "source" => "local test" }
+    }
+    [
+      base.merge("trusted" => "false"),
+      base.merge("approved" => 0),
+      base.merge("verification_scope" => ["  "]),
+      base.merge("verification_scope" => []),
+      base.merge("provenance" => { "source" => " " }),
+      base.merge("provenance" => []),
+      base.merge("gem" => base.fetch("gem").merge("version_range" => "")),
+      base.merge("gem" => base.fetch("gem").merge("version_range" => ">= 1.0,")),
+      base.merge("package_id" => "other-1.0"),
+      base.merge("dependencies" => [{ "name" => "dep", "requirement" => "", "type" => "runtime" }])
+    ].each do |manifest|
+      assert_raises(ArgumentError) { RubyVow::SpecPackages.validate_manifest!(manifest, Dir.pwd) }
+    end
+  end
+
+  def test_stored_manifest_requires_canonical_untrusted_flags_and_identity
+    manifest = {
+      "schema" => 1, "package_id" => "forged-1.0", "trusted" => false,
+      "gem" => { "name" => "forged", "version" => "1.0", "version_range" => "= 1.0", "platform" => "ruby" },
+      "dependencies" => [], "verification_scope" => ["metadata integrity"],
+      "provenance" => { "source" => "local test" }
+    }
+    assert_raises(ArgumentError) { RubyVow::SpecPackages.validate_manifest!(manifest, Dir.pwd, stored: true) }
+    manifest["approved"] = false
+    manifest["package_id"] = "other-1.0"
+    assert_raises(ArgumentError) { RubyVow::SpecPackages.validate_manifest!(manifest, Dir.pwd, stored: true) }
+  end
 end
