@@ -79,13 +79,21 @@ module RubyVow
         return failure('STACK_MODEL_DIALECT', 'Stack model contracts require RubyVow dialect 2.0') unless dialect_level && dialect_level >= Frontend::Source::DIALECT_LEVEL.fetch('2.0')
 
         lines = source.lines.map(&:strip).drop_while { |line| line.empty? || line.start_with?('#') }
+        lines = lines.reverse.drop_while(&:empty?).reverse
         klass = lines.first.to_s[/\Averified class (Stack|LinkedStack)\[T\]\z/, 1]
-        return failure('STACK_MODEL_CLASS', 'expected one complete verified Stack[T] or LinkedStack[T]') unless klass && lines.last == 'end' && lines.count(lines.first) == 1
+        return failure('STACK_MODEL_CLASS', 'expected one complete verified Stack[T] or LinkedStack[T]') unless klass && lines.last == 'end'
+        return failure('STACK_SOURCE_STRUCTURE', 'the supported source contains one class, two methods, and three matching end lines') unless
+          lines.count(lines.first) == 1 &&
+          lines.count { |line| line.match?(/\Averified class\b/) } == 1 &&
+          lines.count { |line| line.match?(/\Averified def\b/) } == 2 && lines.count('end') == 3
         linked = klass == 'LinkedStack'
         model_line = linked ? 'model items -> Seq[T] = reverse(traverse(@head))' : 'model items -> Seq[T] = snapshot(@items)'
         field_line = linked ? '@head: Node[T]?' : '@items: Array[T]'
-        return failure('STACK_MODEL_DECLARATION', "expected #{model_line}") unless lines.count(model_line) == 1
-        return failure('STACK_MODEL_REPRESENTATION', "expected representation field #{field_line}") unless lines.count(field_line) == 1
+        model_declarations = lines.select { |line| line.match?(/\Amodel\b/) }
+        return failure('STACK_MODEL_DECLARATION', "expected only #{model_line}") unless model_declarations == [model_line]
+        representation_fields = lines.select { |line| line.match?(/\A@[a-z_]\w*\s*:/) }
+        return failure('STACK_MODEL_REPRESENTATION', "expected only representation field #{field_line}") unless
+          representation_fields == [field_line]
         return failure('STACK_MODEL_ASSUMPTION', 'unverified generic laws or assumptions are not accepted') if lines.any? { |line| line.match?(/\A(?:assume|axiom|law|constraint)\b/) }
 
         methods, parse_error = parse_methods(lines)
@@ -96,16 +104,20 @@ module RubyVow
         pop_error = validate_pop(methods.fetch('pop'), linked)
         return pop_error if pop_error.is_a?(Hash)
 
-        lean_source = proof_source
+        lean_source = proof_source(linked)
         lean = Lean.new.check(lean_source)
-        return unknown('STACK_LEAN_REPLAY_FAILED', lean[:output], lean_source) unless lean[:valid]
+        return unknown('STACK_LEAN_REPLAY_FAILED', lean[:output], lean_source, linked: linked) unless lean[:valid]
         method_scope = linked ? 'LinkedStack' : 'Stack'
         obligations = %w[push pop].map do |name|
           theorem = name == 'push' ? 'rubyvow_push_model' : 'rubyvow_pop_model'
           { id: "#{method_scope}.#{name}:model_correspondence", claim: name == 'push' ? 'model.items after push is old(model.items).append(value)' : 'pop returns the last model item and removes exactly that item',
             status: 'CONDITIONAL', scope: 'Seq abstract model', backend: 'lean', assurance: 'kernel_checked_abstract_model',
-            basis: nil, axioms: lean[:used_axioms] || [], assumptions: ['source lowering maps the checked Array operation to the abstract Seq operation'],
-            trusted_components: ['Prism', 'RubyVow Stack[T] source grammar', 'Lean kernel'], dependency_ids: [],
+            basis: nil, axioms: lean[:used_axioms] || [], assumptions: [
+              linked ? 'the external Node primitive stores value and next exactly as the checked constructor and field accesses specify' :
+                'the checked Array field uses Ruby Array push/pop semantics and snapshot copies the sequence contents'
+            ],
+            trusted_components: ['Prism', 'RubyVow Stack[T] source grammar',
+              linked ? 'Node primitive semantics' : 'Ruby Array semantics and RubyVow snapshot primitive', 'Lean kernel'], dependency_ids: [],
             evidence: { theorem: theorem, lean_source: lean_source, lean_output: lean[:output], lean_valid: true,
                         used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || [] },
             counterexample: nil, reason_codes: ['STACK_SOURCE_TRANSLATION_TCB'] }
@@ -169,8 +181,23 @@ module RubyVow
         true
       end
 
-      def proof_source
-        <<~LEAN
+      def proof_source(linked)
+        if linked
+          <<~LEAN
+            import Std
+            set_option autoImplicit false
+            def rubyvow_linkedModel {α : Type} (headToTail : List α) : List α := headToTail.reverse
+            def rubyvow_popLast {α : Type} : List α → Option (List α × α)
+              | items => match items.reverse with
+                | [] => none
+                | value :: reversedPrefix => some (reversedPrefix.reverse, value)
+            theorem rubyvow_push_model {α : Type} (head : List α) (value : α) : rubyvow_linkedModel (value :: head) = rubyvow_linkedModel head ++ [value] := by
+              simp [rubyvow_linkedModel]
+            theorem rubyvow_pop_model {α : Type} (head : List α) (value : α) : rubyvow_popLast (rubyvow_linkedModel (value :: head)) = some (rubyvow_linkedModel head, value) := by
+              simp [rubyvow_popLast, rubyvow_linkedModel]
+          LEAN
+        else
+          <<~LEAN
           import Std
           set_option autoImplicit false
           def rubyvow_pushModel {α : Type} (items : List α) (value : α) : List α := items ++ [value]
@@ -181,16 +208,19 @@ module RubyVow
           theorem rubyvow_push_model {α : Type} (items : List α) (value : α) : rubyvow_pushModel items value = items ++ [value] := by rfl
           theorem rubyvow_pop_model {α : Type} (items : List α) (value : α) : rubyvow_popLast (items ++ [value]) = some (items, value) := by
             simp [rubyvow_popLast, List.reverse_append]
-        LEAN
+          LEAN
+        end
       end
 
       def failure(code, message)
         { schema: 3, target: ['Stack'], status: 'ERROR', obligations: [], errors: [{ code: code, message: message }] }
       end
 
-      def unknown(code, message, lean_source = nil)
-        { schema: 3, target: ['Stack'], status: 'UNKNOWN',
-          obligations: [{ id: 'Stack:model_correspondence', claim: 'generic Array representation preserves the Seq model', status: 'UNKNOWN',
+      def unknown(code, message, lean_source = nil, linked: false)
+        scope = linked ? 'LinkedStack' : 'Stack'
+        representation = linked ? 'linked-node representation' : 'generic Array representation'
+        { schema: 3, target: [scope], status: 'UNKNOWN',
+          obligations: [{ id: "#{scope}:model_correspondence", claim: "#{representation} preserves the Seq model", status: 'UNKNOWN',
                          scope: 'Seq abstract model', backend: 'lean', assurance: 'unknown', assumptions: [],
                          evidence: lean_source && { lean_source: lean_source }, counterexample: nil, reason_codes: [code] }],
           errors: [{ code: code, message: message }] }

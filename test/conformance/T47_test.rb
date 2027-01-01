@@ -58,6 +58,11 @@ class T47StackSequenceModelTest < Minitest::Test
     linked = @checker.check(linked_stack_source)
     assert_equal 'CONDITIONAL', linked[:status], linked.inspect
     assert_equal %w[LinkedStack.push:model_correspondence LinkedStack.pop:model_correspondence], linked[:obligations].map { |item| item[:id] }
+    assert linked[:obligations].all? { |item| item.dig(:evidence, :lean_valid) }
+    assert_includes linked.dig(:obligations, 0, :evidence, :lean_source), 'rubyvow_linkedModel'
+    assert_includes linked.dig(:obligations, 0, :assumptions),
+      'the external Node primitive stores value and next exactly as the checked constructor and field accesses specify'
+    assert_includes linked.dig(:obligations, 0, :trusted_components), 'Node primitive semantics'
 
     stack = RubyVow::Verification::StackModel::LinkedRuntimeStack.new
     assert_nil stack.push('first')
@@ -72,6 +77,34 @@ class T47StackSequenceModelTest < Minitest::Test
     rejected = @checker.check(mutated)
     assert_equal 'ERROR', rejected[:status]
     assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'STACK_REPRESENTATION_MISMATCH'
+  end
+
+  def test_unmatched_end_and_nested_class_are_not_accepted_by_the_source_grammar
+    unmatched = stack_source.sub("  end\nend\n", "  end\nend\nend\n")
+    result = @checker.check(unmatched)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_SOURCE_STRUCTURE'
+
+    nested = stack_source.sub("  verified def push", "  verified class Stack[T]\n    verified def push")
+    result = @checker.check(nested)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_SOURCE_STRUCTURE'
+  end
+
+  def test_surplus_models_and_mixed_representations_are_rejected_but_trailing_blanks_are_valid
+    result = @checker.check(stack_source + "\n\n")
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+
+    extra_model = stack_source.sub("model items -> Seq[T] = snapshot(@items)",
+      "model items -> Seq[T] = snapshot(@items)\n  model items -> Seq[T] = reverse(snapshot(@items))")
+    result = @checker.check(extra_model)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_MODEL_DECLARATION'
+
+    mixed_fields = linked_stack_source.sub("@head: Node[T]?", "@head: Node[T]?\n  @items: Array[T]")
+    result = @checker.check(mixed_fields)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_MODEL_REPRESENTATION'
   end
 
   private
