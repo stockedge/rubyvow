@@ -53,7 +53,8 @@ module RubyVow
               Array(parsed.errors) + Array(parsed_sidecar.errors))
           end
           analyzed = if extension == ".rbv"
-                       erased, analyzed_line_map, = Build.erase(path, bytes, File.basename(path).sub(/\.rbv\z/, ".rb"))
+                       erased, analyzed_line_map, = Build.erase(path, bytes, File.basename(path).sub(/\.rbv\z/, ".rb"),
+                         rewrite_unchecked: false)
                        erased
                      else
                        source
@@ -113,6 +114,7 @@ module RubyVow
           raise ArgumentError, "source yield bound is malformed"
         end
         { source: analyzed, target: target, typed_method: typed_method,
+          rubyvow_unchecked_source: extension == ".rbv" ? analyzed : nil,
           yield_bound: yield_bound, yield_contract: selected.one? ? selected.first : nil,
           analyzed_definition_line: analyzed_definition_line,
           declared_effects: row,

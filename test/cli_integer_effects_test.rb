@@ -90,7 +90,9 @@ class CLIIntegerEffectsTest < Minitest::Test
       erased = RubyVow::Build.erase(path, File.binread(path), "missing-map.rb").first
 
       original_erase = RubyVow::Build.method(:erase)
-      RubyVow::Build.define_singleton_method(:erase) { |_source_path, _bytes, _output_path| [erased, [], []] }
+      RubyVow::Build.define_singleton_method(:erase) do |_source_path, _bytes, _output_path, **_options|
+        [erased, [], []]
+      end
       begin
         input = RubyVow::Analysis::EffectInputs.resolve(path, File.binread(path))
         assert_nil input.fetch(:typed_method)

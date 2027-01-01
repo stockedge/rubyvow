@@ -56,6 +56,26 @@ class SourceEffectSoundnessTest < Minitest::Test
     assert_equal "ambiguous method definition", result.dig("unresolved_calls", 0, "reason")
   end
 
+  def test_rubyvow_unchecked_block_is_unknown_even_with_an_external_contract
+    source = "class Worker; def run; unchecked do; External.write; 1; end; end; end"
+    empty = { needs: [], reads: [], writes: [], fails: [] }
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Worker#run", declared_effects: {},
+      external_effects: { "unchecked" => empty, "External.write" => empty }, rubyvow_unchecked: true
+    )
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_equal "unchecked block result and effects are unknown", result.dig("unresolved_calls", 0, "reason")
+  end
+
+  def test_ordinary_ruby_unchecked_call_can_use_its_explicit_contract
+    source = "class Worker; def run; unchecked do; 1; end; end; end"
+    empty = { needs: [], reads: [], writes: [], fails: [] }
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Worker#run", declared_effects: {}, external_effects: { "unchecked" => empty }
+    )
+    assert_equal "TESTED", result.fetch("status")
+  end
+
   def test_duplicate_contract_ids_are_rejected_even_if_one_record_is_revoked
     source = "class Worker; def run; Ledger.write; end; end"
     empty = { needs: [], reads: [], writes: [], fails: [] }

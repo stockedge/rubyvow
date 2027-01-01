@@ -5,7 +5,8 @@ require 'digest'
 module RubyVow
   module Analysis
     # Restricted interpreter for T33 trace comparison. It records observable
-    # calls, yields, scalar writes, return values, and declared exception exits.
+    # calls, yields, scalar writes, explicit DB delta observations, return
+    # values, and declared exception exits.
     # Source is parsed with Prism and never evaluated by Ruby.
     module EffectfulEquivalence
       Return = Class.new(StandardError) do
@@ -88,6 +89,9 @@ module RubyVow
       end
 
       def symbolic_compare(left, right, target_a, target_b, replay_inputs, source_digests)
+        # The symbolic trace model has no concrete database delta payload.
+        # Preserve supplied DB observations in the concrete replay evidence.
+        return nil if db_observations_supplied?(replay_inputs)
         # Finite response alternatives define a possible-history relation. Keep
         # the common response choices explicit instead of collapsing them into
         # a single path proof or replay witness.
@@ -171,6 +175,19 @@ module RubyVow
           responses = input[:responses] || input['responses'] || {}
           responses.is_a?(Hash) && responses.values.any? do |response|
             response.is_a?(Hash) && (response.key?('one_of') || response.key?(:one_of))
+          end
+        end
+      end
+
+      def db_observations_supplied?(inputs)
+        inputs.any? do |input|
+          responses = input[:responses] || input['responses'] || {}
+          responses.is_a?(Hash) && responses.values.any? do |response|
+            alternatives = response.is_a?(Hash) ? (response['one_of'] || response[:one_of]) : nil
+            choices = alternatives.is_a?(Array) ? alternatives : [response]
+            choices.any? do |choice|
+              choice.is_a?(Hash) && (choice.key?('db_changes') || choice.key?(:db_changes))
+            end
           end
         end
       end
@@ -613,9 +630,19 @@ module RubyVow
         response = responses.fetch(response_key) { responses.fetch(response_key.to_sym) { ExternalRef.new("unobserved:#{response_key}") } }
         if response.is_a?(Hash)
           response = response.transform_keys(&:to_s)
-          if response.keys == ['exception'] && response['exception'].is_a?(String)
+          # DB changes are supplied observations associated with this exact
+          # external call. The interpreter does not infer database behavior
+          # from a method name or assume an unobserved call is read-only.
+          if response.key?('db_changes')
+            changes = response['db_changes']
+            unless changes.is_a?(Array)
+              raise MissingObservation, 'external db_changes response must be an array'
+            end
+            events << ['db_changes', label, name, changes]
+          end
+          if response.keys.all? { |key| %w[exception db_changes].include?(key) } && response.key?('exception') && response['exception'].is_a?(String)
             raise Raised, response['exception']
-          elsif response.keys == ['value']
+          elsif response.keys.all? { |key| %w[value db_changes].include?(key) } && response.key?('value')
             response = response['value']
           else
             raise MissingObservation, 'external response must select one value or exception'

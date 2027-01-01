@@ -49,6 +49,12 @@ class RubyVowCoreTest < Minitest::Test
     assert_equal 'UNKNOWN', result[:status]
   end
 
+  def test_unchecked_nested_blocks_remain_unknown_in_core
+    result = check(fixture(body: "unchecked do\n  while false do\n    2\n  end\n  [1].each do |value|\n    value\n  end\n  1\nend"))
+    assert_equal 'UNKNOWN', result[:status]
+    refute result[:obligations].any? { |obligation| obligation[:status] == 'PROVED' }
+  end
+
   def test_comment_annotation_normalizes_to_same_frontend_method
     rb = <<~RUBY
       class AccountMath

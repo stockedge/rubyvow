@@ -866,23 +866,16 @@ module RubyVow
             next
           end
           text = lines[i].strip
-          if text == 'end'
-            if body_control_depth.positive?
-              body.last[:text] << "\nend"
-              body_control_depth -= 1
-            else
-              break
-            end
-          elsif body_control_depth.positive?
-            body_control_depth += 1 if text.match?(/\Aif\b/)
+          line_delta = ruby_block_delta(text)
+          if body_control_depth.positive?
+            body_control_depth += line_delta
             body.last[:text] << "\n#{text}"
-          elsif text.match?(/\Aif\b/)
+          elsif text == 'end'
+            break
+          elsif line_delta.positive?
             raw_body_line = lines[i]
             body << { text: text, line: i + 1, column: raw_body_line.bytesize - raw_body_line.lstrip.bytesize }
-            # A complete one-line conditional has its own `end`; let the next
-            # `end` close the method. Prism decides Ruby syntax here so keyword
-            # precedence and strings/comments are not approximated by a regex.
-            body_control_depth = Prism.parse(text).success? ? 0 : 1
+            body_control_depth = line_delta
           elsif body.empty? && self.class.effect_row_directive?(text)
             c = parse_effect_clause(text, i + 1, effect_errors = [])
             return [nil, i, effect_errors.first] if effect_errors.any?
@@ -925,7 +918,7 @@ module RubyVow
         if body.length != 1
           complete_body = body.map { |part| part[:text] }.join("\n")
           complete_parse = Prism.parse(complete_body)
-          if clauses.any? { |clause| clause[:kind] == 'yields' } || yield_body_valid?(complete_body)
+          if clauses.any? { |clause| clause[:kind] == 'yields' } || yield_body_valid?(complete_body) || unchecked_body_valid?(complete_body)
             target = [klass, singleton ? '.' : '#', name].compact.join
             return [{ mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
                       params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership),
@@ -947,7 +940,7 @@ module RubyVow
         # Prism parses the Ruby body independently. Contract expressions are parsed by
         # the restricted RubyVow expression parser, never evaluated as Ruby.
         parsed = Prism.parse(body.first[:text])
-        if !parsed.success? && !yield_body_valid?(body.first[:text])
+        if !parsed.success? && !yield_body_valid?(body.first[:text]) && !unchecked_body_valid?(body.first[:text])
           syntax_error = parsed.errors.first
           return [nil, i, err('RUBY_SYNTAX', syntax_error.message, body.first[:line] - 1,
                               body.first.fetch(:column, 0) + syntax_error.location.start_offset)]
@@ -959,6 +952,14 @@ module RubyVow
             body_line: body.first[:line], header_line: start + 1, header_end_line: header_end + 1,
             header_location: header_location, parameter_locations: parameter_locations }, i, nil
         ]
+      end
+
+      def ruby_block_delta(text)
+        tokens = Prism.lex(text).value.map(&:first)
+        openers = %i[KEYWORD_IF KEYWORD_UNLESS KEYWORD_CASE KEYWORD_BEGIN KEYWORD_WHILE KEYWORD_UNTIL KEYWORD_FOR KEYWORD_DO KEYWORD_DEF KEYWORD_CLASS KEYWORD_MODULE]
+        tokens.count { |token| openers.include?(token.type) } - tokens.count { |token| token.type == :KEYWORD_END }
+      rescue StandardError
+        0
       end
 
       def err(code, message, line_index, column)
@@ -974,6 +975,21 @@ module RubyVow
       def yield_body_valid?(body)
         parsed = Prism.parse("def __rubyvow_yield_probe__\n#{body}\nend")
         parsed.success? && prism_tree_contains_yield?(parsed.value)
+      end
+
+      def unchecked_body_valid?(body)
+        parsed = Prism.parse("def __rubyvow_unchecked_probe__\n#{body}\nend")
+        return false unless parsed.success?
+        found = false
+        walk = lambda do |node|
+          return if found || !node.respond_to?(:child_nodes)
+          found = true if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :unchecked && node.block
+          node.child_nodes.compact.each { |child| walk.call(child) }
+        end
+        walk.call(parsed.value)
+        found
+      rescue StandardError
+        false
       end
 
       EFFECT_NAME = /\A[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\z/

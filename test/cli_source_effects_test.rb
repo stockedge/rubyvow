@@ -81,6 +81,55 @@ class CLISourceEffectsTest < Minitest::Test
     end
   end
 
+  def test_rbv_unchecked_result_and_effects_make_effects_cli_unknown
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "unchecked.rbv")
+      File.write(path, <<~'RUBY')
+        # rubyvow: 2.0
+        class UncheckedCLI
+          verified def self.call() -> Integer
+            writes none
+            ensures result == 1
+            unchecked do
+              External.write
+              1
+            end
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code
+      assert_equal "UNKNOWN", report.fetch("status")
+      assert report.fetch("unresolved_calls").any? { |call| call["reason"] == "unchecked block result and effects are unknown" }
+    end
+  end
+
+  def test_rbv_unchecked_effect_propagates_through_an_internal_caller
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "unchecked_caller.rbv")
+      File.write(path, <<~'RUBY')
+        # rubyvow: 2.0
+        class UncheckedCaller
+          verified def self.call() -> Integer
+            writes none
+            ensures result == 1
+            inner
+          end
+          def self.inner
+            unchecked do
+              External.write
+              1
+            end
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code
+      assert_equal "UNKNOWN", report.fetch("status")
+      assert report.fetch("unresolved_calls").any? { |call| call["reason"] == "unchecked block result and effects are unknown" }
+    end
+  end
+
   def test_rbv_and_rbvs_yield_rows_reach_the_effects_report
     Dir.mktmpdir do |dir|
       rbv = File.join(dir, "iterator.rbv")

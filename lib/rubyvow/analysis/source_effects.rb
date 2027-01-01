@@ -2,6 +2,7 @@
 
 require "digest"
 require "prism"
+require "set"
 
 module RubyVow
   module Analysis
@@ -14,7 +15,8 @@ module RubyVow
       DYNAMIC_DISPATCH = %i[send public_send __send__ method_missing eval instance_eval class_eval define_method define_singleton_method].freeze
       module_function
 
-      def analyze(source, target:, declared_effects:, external_effects: {}, typed_method: nil, analyzed_definition_line: nil)
+      def analyze(source, target:, declared_effects:, external_effects: {}, typed_method: nil, analyzed_definition_line: nil,
+                  rubyvow_unchecked: false, rubyvow_unchecked_source: nil)
         unless source.is_a?(String)
           return unknown("SOURCE_TYPE", "source must be a String")
         end
@@ -23,6 +25,14 @@ module RubyVow
           return unknown("RUBY_PARSE", "source does not parse with Prism", Digest::SHA256.hexdigest(source))
         end
         methods = collect_methods(parsed.value, source)
+        unchecked_targets = if rubyvow_unchecked_source.is_a?(String)
+                              original = Prism.parse(rubyvow_unchecked_source)
+                              original.success? ? collect_methods(original.value, rubyvow_unchecked_source).values
+                                .select { |method| method[:calls].any? { |call| call[:unchecked_block] } }
+                                .map { |method| method[:target] }.to_set : []
+                            else
+                              Set.new
+                            end
         builtin_shadowed = builtin_effect_shadowed?(parsed.value)
         uncertain_superclass = explicit_superclass_present?(parsed.value)
         root = methods[target.to_s]
@@ -43,6 +53,11 @@ module RubyVow
         walk = lambda do |method, chain|
           return if visited[method[:target]]
           visited[method[:target]] = true
+          if unchecked_targets.include?(method[:target]) || (rubyvow_unchecked && method.equal?(root))
+            actual["unknown"] = true
+            unresolved_calls << { "call" => "unchecked", "chain" => chain + ["unchecked"],
+                                  "reason" => "unchecked block result and effects are unknown" }
+          end
           method[:calls].each do |call|
             label = call[:label]
             next if method.equal?(root) && typed_ops && typed_integer_call?(call, typed_ops)
@@ -217,7 +232,8 @@ module RubyVow
           receiver = node.receiver
           receiver_text = receiver&.slice
           label = receiver_text ? "#{receiver_text}.#{node.name}" : node.name.to_s
-          calls << { name: node.name, receiver: receiver, label: label, node: node }
+          calls << { name: node.name, receiver: receiver, label: label, node: node,
+                     unchecked_block: node.name == :unchecked && receiver.nil? && !node.block.nil? }
         end
         case node
         when Prism::SuperNode

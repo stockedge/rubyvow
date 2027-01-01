@@ -81,6 +81,77 @@ class RubyVowBuildEffectRowsTest < Minitest::Test
     end
   end
 
+  def test_build_preserves_unchecked_block_ruby_behavior
+    Dir.mktmpdir("rubyvow-build-unchecked") do |root|
+      input = File.join(root, "unchecked.rbv")
+      output = File.join(root, "out")
+      File.write(input, <<~'RBV')
+        # rubyvow: 2.0
+        class UncheckedBuild
+          verified def self.call() -> Integer
+            ensures result == 1
+            unchecked do
+              1
+            end
+          end
+        end
+      RBV
+      RubyVow::Build.build(inputs: [input], output: output)
+      generated = File.read(File.join(output, "unchecked.rb"))
+      assert_includes generated, "nil.then do"
+      refute_includes generated, "RubyVowUnchecked_"
+      assert_equal 1, load(File.join(output, "unchecked.rb")) && UncheckedBuild.call
+    end
+  end
+
+  def test_build_executes_single_line_unchecked_do_without_a_user_helper
+    Dir.mktmpdir("rubyvow-build-unchecked-inline") do |root|
+      input = File.join(root, "inline.rbv")
+      output = File.join(root, "out")
+      File.write(input, <<~'RBV')
+        # rubyvow: 2.0
+        class UncheckedInline
+          def self.call; unchecked do; 7; end; end
+          def self.break_value; unchecked do; break 9; end; 0; end
+          def self.return_value; unchecked do; return 5; end; 0; end
+          def self.implicit_it; unchecked do; it; end; end
+        end
+      RBV
+      RubyVow::Build.build(inputs: [input], output: output)
+      load(File.join(output, "inline.rb"))
+      assert_equal 7, UncheckedInline.call
+      assert_equal 0, UncheckedInline.break_value
+      assert_equal 5, UncheckedInline.return_value
+      assert_nil UncheckedInline.implicit_it
+    end
+  end
+
+  def test_build_preserves_ordinary_ruby_and_explicit_receiver_calls
+    Dir.mktmpdir("rubyvow-build-unchecked-ordinary") do |root|
+      ruby_path = File.join(root, "ordinary.rb")
+      rbv_path = File.join(root, "qualified.rbv")
+      ruby_output = File.join(root, "ruby-out")
+      rbv_output = File.join(root, "rbv-out")
+      File.write(ruby_path, "class Plain; def self.call; unchecked do; 1; end; end; end\n")
+      File.write(rbv_path, <<~'RBV')
+        # rubyvow: 2.0
+        class Qualified
+          def self.call(receiver)
+            receiver.unchecked do
+              1
+            end
+          end
+        end
+      RBV
+      RubyVow::Build.build(inputs: [ruby_path], output: ruby_output)
+      RubyVow::Build.build(inputs: [rbv_path], output: rbv_output)
+      assert_equal File.read(ruby_path), File.read(File.join(ruby_output, "ordinary.rb"))
+      qualified = File.read(File.join(rbv_output, "qualified.rb"))
+      assert_includes qualified, "receiver.unchecked do"
+      refute_includes qualified, "nil.then"
+    end
+  end
+
   def test_build_rejects_malformed_effect_rows_before_creating_output
     ["reads", "writes none, users", "fails users,", "needs Database + Clock"].each do |row|
       Dir.mktmpdir("rubyvow-build-malformed-effect") do |root|

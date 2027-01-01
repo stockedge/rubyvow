@@ -222,7 +222,8 @@ module RubyVow
           input = RubyVow::Analysis::EffectInputs.resolve(path, source_bytes, manifest_path: opts[:effect_manifest])
           report = RubyVow::Analysis::SourceEffects.analyze(input.fetch(:source), target: input.fetch(:target),
             declared_effects: input.fetch(:declared_effects), external_effects: input.fetch(:external_effects),
-            typed_method: input.fetch(:typed_method), analyzed_definition_line: input.fetch(:analyzed_definition_line))
+            typed_method: input.fetch(:typed_method), analyzed_definition_line: input.fetch(:analyzed_definition_line),
+            rubyvow_unchecked_source: input.fetch(:rubyvow_unchecked_source))
           if input[:yield_bound]
             yield_report = RubyVow::Analysis::YieldCounts.analyze(input.fetch(:source), target: input.fetch(:target),
               bound: input.fetch(:yield_bound), contract: input.fetch(:yield_contract))

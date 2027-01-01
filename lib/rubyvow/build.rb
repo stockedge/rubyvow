@@ -73,7 +73,7 @@ module RubyVow
         digest: Digest::SHA256.hexdigest(bytes), relative_output: relative }
     end
 
-    def erase(path, bytes, output_path)
+    def erase(path, bytes, output_path, rewrite_unchecked: true)
       extension = File.extname(path)
       return [bytes, identity_line_map(bytes), location_diagnostic(bytes)] if extension == ".rb"
       source = bytes.dup.force_encoding(Encoding::UTF_8)
@@ -190,6 +190,7 @@ module RubyVow
         line_map << { "generated_line" => output_lines.length, "source_line" => number }
       end
       output = output_lines.join
+      output = rewrite_unchecked_blocks(output) if rewrite_unchecked
       parsed_output = Prism.parse(output)
       unless parsed_output.success?
         first = parsed_output.errors.first
@@ -200,6 +201,32 @@ module RubyVow
       end
       diagnostics.concat(location_diagnostic(output))
       [output, line_map, diagnostics]
+    end
+
+    # `unchecked do` is a dialect marker. `nil.then` yields exactly one nil,
+    # matching a zero-argument yield-through helper while keeping `break`,
+    # `return`, and implicit `it` behavior in the original block.
+    def rewrite_unchecked_blocks(output)
+      parsed = Prism.parse(output)
+      replacements = []
+      walk = lambda do |node|
+        return unless node.respond_to?(:child_nodes)
+        if node.is_a?(Prism::CallNode) && node.name == :unchecked && node.receiver.nil? && node.block
+          if node.arguments && !node.arguments.arguments.empty?
+            raise ArgumentError, "unchecked block does not accept arguments"
+          end
+          replacements << node.message_loc
+        end
+        node.child_nodes.compact.each { |child| walk.call(child) }
+      end
+      walk.call(parsed.value)
+      return output if replacements.empty?
+
+      rewritten = output.b
+      replacements.sort_by { |location| -location.start_offset }.each do |location|
+        rewritten[location.start_offset...location.end_offset] = "nil.then".b
+      end
+      rewritten.force_encoding(output.encoding)
     end
 
     # `implement` is executable Ruby syntax after erasure, so a syntax check

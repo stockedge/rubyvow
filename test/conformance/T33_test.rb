@@ -153,7 +153,6 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     refute_includes lean_source, 'trace_structural : True'
     assert_equal 'complete deterministic path partitions; source-derived observation lists proved equal for every input',
                  result.dig(:obligations, 0, :evidence, :history_relation)
-
     result = compare(left, right, inputs: [])
     assert_equal 'CONDITIONAL', result[:status], result.inspect
     assert_equal 2, result.dig(:obligations, 0, :evidence, :path_pairs)
@@ -167,6 +166,50 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     write_left = "class Rule\n def self.left(x)\n @balance = x\n x\n end\nend"
     write_right = "class Rule\n def self.right(x)\n @balance = x + 1\n x\n end\nend"
     assert_equal 'REFUTED', compare(write_left, write_right, inputs: [{ 'x' => 1 }])[:status]
+  end
+
+  def test_explicit_database_deltas_are_compared_with_shared_call_responses
+    left = "class Rule\n def self.left(x)\n store.save(x)\n x\n end\nend"
+    right = "class Rule\n def self.right(x)\n store.delete(x)\n x\n end\nend"
+    shared_call = { 'value' => nil, 'db_changes' => [{ 'table' => 'items', 'key' => 1, 'after' => 'saved' }] }
+    deleted_call = { 'value' => nil, 'db_changes' => [{ 'table' => 'items', 'key' => 1, 'before' => 'saved', 'after' => nil }] }
+    same_source = "class Rule\n def self.right(x)\n store.save(x)\n x\n end\nend"
+    same_delta = compare(left, same_source, inputs: [{ 'x' => 1, 'responses' => { 'store.save' => shared_call } }])
+    assert_equal 'TESTED', same_delta[:status], same_delta.inspect
+    same_observed = same_delta.dig(:obligations, 0, :evidence, :observed).first
+    assert_includes same_observed[:left][:events], ['db_changes', 'store', 'save', shared_call['db_changes']]
+
+    different = compare(left, right, inputs: [{ 'x' => 1, 'responses' => {
+      'store.save' => shared_call, 'store.delete' => deleted_call
+    } }])
+    assert_equal 'REFUTED', different[:status], different.inspect
+    observed = different.dig(:obligations, 0, :counterexample)
+    assert_equal [1, 1], [observed.dig(:left, :result, :value), observed.dig(:right, :result, :value)]
+    assert_includes observed.dig(:left, :events), ['db_changes', 'store', 'save', shared_call['db_changes']]
+    assert_includes observed.dig(:right, :events), ['db_changes', 'store', 'delete', deleted_call['db_changes']]
+
+    changed_source = "class Rule\n def self.right(x)\n store.save(x + 1)\n x\n end\nend"
+    mismatch = compare(left, changed_source, inputs: [{ 'x' => 1, 'responses' => { 'store.save' => shared_call } }])
+    assert_equal 'REFUTED', mismatch[:status], mismatch.inspect
+    assert_equal ['call', 'store', 'save', [1]], mismatch.dig(:obligations, 0, :counterexample, :left, :events, 0)
+    assert_includes mismatch.dig(:obligations, 0, :counterexample, :left, :events),
+                    ['db_changes', 'store', 'save', shared_call['db_changes']]
+
+    malformed = compare(left, right, inputs: [{ 'x' => 1, 'responses' => {
+      'store.save' => { 'value' => nil, 'db_changes' => 'not-an-array' }
+    } }])
+    assert_equal 'UNKNOWN', malformed[:status], malformed.inspect
+    assert_includes malformed[:reason_codes], 'MISSING_EXTERNAL_OBSERVATION'
+
+    exception_source = "class Rule\n def self.left(x)\n store.save(x)\n end\nend"
+    exception_right = "class Rule\n def self.right(x)\n store.save(x)\n end\nend"
+    exception_with_delta = compare(exception_source, exception_right, inputs: [{ 'x' => 1, 'responses' => {
+      'store.save' => { 'exception' => 'IOError', 'db_changes' => [{ 'table' => 'items', 'key' => 1, 'after' => 'written' }] }
+    } }])
+    assert_equal 'TESTED', exception_with_delta[:status], exception_with_delta.inspect
+    exception_observed = exception_with_delta.dig(:obligations, 0, :evidence, :observed).first[:left]
+    assert_equal 'IOError', exception_observed.dig(:result, :exception)
+    assert_includes exception_observed[:events], ['db_changes', 'store', 'save', [{ 'table' => 'items', 'key' => 1, 'after' => 'written' }]]
   end
 
   def test_block_exception_and_nonlocal_return_are_separate_observable_exits
