@@ -49,8 +49,12 @@ class AcceptanceSummaryTest < Minitest::Test
   end
 
   def test_cli_manifest_binds_new_direct_source_dependencies
-    %w[initializer.rb build.rb frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb].each do |path|
+    %w[initializer.rb build.rb frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb analysis/contract_synthesis.rb analysis/contract_repair.rb].each do |path|
       assert_includes RubyVow::Acceptance::CLI_SHARED_SOURCES, path
+    end
+    assert_includes RubyVow::Acceptance::CLI_TESTS, "test/cli_contract_synthesis_test.rb"
+    %w[test/analysis/contract_synthesis_test.rb test/analysis/contract_repair_test.rb].each do |path|
+      assert_includes RubyVow::Acceptance::CORE_TESTS, path
     end
   end
 
@@ -415,6 +419,7 @@ class AcceptanceSummaryTest < Minitest::Test
       test/effect_row_cli_test.rb
       test/init_cli_test.rb
       test/plan_validation_test.rb
+      test/cli_contract_synthesis_test.rb
     ], RubyVow::Acceptance::CLI_TESTS
     assert_equal %w[
       test/core_test.rb
@@ -422,6 +427,8 @@ class AcceptanceSummaryTest < Minitest::Test
       test/conformance/T02_build_duplicates_test.rb
       test/build_effect_rows_test.rb
       test/analysis/types_test.rb
+      test/analysis/contract_synthesis_test.rb
+      test/analysis/contract_repair_test.rb
       test/frontend_lexical_preservation_test.rb
       test/frontend_effect_rows_test.rb
       test/analysis/source_effect_soundness_test.rb

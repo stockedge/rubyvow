@@ -51,6 +51,7 @@ module RubyVow
       test/effect_row_cli_test.rb
       test/init_cli_test.rb
       test/plan_validation_test.rb
+      test/cli_contract_synthesis_test.rb
     ].freeze
     CORE_TESTS = %w[
       test/core_test.rb
@@ -58,6 +59,8 @@ module RubyVow
       test/conformance/T02_build_duplicates_test.rb
       test/build_effect_rows_test.rb
       test/analysis/types_test.rb
+      test/analysis/contract_synthesis_test.rb
+      test/analysis/contract_repair_test.rb
       test/frontend_lexical_preservation_test.rb
       test/frontend_effect_rows_test.rb
       test/analysis/source_effect_soundness_test.rb
@@ -70,6 +73,7 @@ module RubyVow
     CLI_SHARED_SOURCES = %w[
       cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb initializer.rb build.rb
       frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb
+      analysis/contract_synthesis.rb analysis/contract_repair.rb
     ].freeze
     NAMED_SUITE_ADDITIONAL_TESTS = {
       "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb test/runtime/ractor_ownership_test.rb],

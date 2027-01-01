@@ -41,7 +41,28 @@ bin/replay-evidence --input artifacts/final.json --clean
 
 `full-spec` selects the internal work plan. Local gem builds are for validation only.
 
-`pbt`, `counterexample`, `model-check`, `synthesize`, `repair`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED`; finite model results are `BOUNDED`; neither can satisfy `verify`. Candidate synthesis and repair never approve or edit source; repair requires a complete Boolean table and returns a finite replay proposal marked `NOT_PROVED`. `build --verified` remains a separate protected T48 gate.
+`pbt`, `counterexample`, `model-check`, `synthesize`, `repair`, and `prove-equivalent` are command-line entry points. Their JSON inputs and status limits are documented in [CLI property commands](docs/cli-property-commands.md). Sampled PBT results are `TESTED` and finite model results are `BOUNDED`. Neither can satisfy `verify`. Candidate synthesis and repair do not approve or edit source. `build --verified` remains a separate protected T48 gate.
+
+RV24 contract candidates can also be generated from an `.rbv` file with `bin/rubyvow synthesize FILE.rbv --target Class.method`. To propose a repair from saved counterexamples, run `bin/rubyvow verify --repair FILE.rbv --target Class.method --counterexamples FILE.json`. `--max-candidates N` sets the search budget. `--pins FILE.json` is available for repair and binds named inputs by SHA-256. These commands do not overwrite source or approve a candidate. An unapproved candidate result exits 3, a proven counterexample exits 1, malformed input exits 2, and an internal failure exits 4. The earlier JSON-manifest forms of `synthesize` and `repair` remain available.
+
+Counterexamples are a JSON array of string-keyed input objects. Pins are a JSON object whose keys identify inputs and whose values contain a path and digest:
+
+```json
+[
+  { "balance": 100, "amount": 30 }
+]
+```
+
+```json
+{
+  "source": {
+    "path": "examples/verified_withdraw.rbv",
+    "sha256": "<64 lowercase hexadecimal characters>"
+  }
+}
+```
+
+For example, `bin/rubyvow verify --repair examples/verified_withdraw.rbv --target AccountMath.withdraw --counterexamples work/counterexamples.json --pins work/pins.json --format json` can return `PROPOSED_REPAIR` with exit code 3. That report contains an isolated diff and `approved: false`. A human must review and apply any change. `--pins` is rejected by `synthesize`.
 
 `resources FILE.rbv --manifest ALLOW.json` analyzes a single flat RubyVow 2.0 verified method for a bounded linear-resource subset. The JSON object must list `allowed_operations`, such as `{"allowed_operations":["Handles.close","Handles.write"]}`. Only static constant-receiver calls named by that list are executable; branch/loop/block/ensure syntax, dynamic calls, and unsupported returns report `UNKNOWN`. The command returns `TESTED` for the finite structural path it lowered; it does not establish general Ruby ownership semantics.
 

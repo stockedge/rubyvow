@@ -17,6 +17,8 @@ require_relative "consumers"
 require_relative "spec_packages"
 require_relative "analysis/property_cli"
 require_relative "analysis/offline_synthesis"
+require_relative "analysis/contract_synthesis"
+require_relative "analysis/contract_repair"
 require_relative "build"
 
 module RubyVow
@@ -32,6 +34,64 @@ module RubyVow
     end
     COMMANDS = %w[init build check effects resources verify prove infer spec-diff equiv prove-equivalent assumptions report proof-report lsp specs pbt model-check counterexample synthesize repair].freeze
 
+    def self.contract_synthesis_command(command, args, opts)
+      repair = command == "verify"
+      input_path = args.shift
+      unless args.empty? || (repair && args.length == 1 && args.first == "--repair")
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "unexpected positional arguments" }] }, 2, opts[:format])
+      end
+      if !repair && opts[:contract_repair]
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "--repair is only valid with verify" }] }, 2, opts[:format])
+      end
+      if (!repair && (opts[:counterexamples] || opts[:pins])) || opts[:verified] || opts[:evidence] || opts[:output] ||
+          opts[:backend] || opts[:manifest] || opts[:effect_manifest] || opts[:before] || opts[:seed] || opts[:runs]
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "unsupported option for contract synthesis or repair" }] }, 2, opts[:format])
+      end
+      unless input_path && File.file?(input_path) && input_path.downcase.end_with?(".rbv") && opts[:target] && !opts[:target].empty?
+        message = repair ? "verify --repair requires an existing .rbv source and --target" : "synthesize requires an existing .rbv source and --target"
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CONTRACT_SYNTHESIS_INPUT", message: message }] }, 2, opts[:format])
+      end
+      if opts[:max_candidates] && opts[:max_candidates] <= 0
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "MAX_CANDIDATES_INVALID", message: "--max-candidates must be positive" }] }, 2, opts[:format])
+      end
+      begin
+        max_candidates = opts[:max_candidates] || 10_000
+        if repair
+          unless opts[:counterexamples] && File.file?(opts[:counterexamples])
+            raise ArgumentError, "verify --repair requires --counterexamples FILE.json"
+          end
+          counterexamples = JSON.parse(File.read(opts[:counterexamples]), allow_duplicate_key: false)
+          raise ArgumentError, "counterexamples must be an array" unless counterexamples.is_a?(Array)
+          pins = {}
+          if opts[:pins]
+            raise ArgumentError, "--pins must name an existing JSON file" unless File.file?(opts[:pins])
+            pins = JSON.parse(File.read(opts[:pins]), allow_duplicate_key: false)
+            raise ArgumentError, "pins must be a JSON object" unless pins.is_a?(Hash)
+          end
+          result = RubyVow::Analysis::ContractRepair.new.propose(path: input_path, target: opts[:target],
+            counterexamples: counterexamples, max_candidates: max_candidates, pins: pins)
+        else
+          source = File.read(input_path, encoding: "UTF-8")
+          result = RubyVow::Analysis::ContractSynthesis.new.synthesize(source: source, target: opts[:target],
+            max_candidates: max_candidates, counterexamples: [])
+        end
+        result = stringify_keys(result)
+        result["command"] = repair ? "verify --repair" : "synthesize"
+        status = result["status"]
+        code = case status
+               when "REFUTED" then 1
+               when "ERROR", "INVALID", "INVALID_INPUT", "INVALID_SOURCE", "TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "ANCHOR_INVALID", "INVALID_CANDIDATE" then 2
+               when "REPAIR_ERROR" then 4
+               else 3
+               end
+        emit(result, code, opts[:format])
+      rescue JSON::ParserError, KeyError, ArgumentError, SystemCallError, EncodingError => error
+        emit({ schema: 1, status: "ERROR", errors: [{ code: "CONTRACT_SYNTHESIS_INVALID", message: error.message }] }, 2, opts[:format])
+      rescue StandardError => error
+        emit({ schema: 1, status: "ERROR", errors: [{ code: "CONTRACT_SYNTHESIS_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
+      end
+    end
+
     def self.run(argv)
       args = argv.dup
       command = args.shift
@@ -44,6 +104,8 @@ module RubyVow
       opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil,
                left_target: "call", right_target: "call",
                before: nil,
+               target: nil, contract_repair: false, counterexamples: nil,
+               max_candidates: nil, pins: nil,
                verified: false, evidence: nil, manifest: nil, output: nil,
                store: File.expand_path("../../.rubyvow/spec-packages", __dir__), approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
       parser = OptionParser.new do |o|
@@ -61,11 +123,25 @@ module RubyVow
         o.on("--evidence PATH") { |v| opts[:evidence] = v }
         o.on("--manifest PATH") { |v| opts[:effect_manifest] = v; opts[:manifest] = v }
         o.on("--output PATH") { |v| opts[:output] = v }
+        o.on("--target NAME") { |v| opts[:target] = v }
+        o.on("--repair") { opts[:contract_repair] = true }
+        o.on("--counterexamples PATH") { |v| opts[:counterexamples] = v }
+        o.on("--max-candidates INTEGER", Integer) { |v| opts[:max_candidates] = v }
+        o.on("--pins PATH") { |v| opts[:pins] = v }
       end
       begin
         parser.parse!(args)
       rescue OptionParser::ParseError => e
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: e.message }] }, 2, opts[:format])
+      end
+      if (command == "synthesize" && opts[:target]) || (command == "verify" && opts[:contract_repair])
+        return contract_synthesis_command(command, args, opts)
+      end
+      if opts[:contract_repair] || opts[:counterexamples] || opts[:pins] || opts[:max_candidates] || opts[:target]
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "contract synthesis options require synthesize --target or verify --repair --target" }] }, 2, opts[:format])
+      end
+      if command == "synthesize" && args.first.to_s.downcase.end_with?(".rbv")
+        return emit({ schema: 1, status: "ERROR", errors: [{ code: "CONTRACT_SYNTHESIS_INPUT", message: "synthesize FILE.rbv requires --target" }] }, 2, opts[:format])
       end
       if command == "equiv"
         left_path, right_path = args.shift(2)
