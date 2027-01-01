@@ -183,7 +183,7 @@ module RubyVow
             target_calls = direct_call_inventory(wrapper.fetch(:body))
             {
               "path" => entry.fetch("path"), "target" => target,
-              "signature" => wrapper.fetch(:definition).location.slice.lines.first.to_s.strip,
+              "signature" => prism_signature_text(source, wrapper.fetch(:definition)),
               "policy" => wrapper.fetch(:mode), "clauses" => wrapper.fetch(:clauses),
               "exits" => target_exits,
               "calls" => target_calls
@@ -229,6 +229,20 @@ module RubyVow
         end
         parsed.value.compact_child_nodes.each { |node| visit.call(node, "") }
         wrappers
+      end
+
+      # The trusted baseline extracts a complete .rbv header from Prism's
+      # definition and parameter source spans. Parameter lists may span lines;
+      # the header ends at the first newline after the closing parenthesis.
+      def prism_signature_text(source, definition)
+        bytes = source.to_s.b
+        start_offset = definition.location.start_offset
+        parameter_location = definition.parameters&.location
+        close_offset = bytes.index(")", parameter_location ? parameter_location.end_offset : start_offset)
+        raise ArgumentError, "signature parameter close missing" unless close_offset
+        newline_offset = bytes.index("\n", close_offset)
+        finish_offset = newline_offset || bytes.bytesize
+        bytes.byteslice(start_offset...finish_offset).to_s.force_encoding(Encoding::UTF_8).strip
       end
 
       def direct_call_inventory(statements)

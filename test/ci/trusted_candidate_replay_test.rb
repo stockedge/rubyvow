@@ -249,6 +249,77 @@ class TrustedCandidateReplayTest < Minitest::Test
     end
   end
 
+  def test_prechange_scope_rejects_changed_inline_parameter_and_return_types
+    Dir.mktmpdir("rubyvow-protected-signature") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            requires value >= 0
+            ensures result >= 0
+            value
+          end
+        end
+      RBV
+      [original.sub("value: Integer", "value: Bool"), original.sub("-> Integer", "-> Bool")].each do |changed|
+        File.write(File.join(trusted, "policy.rbv"), original)
+        File.write(File.join(candidate, "policy.rbv"), changed)
+        trusted_inventory = inventory_for(trusted)
+        candidate_inventory = inventory_for(candidate)
+        result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+          trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+          candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+          trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+          candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+        refute result.fetch("valid"), result.inspect
+        assert_includes result.fetch("errors"), "BASELINE_SIGNATURE_CHANGED"
+        assert_equal [{ "path" => "policy.rbv", "target" => "ProtectedPolicy.allow" }],
+          result.fetch("changed_signatures")
+      end
+    end
+  end
+
+  def test_prechange_scope_binds_every_line_of_multiline_parameters
+    Dir.mktmpdir("rubyvow-protected-multiline-signature") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(
+            left: Integer,
+            right: Integer
+          ) -> Integer
+            requires left >= 0
+            requires right >= 0
+            ensures result >= 0
+            left + right
+          end
+        end
+      RBV
+      changed = original.sub("right: Integer", "right: Bool")
+      File.write(File.join(trusted, "policy.rbv"), original)
+      File.write(File.join(candidate, "policy.rbv"), changed)
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+      refute result.fetch("valid"), result.inspect
+      assert_includes result.fetch("errors"), "BASELINE_SIGNATURE_CHANGED"
+      assert_equal [{ "path" => "policy.rbv", "target" => "ProtectedPolicy.allow" }],
+        result.fetch("changed_signatures")
+    end
+  end
+
   def test_candidate_and_recomputed_expected_source_cannot_override_protected_scope
     Dir.mktmpdir("rubyvow-protected-caller-boundary") do |workspace|
       trusted = File.join(workspace, "trusted")

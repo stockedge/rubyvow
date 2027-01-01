@@ -574,6 +574,69 @@ class FullKProofTest < Minitest::Test
     assert_equal 'balance - amount', raw.fetch(:body)
   end
 
+  def test_multiline_typed_signature_preserves_locations_and_replays_through_raw_prism
+    source = <<~RBV
+      # rubyvow: 1
+      class MultilinePolicy
+        verified def self.sum(
+          left: Integer,
+          right: Integer
+        ) -> Integer
+          requires left >= 0
+          requires right >= 0
+          ensures result == left + right
+          left + right
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('multiline.rbv', source).parse
+    assert_empty parsed.errors
+    method = parsed.methods.fetch(0)
+    assert_equal 'MultilinePolicy.sum', method.fetch(:target)
+    assert_equal [{ name: 'left', type: 'Integer', ownership: nil },
+                  { name: 'right', type: 'Integer', ownership: nil }], method.fetch(:params)
+    assert_equal({ line: 3, column: 2, end_line: 6, end_column: 14 }, method.fetch(:header_location))
+    assert_equal [{ name: 'left', line: 4, column: 4 }, { name: 'right', line: 5, column: 4 }],
+      method.fetch(:parameter_locations)
+
+    raw = RubyVow::Verification::FullKProof.prism_contract_inventory(source).fetch('MultilinePolicy.sum')
+    assert_equal [['left', 'Integer'], ['right', 'Integer']], raw.fetch(:params)
+    assert_equal 'Integer', raw.fetch(:return_type)
+    proof = prove_changed_source(source)
+    assert_equal 'PROVED', proof.fetch(:status), proof.fetch(:errors).inspect
+    assert_equal ['MultilinePolicy.sum'], proof.fetch(:targets)
+  end
+
+  def test_malformed_multiline_signature_is_diagnosed
+    malformed_sources = [<<~RBV, <<~RBV]
+      # rubyvow: 1
+      class MultilinePolicy
+        verified def self.sum(
+          left: Integer,
+          right: Integer
+        ) Integer
+          ensures result >= 0
+          left + right
+        end
+      end
+    RBV
+      # rubyvow: 1
+      class MultilinePolicy
+        verified def self.sum(
+          left: Integer,
+          right: Integer
+        end
+      end
+    RBV
+
+    malformed_sources.each do |source|
+      parsed = RubyVow::Frontend::Source.new('malformed.rbv', source).parse
+      assert_empty parsed.methods
+      assert_equal ['MALFORMED_METHOD_SIGNATURE'], parsed.errors.map { |item| item.fetch(:code) }
+      assert_equal 3, parsed.errors.first.fetch(:line)
+    end
+  end
+
   def test_raw_prism_contract_inventory_qualifies_nested_module_namespaces
     source = <<~RBV
       # rubyvow: 1

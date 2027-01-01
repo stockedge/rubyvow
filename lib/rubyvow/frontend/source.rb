@@ -153,8 +153,11 @@ module RubyVow
           elsif line.match?(/^\s*end\s*(?:#.*)?$/)
             klass = nil if klass
           end
-          if (m = line.match(/^\s*(verified|total)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/))
-            method, next_i, err = read_method(lines, i, m, klass)
+          m, header_end, header_error = method_header_at(scan_lines, i)
+          if header_error
+            errors << header_error
+          elsif m
+            method, next_i, err = read_method(lines, i, m, klass, header_end: header_end)
             methods << method if method
             errors << err if err
             i = next_i
@@ -322,6 +325,43 @@ module RubyVow
           ((index + 1)...close).each { |cursor| body_lines[cursor] = true }
         end
         body_lines
+      end
+
+      def method_header_at(lines, start)
+        first = lines[start].to_s
+        start_column = first.bytesize - first.lstrip.bytesize
+        prefix = first.match(/^\s*(verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?\s*\(/)
+        return [nil, nil, nil] unless prefix || first.match?(/^\s*(verified|total)\s+def\b/)
+
+        depth = 0
+        opened = false
+        parts = []
+        last = start
+        (start...lines.length).each do |index|
+          line = lines[index].to_s
+          break if index > start && line.match?(/^\s*(?:end|verified\s+def|total\s+def)\b/)
+
+          parts << line.strip
+          line.each_char do |character|
+            if character == '('
+              depth += 1
+              opened = true
+            elsif character == ')' && opened
+              depth -= 1
+              if depth.zero?
+                last = index
+                normalized = parts.join(' ')
+                match = normalized.match(/^\s*(verified|total)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/)
+                return [match, last, nil] if match
+
+                return [nil, nil, err('MALFORMED_METHOD_SIGNATURE', 'Expected a typed method signature with a return type on the closing parameter line', start, start_column)]
+              end
+            end
+          end
+          last = index
+        end
+
+        [nil, nil, err('MALFORMED_METHOD_SIGNATURE', 'Unclosed or malformed typed method parameter list', start, start_column)]
       end
 
       def parse_exception_declarations(lines, errors)
@@ -636,10 +676,21 @@ module RubyVow
         known
       end
 
-      def read_method(lines, start, header, klass)
+      def read_method(lines, start, header, klass, header_end: start)
         mode, singleton, name, params_text, return_type = header.captures
         params = parse_contract_parameters(params_text, allow_ownership: true)
         return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless params.all?
+        header_location = { line: start + 1, column: lines[start].bytesize - lines[start].lstrip.bytesize,
+                            end_line: header_end + 1, end_column: lines[header_end].to_s.chomp.bytesize }
+        parameter_locations = params.filter_map do |parameter|
+          parameter_name = parameter.fetch(:name)
+          found = (start..header_end).find do |index|
+            lines[index].to_s.match?(/\b#{Regexp.escape(parameter_name)}\s*:/)
+          end
+          next unless found
+          match = lines[found].to_s.match(/\b#{Regexp.escape(parameter_name)}\s*:/)
+          { name: parameter_name, line: found + 1, column: match.begin(0) }
+        end
         parsed_return = parse_type_annotation(return_type.strip)
         return [nil, start, err('INVALID_TYPE_ANNOTATION', 'Return type annotation is malformed', start, 0)] unless parsed_return
         known_types = (@types || {}).merge(@records || {})
@@ -662,7 +713,7 @@ module RubyVow
         clauses = []
         body = []
         body_control_depth = 0
-        i = start + 1
+        i = header_end + 1
         while i < lines.length
           if @data_end_line && i + 1 >= @data_end_line
             break
@@ -730,7 +781,9 @@ module RubyVow
           method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
                      params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {},
                      clauses: clauses, body: body.map { |part| part[:text] }.join("\n"), body_line: body.first&.dig(:line),
-                     header_line: start + 1, unsupported_body: true }
+                     header_line: start + 1, header_end_line: header_end + 1,
+                     header_location: header_location, parameter_locations: parameter_locations,
+                     unsupported_body: true }
           return [method, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)]
         end
         # Prism parses the Ruby body independently. Contract expressions are parsed by
@@ -745,7 +798,8 @@ module RubyVow
         [
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
             params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
-            body_line: body.first[:line], header_line: start + 1 }, i, nil
+            body_line: body.first[:line], header_line: start + 1, header_end_line: header_end + 1,
+            header_location: header_location, parameter_locations: parameter_locations }, i, nil
         ]
       end
 
