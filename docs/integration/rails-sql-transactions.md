@@ -9,7 +9,13 @@ explicit fixture expectations.
 PostgreSQL `where` with
 `NULL`, inner joins with duplicate rows, `merge`, `find_by` with multiple
 matches and no match, `exists?`, `count`, `pluck`, `to_a`, and the point at
-which a lazy relation emits a SELECT. Its tenant-filter mutation removes the
+which a lazy relation emits a SELECT. The ActiveRecord trace records each
+notification in execution order with statement class, SQL, cached status, and
+typed bind names. Bind digests are recorded by default; callers may opt in to
+primitive post-cast bind values for controlled test fixtures. Unsupported bind
+objects or values make the observation incomplete. A parameterized string
+containing SQL syntax is checked to remain a single bound value and return no
+outsider rows. Its tenant-filter mutation removes the
 tenant predicate and has an explicit outsider-row counterexample. The same
 fixture records are loaded into `RubyVow::IR::Relational`; the test compares
 the typed IR’s results with both ActiveRecord adapters. It includes range

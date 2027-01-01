@@ -17,6 +17,7 @@ class T30RailsRelationsTest < Minitest::Test
     require File.join(app_root, "config/environment")
     require "active_support/notifications"
     require File.join(project_root, "lib/rubyvow/ir/relational")
+    require File.join(project_root, "lib/rubyvow/rails/active_record")
     if postgres_url && !postgres_url.empty?
       ActiveRecord::Base.establish_connection(postgres_url)
       connection = ActiveRecord::Base.connection
@@ -81,9 +82,22 @@ class T30RailsRelationsTest < Minitest::Test
     end
     lazy = Account.where(tenant_id: 7)
     before = selects.length
-    ids = lazy.to_a.map(&:id)
+    ids, query_observation = RubyVow::Rails::ActiveRecordTrace.capture(include_bind_values: true) do
+      lazy.to_a.map(&:id)
+    end
     after = selects.length
     ActiveSupport::Notifications.unsubscribe(subscription)
+    tenant_query = query_observation.to_h.fetch("queries").find do |event|
+      event.fetch("kind") == "read" && event.fetch("sql").include?("tenant_id")
+    end
+    tenant_bind = tenant_query && tenant_query.fetch("binds").find { |bind| bind.fetch("name") == "tenant_id" }
+    injected_ids, injected_observation = RubyVow::Rails::ActiveRecordTrace.capture(include_bind_values: true) do
+      Account.where(code: "a' OR 1=1 --").pluck(:id)
+    end
+    injection_query = injected_observation.to_h.fetch("queries").find do |event|
+      event.fetch("kind") == "read" && event.fetch("sql").include?("code")
+    end
+    injection_bind = injection_query && injection_query.fetch("binds").find { |bind| bind.fetch("name") == "code" }
 
     joined = Account.joins(:memberships).where(tenant_id: 7).to_a.map(&:id)
     merged = Account.where(tenant_id: 7).merge(Account.where(active: true)).pluck(:id)
@@ -106,6 +120,9 @@ class T30RailsRelationsTest < Minitest::Test
       merged == [one.id] && null_ids == [two.id] && true_ids == [one.id] &&
       tenant_safe_ids.sort == [one.id, two.id] && tenant_filter_removed_ids.sort.include?(outsider.id) &&
       Account.where(tenant_id: 7).exists? && Account.where(tenant_id: 7).count == 2 &&
+      query_observation.complete? && query_observation.to_h.fetch("database_adapter").to_s.downcase.include?(postgres_url && !postgres_url.empty? ? "postgres" : "sqlite") &&
+      tenant_bind && tenant_bind.fetch("type") == "integer" && tenant_bind.fetch("value") == 7 &&
+      injected_ids.empty? && injection_bind && injection_bind.fetch("type") == "string" && injection_bind.fetch("value") == "a' OR 1=1 --" &&
       before == 0 && after == 1
     abort "find_by returned a row excluded by unordered IR semantics" unless
       ir_scoped.possible_find_by(tenant_id: 7).any? { |row| row.fetch("id") == first.id }
@@ -140,7 +157,7 @@ class T30RailsRelationsTest < Minitest::Test
     ir_update_count = account_ir.relation.where(id: two.id).update_all(active: false)
     abort "constant update_all disagrees with typed IR" unless update_count == ir_update_count && Account.find(two.id).active == false
     adapter = postgres_url && !postgres_url.empty? ? "POSTGRESQL" : "SQLITE"
-    puts "#{adapter}_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=#{before}->#{after} TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
+    puts "#{adapter}_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=#{before}->#{after} TYPED_BINDS=PASS INJECTION_BIND=COUNTEREXAMPLE TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
   RUBY
 
   def test_real_sqlite_active_record_relation_semantics_and_lazy_evaluation
@@ -151,7 +168,7 @@ class T30RailsRelationsTest < Minitest::Test
 
     out, err, run = run_harness(ruby, nil)
     assert run.success?, "real Rails relation harness failed: #{err}\n#{out}"
-    assert_includes out, "SQLITE_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=0->1 TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
+    assert_includes out, "SQLITE_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=0->1 TYPED_BINDS=PASS INJECTION_BIND=COUNTEREXAMPLE TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
     puts out.strip
   end
 
@@ -165,7 +182,7 @@ class T30RailsRelationsTest < Minitest::Test
     skip "configured Ruby lacks Rails/pg: #{probe}" unless status.success?
     out, err, run = run_harness(ruby, pg_url)
     assert run.success?, "real Rails PostgreSQL relation harness failed: #{err}\n#{out}"
-    assert_includes out, "POSTGRESQL_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=0->1 TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
+    assert_includes out, "POSTGRESQL_RELATIONS=PASS NULL=PASS DUPLICATE_JOIN=PASS UNORDERED_FIND_BY=PASS RANGE=PASS FK_NOTNULL_UNIQUE=PASS UPDATE_ALL=PASS LAZY_READS=0->1 TYPED_BINDS=PASS INJECTION_BIND=COUNTEREXAMPLE TENANT_FILTER_MUTANT=COUNTEREXAMPLE"
     puts out.strip
     end
   end
