@@ -20,6 +20,27 @@ class T49IndependentLeanKernelTest < Minitest::Test
     assert_includes result[:output], "RubyVow.Acceptance.equivalent_withdraw_body_is_valid"
     assert_includes result[:output], "RubyVow.Acceptance.accepted_domain_nonempty"
     assert_includes result[:output], "RubyVow.Acceptance.wrong_add_body_is_rejected"
+    assert_includes result[:output], "RubyVow.Acceptance.scaled_withdraw_body_is_accepted"
+    assert_includes result[:output], "RubyVow.Acceptance.scaled_withdraw_body_is_valid"
+
+  end
+
+  def test_always_true_or_false_acceptance_mutants_fail_the_kernel_positive_and_negative_controls
+    source = File.read(@lean_source)
+    accept_definition = "def accept (body : IntExpr) : Bool := decide (normalize body = expected)"
+    assert_includes source, accept_definition
+
+    always_true = source.sub(accept_definition, "def accept (_body : IntExpr) : Bool := true")
+    refute_equal source, always_true, "always-true acceptance mutation did not reach the source"
+    true_result = @lean.check(always_true)
+    refute true_result[:valid], true_result[:output]
+    assert_match(/rfl failed|type mismatch/i, true_result[:output])
+
+    always_false = source.sub(accept_definition, "def accept (_body : IntExpr) : Bool := false")
+    refute_equal source, always_false, "always-false acceptance mutation did not reach the source"
+    false_result = @lean.check(always_false)
+    refute false_result[:valid], false_result[:output]
+    assert_match(/rfl failed|type mismatch/i, false_result[:output])
   end
 
   def test_type_invalid_proof_cannot_pass_kernel_recheck

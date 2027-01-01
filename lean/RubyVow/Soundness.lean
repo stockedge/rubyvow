@@ -37,6 +37,7 @@ inductive IntExpr where
   | literal (n : Int)
   | add (left right : IntExpr)
   | sub (left right : IntExpr)
+  | scale (factor : Int) (expression : IntExpr)
   deriving Repr, DecidableEq
 
 structure Affine where
@@ -51,6 +52,7 @@ def eval : IntExpr → Int → Int → Int
   | .literal n, _, _ => n
   | .add left right, balance, amount => eval left balance amount + eval right balance amount
   | .sub left right, balance, amount => eval left balance amount - eval right balance amount
+  | .scale factor expression, balance, amount => factor * eval expression balance amount
 
 def normalize : IntExpr → Affine
   | .balance => ⟨1, 0, 0⟩
@@ -64,6 +66,9 @@ def normalize : IntExpr → Affine
       let l := normalize left
       let r := normalize right
       ⟨l.balanceCoeff - r.balanceCoeff, l.amountCoeff - r.amountCoeff, l.constant - r.constant⟩
+  | .scale factor expression =>
+      let form := normalize expression
+      ⟨factor * form.balanceCoeff, factor * form.amountCoeff, factor * form.constant⟩
 
 def evalAffine (form : Affine) (balance amount : Int) : Int :=
   form.balanceCoeff * balance + form.amountCoeff * amount + form.constant
@@ -83,6 +88,10 @@ theorem normalize_preserves_evaluation (expression : IntExpr) (balance amount : 
       simp [eval, normalize, evalAffine, leftIH, rightIH,
         Int.sub_mul, Int.add_sub_assoc, Int.add_assoc, Int.add_comm, Int.add_left_comm]
       omega
+  | scale factor expression expressionIH =>
+      change factor * eval expression balance amount = _
+      rw [expressionIH]
+      simp only [evalAffine, normalize, Int.mul_add, Int.mul_assoc]
 
 def pre (balance amount : Int) : Prop :=
   balance >= 0 ∧ amount > 0 ∧ amount <= balance
@@ -130,12 +139,21 @@ theorem accepted_domain_nonempty :
 
 def equivalentWithdrawBody : IntExpr := .add .balance (.sub (.literal 0) .amount)
 
+def scaledWithdrawBody : IntExpr := .add .balance (.scale (-1) .amount)
+
 theorem equivalent_withdraw_body_is_accepted : accept equivalentWithdrawBody = true := by
   rfl
 
 theorem equivalent_withdraw_body_is_valid : valid equivalentWithdrawBody := by
   intro balance amount hpre
   exact accept_soundness equivalentWithdrawBody equivalent_withdraw_body_is_accepted balance amount hpre
+
+theorem scaled_withdraw_body_is_accepted : accept scaledWithdrawBody = true := by
+  rfl
+
+theorem scaled_withdraw_body_is_valid : valid scaledWithdrawBody := by
+  intro balance amount hpre
+  exact accept_soundness scaledWithdrawBody scaled_withdraw_body_is_accepted balance amount hpre
 
 def wrongAddBody : IntExpr := .add .balance .amount
 

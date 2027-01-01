@@ -65,7 +65,7 @@ module RubyVow
       if check[:valid]
         normalized["independent_coverage"] = stringify(check)
         all_proved = check[:decision] == "PROVED"
-        normalized["replay_result"] = all_proved ? "PROVED" : "UNKNOWN"
+        normalized["replay_result"] = %w[PROVED REFUTED].include?(check[:decision]) ? check[:decision] : "UNKNOWN"
         normalized["independent_checker"] = true
         normalized["complete"] = all_proved
         if all_proved

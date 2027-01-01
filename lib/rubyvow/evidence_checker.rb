@@ -133,8 +133,10 @@ module RubyVow
               .map { |stmt| Array(stmt.arguments&.arguments).first }
             ensures_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures }
               .map { |stmt| Array(stmt.arguments&.arguments).first }
+            signature = slice(source, def_node.location).lines.first.to_s
+            return_type = signature[/->\s*(Integer|Bool)\b/, 1]
             proof_models[target] = { "parameters" => parameters, "requires" => requires_nodes,
-              "ensures" => ensures_nodes, "body" => method_body_node }
+              "ensures" => ensures_nodes, "body" => method_body_node, "return_type" => return_type }
             claims = []
             preconditions = []
             walk = lambda do |child|
@@ -445,7 +447,9 @@ module RubyVow
       when :local_variable_read_node
         parameter_names.include?(node.name.to_s) ? node.name.to_s : nil
       when :parentheses_node
-        independent_lean_term(Array(node.body&.body).first, source, parameter_names,
+        statements = Array(node.body&.body)
+        return nil unless statements.length == 1
+        independent_lean_term(statements.first, source, parameter_names,
           result_term: result_term, bool_names: bool_names, bool_context: bool_context)
       when :and_node, :or_node
         left = independent_lean_term(node.left, source, parameter_names, result_term: result_term, bool_names: bool_names)
@@ -517,6 +521,25 @@ module RubyVow
       false
     end
 
+    def independent_counterexample_valid?(model, source, ordinal, counterexample)
+      return false unless counterexample.is_a?(Hash) && ordinal.positive?
+      parameters = model.fetch("parameters")
+      names = parameters.map { |item| item.fetch("name") }
+      values = counterexample.to_h { |key, value| [key.to_s, value] }
+      return false unless (values.keys - (names + ["result"])).empty? && values.key?("result")
+      return false unless independent_witness_valid?(model, source, values.reject { |key, _value| key == "result" })
+      body_value = independent_eval(model.fetch("body"), source, values)
+      typed = case model.fetch("return_type")
+              when "Integer" then body_value.is_a?(Integer) && values.fetch("result").is_a?(Integer)
+              when "Bool" then [true, false].include?(body_value) && [true, false].include?(values.fetch("result"))
+              else false
+              end
+      return false unless typed && body_value.eql?(values.fetch("result"))
+      independent_eval(model.fetch("ensures").fetch(ordinal - 1), source, values) == false
+    rescue StandardError
+      false
+    end
+
     def independent_eval(node, source, values)
       return nil unless node.respond_to?(:type)
       case node.type
@@ -526,15 +549,17 @@ module RubyVow
       when :local_variable_read_node
         values[node.name.to_s]
       when :parentheses_node
-        independent_eval(Array(node.body&.body).first, source, values)
+        statements = Array(node.body&.body)
+        statements.length == 1 ? independent_eval(statements.first, source, values) : nil
       when :and_node
         left = independent_eval(node.left, source, values)
         left == true ? independent_eval(node.right, source, values) : left
       when :or_node
         left = independent_eval(node.left, source, values)
-        left == true ? true : independent_eval(node.right, source, values)
+        left == true ? true : (left == false ? independent_eval(node.right, source, values) : nil)
       when :not_node
-        !independent_eval(node.statement, source, values)
+        value = independent_eval(node.statement, source, values)
+        [true, false].include?(value) ? !value : nil
       when :call_node
         return values[node.name.to_s] if node.receiver.nil? && node.arguments.nil? && values.key?(node.name.to_s)
         left = independent_eval(node.receiver, source, values)
@@ -545,8 +570,8 @@ module RubyVow
         when :+ then left + right
         when :- then left - right
         when :* then left * right
-        when :== then left == right
-        when :!= then left != right
+        when :== then left.eql?(right)
+        when :!= then !left.eql?(right)
         when :< then left < right
         when :<= then left <= right
         when :> then left > right
@@ -618,6 +643,7 @@ module RubyVow
       errors << "OBLIGATION_COVERAGE_MISMATCH" unless actual_ids.sort == expected_ids.sort
       expected_by_id = expected[:obligations].to_h { |o| [o["id"], o] }
       strict_schema3 = report["schema"] == 3
+      replayed_refutations = []
       smt_replay = if report["verification_backend"] == "smt" && obligations.any? do |item|
                        item.is_a?(Hash) && item["status"] == "SMT_VALID" && item["backend"] == "smt" && item["assurance"] == "solver_validated"
                      end
@@ -641,6 +667,15 @@ module RubyVow
         expected_basis = %w[PROVED SMT_VALID].include?(o["status"]) ? "relative_to_tcb" : nil
         errors << "OBLIGATION_BASIS_MISMATCH:#{want['id']}" if strict_schema3 && o["basis"] != expected_basis
         evidence = o["evidence"]
+        if o["status"] == "REFUTED"
+          ordinal = want["id"].split(":ensures:", 2).last.to_i
+          proof_model = expected.fetch(:proof_models)[want["target"]]
+          if proof_model && independent_counterexample_valid?(proof_model, expected.fetch(:source), ordinal, o["counterexample"])
+            replayed_refutations << want["id"]
+          else
+            errors << "COUNTEREXAMPLE_REPLAY_FAILED:#{want['id']}"
+          end
+        end
         lean_source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
         if o["status"] == "SMT_VALID" && o["backend"] == "smt" && o["assurance"] == "solver_validated" && !lean_source
           errors << "SMT_BACKEND_IDENTITY_INVALID:#{want['id']}" unless report["verification_backend"] == "smt"
@@ -668,10 +703,16 @@ module RubyVow
               errors << "PROOF_ADMISSIBILITY_WITNESS_INVALID:#{want['id']}"
               next
             end
-            proof_checks = independent_sources.map do |candidate|
-              [candidate, Verification::Lean.new.check(candidate.fetch("source"), timeout_seconds: lean_timeout || 90)]
+            proof_checks = []
+            successful_check = nil
+            independent_sources.each do |candidate|
+              entry = [candidate, Verification::Lean.new.check(candidate.fetch("source"), timeout_seconds: lean_timeout || 90)]
+              proof_checks << entry
+              if entry.last[:valid]
+                successful_check = entry
+                break
+              end
             end
-            successful_check = proof_checks.find { |_candidate, checked| checked[:valid] }
             proof_check = successful_check ? successful_check.last : proof_checks.first.last
             errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless successful_check
             errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}" if strict_schema3 && o["axioms"] != proof_check[:used_axioms]
@@ -694,7 +735,8 @@ module RubyVow
           item.is_a?(Hash) && item["status"] == "PROVED" && item["backend"] == "lean" &&
             item["assurance"] == "kernel_checked" && item["assumptions"] == []
         end
-      { valid: valid, decision: valid ? (proven ? "PROVED" : "UNKNOWN") : "REJECTED",
+      refuted = valid && report["status"] == "REFUTED" && !replayed_refutations.empty?
+      { valid: valid, decision: valid ? (proven ? "PROVED" : refuted ? "REFUTED" : "UNKNOWN") : "REJECTED",
         checked_keys: derived_checked, expected_targets: expected_targets,
         expected_obligations: expected[:obligations], errors: errors }
     rescue StandardError => e

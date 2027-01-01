@@ -278,7 +278,8 @@ class T51SolverStatusAndConflictTest < Minitest::Test
       "assurance" => status == "PROVED" ? "kernel_checked" : "solver_valid", "basis" => status == "PROVED" ? "independent_checker" : "relative_to_tcb",
       "source_digest" => "a" * 64, "spec_digest" => "b" * 64, "assumptions" => [] }
     { "status" => status, "obligations" => [obligation], "expected_keys" => [obligation["id"]], "checked_keys" => [obligation["id"]],
-      "independent_checker" => true, "complete" => true }
+      "independent_checker" => true, "complete" => status == "PROVED",
+      "replay_result" => status == "PROVED" ? "PROVED" : "UNKNOWN" }
   end
 
   def with_process_result(out:, err:, success:, timeout:)

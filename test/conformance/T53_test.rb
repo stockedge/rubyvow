@@ -75,6 +75,45 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     end
   end
 
+  def test_counterexample_replay_requires_exact_typed_result
+    source = "# rubyvow: 1\nclass T53Policy\nverified def self.run(x: Integer) -> Integer\nrequires true\nensures result >= 0\nx\nend\nend"
+    Dir.mktmpdir("rubyvow-t53-counterexample") do |dir|
+      path = File.join(dir, "policy.rbv")
+      File.write(path, source)
+      report = refuted_report(path, { "x" => -1, "result" => -1 })
+      replay = RubyVow::EvidenceChecker.verify(path, report)
+      assert replay.fetch(:valid), replay.fetch(:errors).inspect
+      assert_equal "REFUTED", replay.fetch(:decision)
+
+      report.fetch("obligations").first.fetch("counterexample")["result"] = -1.0
+      float_result = RubyVow::EvidenceChecker.verify(path, report)
+      refute float_result.fetch(:valid)
+      assert_includes float_result.fetch(:errors), "COUNTEREXAMPLE_REPLAY_FAILED:T53Policy.run:ensures:1"
+
+      report = refuted_report(path, { "x" => -1, "result" => -2 })
+      wrong_value = RubyVow::EvidenceChecker.verify(path, report)
+      refute wrong_value.fetch(:valid)
+      assert_includes wrong_value.fetch(:errors), "COUNTEREXAMPLE_REPLAY_FAILED:T53Policy.run:ensures:1"
+    end
+  end
+
+  def test_counterexample_replay_fails_closed_on_unsupported_boolean_and_parenthesized_forms
+    sources = [
+      "# rubyvow: 1\nclass T53Policy\nverified def self.run(x: Integer) -> Integer\nrequires nil || true\nensures result >= 0\nx\nend\nend",
+      "# rubyvow: 1\nclass T53Policy\nverified def self.run(x: Integer) -> Integer\nrequires !nil\nensures result >= 0\nx\nend\nend",
+      "# rubyvow: 1\nclass T53Policy\nverified def self.run(x: Integer) -> Integer\nrequires true\nensures result >= 0\n(x; x)\nend\nend"
+    ]
+    Dir.mktmpdir("rubyvow-t53-unsupported-counterexample") do |dir|
+      sources.each_with_index do |source, index|
+        path = File.join(dir, "policy#{index}.rbv")
+        File.write(path, source)
+        replay = RubyVow::EvidenceChecker.verify(path, refuted_report(path, { "x" => -1, "result" => -1 }))
+        refute replay.fetch(:valid)
+        assert replay.fetch(:errors).any? { |error| error.start_with?("COUNTEREXAMPLE_REPLAY_FAILED:") }
+      end
+    end
+  end
+
   def test_concurrent_writer_lock_preserves_existing_output
     Dir.mktmpdir("rubyvow-t53") do |dir|
       path = File.join(dir, "final.json")
@@ -305,6 +344,19 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
       "tcb" => ["T53 test checker"], "reason_codes" => [], "complete" => false, "independent_checker" => false,
       "obligations" => [{ "id" => id, "status" => "UNKNOWN", "artifact_digest" => nil }]
     }
+  end
+
+  def refuted_report(path, counterexample)
+    expected = RubyVow::EvidenceChecker.expected_from_source(path)
+    obligations = expected.fetch(:obligations).map do |item|
+      { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}",
+        "status" => "REFUTED", "scope" => item.fetch("scope"), "requested_scope" => item.fetch("requested_scope"),
+        "basis" => nil, "axioms" => [], "dependency_ids" => [], "source_digest" => expected.fetch(:digest),
+        "assurance" => "independently_replayed_counterexample", "counterexample" => counterexample }
+    end
+    { "schema" => 2, "status" => "REFUTED", "target" => obligations.map { |item| item.fetch("id").split(":ensures:", 2).first }.uniq,
+      "policy_digest" => expected.fetch(:digest), "obligations" => obligations,
+      "expected_keys" => obligations.map { |item| item.fetch("id") }, "checked_keys" => obligations.map { |item| item.fetch("id") } }
   end
 
   def valid_closure

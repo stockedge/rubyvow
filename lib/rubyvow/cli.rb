@@ -459,11 +459,13 @@ module RubyVow
         concrete = refuted.all? do |obligation|
           obligation["assurance"] == "independently_replayed_counterexample" && obligation["counterexample"].is_a?(Hash)
         end
-        return concrete ? 1 : 4
+        return 4 unless concrete
+        return result["replay_result"] == "REFUTED" ? 1 : 3
       end
       required = %w[id claim status scope backend assurance basis source_digest spec_digest]
       return 3 unless obligations.all? { |o| required.all? { |k| o.key?(k) && !o[k].nil? } }
       return 3 unless states.all? { |s| s == "PROVED" }
+      return 3 unless result["replay_result"] == "PROVED"
       obligation_ids = obligations.map { |o| o["id"].to_s }
       expected_keys = result["expected_keys"]
       checked_keys = result["checked_keys"]

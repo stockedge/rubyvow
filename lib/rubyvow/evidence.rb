@@ -30,9 +30,10 @@ module RubyVow
         o.on("--clean") { clean = true }
       end.parse!(argv)
       raise "--input is required" unless input && File.file?(input)
-      doc = JSON.parse(File.read(input), object_class: UniqueJsonObject, allow_duplicate_key: false)
+      evidence_input_bytes = File.binread(input)
+      doc = JSON.parse(evidence_input_bytes, object_class: UniqueJsonObject, allow_duplicate_key: false)
       raise "evidence must be a JSON object" unless doc.is_a?(Hash)
-      replay_input_digest = Digest::SHA256.file(input).hexdigest
+      replay_input_digest = Digest::SHA256.hexdigest(evidence_input_bytes)
       replay_artifact_snapshots = {}
 
       # Validate the full inventory before launching any test process. A malformed

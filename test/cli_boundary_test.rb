@@ -36,7 +36,8 @@ class RubyVowCliBoundaryTest < Minitest::Test
 
   def test_refuted_has_exit_one
     obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "independently_replayed_counterexample", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => { "x" => -1 } }
-    assert_equal 1, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
+    assert_equal 3, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })
+    assert_equal 1, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "replay_result" => "REFUTED", "obligations" => [obligation] })
   end
 
   def test_malformed_refutation_is_rejected
