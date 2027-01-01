@@ -33,6 +33,26 @@ class ConcurrencyModelTest < Minitest::Test
     assert_equal "UNKNOWN:SEARCH_TRUNCATED", truncated.fetch("status")
     refute truncated.fetch("complete")
     assert_equal 5, truncated.fetch("explored")
+    assert_equal "explicit_event_order_only; CRuby/OS behavior is unmodeled", truncated.fetch("memory_model")
+    assert_includes truncated.fetch("assumptions"), "no fairness assumption"
+    assert_equal({ "actors" => Model::MAX_ACTORS, "events" => Model::MAX_EVENTS, "schedules" => Model::MAX_SCHEDULES }, truncated.fetch("bounds"))
+    assert_equal "REJECTED", Model.replay_increment([]).fetch("status")
+    oversized = Model.interleavings({ "A" => Array.new(Model::MAX_EVENTS + 1, "read") }, limit: 1)
+    assert_equal "UNKNOWN", oversized.fetch("status")
+    assert_includes oversized.fetch("reason_codes"), "SCHEDULE_BOUNDS_EXCEEDED"
+    nested = Model.interleavings({ "A" => [["read"]] }, limit: 1)
+    assert_equal "UNKNOWN", nested.fetch("status")
+    huge_budget = Model.interleavings({ "A" => ["read", "write"] }, limit: Model::MAX_SCHEDULES + 1)
+    assert_equal "UNKNOWN", huge_budget.fetch("status")
+    repeated_actor = [
+      { "actor" => "A", "operation" => "read" }, { "actor" => "A", "operation" => "write" },
+      { "actor" => "A", "operation" => "read" }, { "actor" => "A", "operation" => "write" }
+    ]
+    assert_includes Model.replay_increment(repeated_actor).fetch("reason_codes"), "ACTOR_INCREMENT_DUPLICATE"
+    too_many_increment_actors = (0..Model::MAX_ACTORS).flat_map do |i|
+      [{ "actor" => "A#{i}", "operation" => "read" }, { "actor" => "A#{i}", "operation" => "write" }]
+    end
+    assert_includes Model.replay_increment(too_many_increment_actors).fetch("reason_codes"), "INCREMENT_TRACE_BOUNDS_EXCEEDED"
   end
 
   def test_shared_mutable_access_requires_one_synchronization_rule
@@ -53,6 +73,12 @@ class ConcurrencyModelTest < Minitest::Test
     malformed = Model.audit_shared_accesses([mutex.first.merge("lock" => 7)])
     assert_equal "UNKNOWN", malformed.fetch("status")
     assert_includes malformed.fetch("reason_codes"), "ACCESS_TRACE_INVALID"
+    blank_id = Model.audit_shared_accesses([mutex.first.merge("actor" => " ")])
+    assert_equal "UNKNOWN", blank_id.fetch("status")
+    over_actors = Model.audit_shared_accesses(Array.new(Model::MAX_ACTORS + 1) do |i|
+      { "actor" => "A#{i}", "location" => "x", "operation" => "read" }
+    end)
+    assert_includes over_actors.fetch("reason_codes"), "ACCESS_TRACE_BOUNDS_EXCEEDED"
   end
 
   def test_real_thread_replay_follows_each_lost_update_witness_deterministically
@@ -127,5 +153,27 @@ class ConcurrencyModelTest < Minitest::Test
     invalid_release = Model.lock_order_cycle([{ "actor" => "A", "lock" => "L1", "operation" => "release" }])
     assert_equal "UNKNOWN", invalid_release.fetch("status")
     assert_includes invalid_release.fetch("reason_codes"), "LOCK_TRACE_INVALID"
+
+    # Releasing an unrelated lock must not erase B's wait on A; the cycle is
+    # discovered at the prefix where A requests B's lock.
+    transient_cycle = [
+      { "actor" => "A", "lock" => "x", "operation" => "acquire" },
+      { "actor" => "A", "lock" => "z", "operation" => "acquire" },
+      { "actor" => "B", "lock" => "y", "operation" => "acquire" },
+      { "actor" => "B", "lock" => "x", "operation" => "request" },
+      { "actor" => "A", "lock" => "z", "operation" => "release" },
+      { "actor" => "A", "lock" => "y", "operation" => "request" }
+    ]
+    transient = Model.lock_order_cycle(transient_cycle)
+    assert_equal "REFUTED", transient.fetch("status")
+    assert_equal 5, transient.fetch("at_event")
+    assert_equal %w[B A B], transient.fetch("cycle")
+
+    blocked_actor = transient_cycle.take(4) + [{ "actor" => "B", "lock" => "y", "operation" => "release" }]
+    blocked = Model.lock_order_cycle(blocked_actor)
+    assert_equal "UNKNOWN", blocked.fetch("status")
+    assert_includes blocked.fetch("reason_codes"), "BLOCKED_ACTOR_SCHEDULED"
+    blank_lock = Model.lock_order_cycle([{ "actor" => "A", "lock" => " ", "operation" => "acquire" }])
+    assert_equal "UNKNOWN", blank_lock.fetch("status")
   end
 end

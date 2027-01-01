@@ -104,6 +104,64 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     abort "Ruby lost-update witness did not replay" unless replay["status"] == "REPLAYED" && replay["lost_update"] && shared_counter == 1
     abort "unsynchronized shared counter was not diagnosed" unless unprotected["status"] == "REFUTED"
 
+    # Replay every event schedule against PostgreSQL. Each read and stale-value
+    # write is granted through a per-actor queue, so host scheduling cannot
+    # silently replace the model schedule. The barrier still uses two distinct
+    # checked-out connections for every schedule.
+    db_schedule_results = counterexamples.fetch("schedules").map do |schedule|
+      ActiveRecord::Base.connection.execute("UPDATE race_counters SET value = 0")
+      steps = { "A" => Queue.new, "B" => Queue.new }
+      acknowledgements = { "A" => Queue.new, "B" => Queue.new }
+      db_observed = Queue.new
+      db_connections = Queue.new
+      db_workers = %w[A B].to_h do |actor|
+        [actor, Thread.new do
+          pool.with_connection do |connection|
+            db_connections << connection.select_value("SELECT pg_backend_pid()").to_i
+            previous = nil
+            loop do
+              operation = bounded_pop.call(steps.fetch(actor), "database #{actor} replay step")
+              if operation == "read"
+                previous = connection.select_value("SELECT value FROM race_counters").to_i
+              else
+                raise ArgumentError, "database replay write without read" if previous.nil?
+                connection.execute("UPDATE race_counters SET value = #{previous + 1}")
+                previous = nil
+              end
+              event = { "actor" => actor, "operation" => operation }
+              db_observed << event
+              acknowledgements.fetch(actor) << true
+            end
+          end
+        end]
+      end
+      begin
+        db_pids = 2.times.map { bounded_pop.call(db_connections, "database replay connection") }.uniq
+        abort "database schedule replay did not use two connections" unless db_pids.length == 2
+        observed = schedule.map do |event|
+          actor = event.fetch("actor")
+          steps.fetch(actor) << event.fetch("operation")
+          bounded_pop.call(acknowledgements.fetch(actor), "database replay acknowledgement")
+          bounded_pop.call(db_observed, "database replay observed event")
+        end
+        modeled = model.replay_increment(schedule)
+        compared = model.compare_replay(expected: schedule, observed: observed)
+        actual = pool.with_connection { |connection| connection.select_value("SELECT value FROM race_counters").to_i }
+        abort "database schedule event trace diverged" unless compared["status"] == "REPLAYED" && compared["all_events_consumed"]
+        abort "database schedule result diverged: #{actual} vs #{modeled['value']}" unless actual == modeled.fetch("value")
+        { "lost_update" => actual < 2, "value" => actual }
+      ensure
+        db_workers.each_value(&:kill)
+        db_workers.each_value do |worker|
+          worker.join(1)
+          abort "database replay worker did not stop after cancellation" if worker.alive?
+        end
+      end
+    end
+    abort "not all six database schedules replayed" unless db_schedule_results.length == 6
+    abort "database schedule outcomes disagree with model" unless
+      db_schedule_results == counterexamples.fetch("schedules").map { |schedule| model.replay_increment(schedule).slice("lost_update", "value") }
+
     mutex_counter = 0
     mutex_accesses = Queue.new
     counter_mutex = Mutex.new
@@ -191,7 +249,7 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
 
     truncated = model.interleavings({ "A" => %w[read write done], "B" => %w[read write done] }, limit: 5)
     abort "bounded search truncation was accepted as complete" unless truncated["status"] == "UNKNOWN:SEARCH_TRUNCATED" && !truncated["complete"]
-    puts "THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=#{lost_update} DB_CONNECTIONS=#{actual_connections} DB_ATOMIC=#{atomic_value} THREAD_LOST_UPDATE=#{shared_counter} THREAD_COUNTEREXAMPLE=#{replay['status']} SYNCHRONIZATION=#{synchronization['status']} LOCK_CYCLE=#{deadlock['status']} SCHEDULES=#{explored['explored']} RMW_SCHEDULES=#{counterexamples['explored']} LOST_UPDATE_SCHEDULES=#{lost_update_schedules.length} SEARCH=#{truncated['status']}"
+    puts "THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=#{lost_update} DB_CONNECTIONS=#{actual_connections} DB_ATOMIC=#{atomic_value} DB_SCHEDULE_REPLAYS=#{db_schedule_results.length} THREAD_LOST_UPDATE=#{shared_counter} THREAD_COUNTEREXAMPLE=#{replay['status']} SYNCHRONIZATION=#{synchronization['status']} LOCK_CYCLE=#{deadlock['status']} SCHEDULES=#{explored['explored']} RMW_SCHEDULES=#{counterexamples['explored']} LOST_UPDATE_SCHEDULES=#{lost_update_schedules.length} SEARCH=#{truncated['status']}"
   RUBY
 
   def test_real_thread_fiber_ractor_and_postgresql_interleaving_controls
@@ -214,7 +272,7 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
       File.write(harness_path, HARNESS)
       out, err, status = Open3.capture3(child_env, *ruby_args, harness_path, app, pg_url, schema)
       assert status.success?, "real concurrency harness failed:\n#{err}\n#{out}"
-      assert_match(/THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=1 DB_CONNECTIONS=2 DB_ATOMIC=2 THREAD_LOST_UPDATE=1 THREAD_COUNTEREXAMPLE=REPLAYED SYNCHRONIZATION=PASS LOCK_CYCLE=REFUTED SCHEDULES=20 RMW_SCHEDULES=6 LOST_UPDATE_SCHEDULES=4 SEARCH=UNKNOWN:SEARCH_TRUNCATED/, out)
+      assert_match(/THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=1 DB_CONNECTIONS=2 DB_ATOMIC=2 DB_SCHEDULE_REPLAYS=6 THREAD_LOST_UPDATE=1 THREAD_COUNTEREXAMPLE=REPLAYED SYNCHRONIZATION=PASS LOCK_CYCLE=REFUTED SCHEDULES=20 RMW_SCHEDULES=6 LOST_UPDATE_SCHEDULES=4 SEARCH=UNKNOWN:SEARCH_TRUNCATED/, out)
       puts out.strip
     end
   end

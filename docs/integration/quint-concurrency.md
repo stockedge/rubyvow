@@ -44,18 +44,48 @@ submitted per-actor event streams in order. The fixture checks 20 schedules
 for two three-event streams and all 6 read/write interleavings for two actors,
 then replays a lost-update witness on real Ruby threads one event at a time.
 The replay compares the observed trace with the witness and reports the
-resulting shared value. A supplied access trace is audited for a common lock;
+resulting shared value. The fixture also replays all six read/write schedules
+against PostgreSQL through two checked-out connections. For each schedule, it
+compares the observed event trace and final counter value with the finite model.
+the output marker `DB_SCHEDULE_REPLAYS=6` records completion. The worker queues
+grant one event at a time. Queue handshakes have 15 second timeouts and worker
+cancellation cleanup has a one second join bound. A supplied
+access trace is audited for a common lock;
 the fixture also records a real opposing Mutex lock request with `try_lock` so
 it can inspect a bounded cycle without hanging. A schedule cap of five must
 return `UNKNOWN:SEARCH_TRUNCATED`, never a complete result.
 
-These are finite schedule and fixture checks. They do not prove all Ruby
-memory-model schedules, fairness, arbitrary thread programs, or general SQL
-isolation behavior. A unit pass of
+The runtime model accepts at most 32 actors, 256 total events, and 10,000
+schedules per enumeration request. This fixture uses two actors and two ordered
+events per actor for the six read/write schedules, and two actors with three
+ordered events each for the 20 event schedules. Replay uses Ruby threads,
+queues, and explicit per-event acknowledgements. It tests the ordering provided
+by those queue handshakes and the PostgreSQL statement results observed from
+the configured server.
+It assumes the local PostgreSQL server honors its configured transaction and
+statement semantics, that the two pool checkouts are distinct connections, and
+that each bounded worker responds within 15 seconds. These are real-environment
+assumptions, not a general Ruby or database memory model. The harness assumes no
+fairness and makes no claim about unbounded progress. These are finite schedule
+and fixture checks. They do not prove all Ruby memory-model schedules,
+arbitrary thread programs, or general SQL isolation behavior. A unit pass of
 [`concurrency_model_test.rb`](../../test/runtime/concurrency_model_test.rb)
 does not replace T34's two-connection PostgreSQL control. The repository docs
 do not claim a retained successful T34 run unless its explicit environment
 and no-skip output are recorded separately.
+
+`RubyVow::Runtime::RactorOwnership.check(events, bound:)` checks an explicit
+ownership trace. A `create` event names an actor and object and may set
+`shareable: true`. A `send` event uses `mode: "immutable"` for shareable values
+or `mode: "move"` to transfer mutable ownership. The optional `from` field on
+`send` and `use` selects a named sender alias, so a trace can show stale-alias
+use after moving an object. For example, create object `buf` for actor `A` with
+`name: "local"`, send it from `"local"` to actor `B` with `mode: "move"`, then
+use it from `"local"` again to check that the sender alias was revoked. The
+checker models only the supplied event order and ownership rules. It does not
+claim to explore arbitrary Ractor scheduling. The `compare_cruby` control tests
+immutable transfer, mutable move invalidation, and that moving a shareable
+object retains the sender reference.
 
 Example environment for a dedicated local PostgreSQL cluster:
 

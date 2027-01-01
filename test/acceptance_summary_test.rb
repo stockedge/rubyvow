@@ -375,7 +375,7 @@ class AcceptanceSummaryTest < Minitest::Test
 
   def test_runtime_ownership_and_linear_regressions_are_registered_for_acceptance_and_replay
     expected = {
-      "concurrency" => %w[test/named/concurrency_test.rb test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],
+      "concurrency" => %w[test/named/concurrency_test.rb test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb test/runtime/ractor_ownership_test.rb],
       "linear" => %w[test/named/linear_test.rb],
       "ownership" => %w[test/named/ownership_test.rb test/conformance/T29_exception_unwinding_regression_test.rb]
     }
@@ -384,7 +384,7 @@ class AcceptanceSummaryTest < Minitest::Test
       "linear" => %w[test/conformance/T42_test.rb],
       "ownership" => %w[test/conformance/T29_test.rb]
     }
-    %w[lib/rubyvow/build.rb lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb
+    %w[lib/rubyvow/build.rb lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb lib/rubyvow/runtime/ractor_ownership.rb
        lib/rubyvow/runtime/linear_resources.rb lib/rubyvow/analysis/linear_resources.rb].each do |path|
       assert_includes RubyVow::Core::CHECKER_FILES, path
     end

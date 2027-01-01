@@ -72,7 +72,7 @@ module RubyVow
       frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb analysis/yield_counts.rb
     ].freeze
     NAMED_SUITE_ADDITIONAL_TESTS = {
-      "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],
+      "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb test/runtime/ractor_ownership_test.rb],
       "ownership" => %w[test/conformance/T29_exception_unwinding_regression_test.rb]
     }.freeze
     NAMED_SUITE_NESTED_TESTS = {
