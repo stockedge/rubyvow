@@ -51,7 +51,9 @@ module RubyVow
                    '1.2'
                  elsif %w[ensures_commit ensures_rollback].include?(word) && line.match?(/\A(?:ensures_commit|ensures_rollback)\b/)
                    '1.2'
-                 elsif %w[owned readonly immutable linear].include?(word) &&
+                 elsif word == 'linear' && line.match?(/(?:\A|:\s*)linear\s+[A-Z]\w*/)
+                   '2.0'
+                 elsif %w[owned readonly immutable].include?(word) &&
                        line.match?(/(?:\A|:\s*)(?:owned|readonly|immutable|linear)\s+[A-Z]\w*/)
                    '1.2'
                  elsif word == 'borrow' && line.match?(/\Aborrow\s+(?:mut\s+)?[a-z_]\w*/)

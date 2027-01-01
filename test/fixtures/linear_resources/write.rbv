@@ -1,0 +1,6 @@
+# rubyvow: 2.0
+verified def write(handle: linear Handle, payload: String) -> Bool
+  defer Handles.close(move(handle))
+  Handles.write(borrow(handle), payload)
+  true
+end

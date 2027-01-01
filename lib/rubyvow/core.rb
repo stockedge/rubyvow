@@ -45,12 +45,13 @@ module RubyVow
       lib/rubyvow/spec_diff.rb lib/rubyvow/spec_packages.rb lib/rubyvow/version.rb
       lib/rubyvow/rails/active_record.rb lib/rubyvow/rails/snapshot.rb
       lib/rubyvow/runtime/boundary.rb lib/rubyvow/runtime/resources.rb lib/rubyvow/runtime/result.rb
+      lib/rubyvow/runtime/linear_resources.rb
       lib/rubyvow/runtime/services.rb lib/rubyvow/runtime/tasks.rb
       lib/rubyvow/frontend/source.rb
       lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
-      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
+      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
       lib/rubyvow/verification/loop_checker.rb

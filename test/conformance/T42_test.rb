@@ -4,6 +4,11 @@ require "minitest/autorun"
 require "weakref"
 require "rubyvow/runtime/resources"
 require "rubyvow/analysis/services"
+require "rubyvow/analysis/linear_resources"
+require "rubyvow/runtime/linear_resources"
+require "rubyvow/cli"
+require "json"
+require "tmpdir"
 
 class T42LinearCleanupTest < Minitest::Test
   Runtime = RubyVow::Runtime
@@ -80,6 +85,110 @@ class T42LinearCleanupTest < Minitest::Test
     ] }])
     assert_equal "REFUTED", used.fetch("status")
     assert_includes used.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_USE_AFTER_DEFER"
+  end
+
+  def test_actual_rubyv_source_is_analyzed_and_executed_with_manifest_allowlist
+    source_path = File.expand_path("../fixtures/linear_resources/write.rbv", __dir__)
+    source = File.read(source_path)
+    allowed = %w[Handles.close Handles.write]
+    report = RubyVow::Analysis::LinearResources.analyze_file(source_path, allowed_operations: allowed)
+    assert_equal "TESTED", report.fetch("status")
+    assert_equal true, report.fetch("source_derived")
+    assert_equal "write", report.fetch("target")
+
+    events = []
+    handle = Object.new
+    handles = Object.new
+    handles.define_singleton_method(:write) { |received, payload| events << [:write, received, payload]; true }
+    handles.define_singleton_method(:close) { |received| events << [:close, received] }
+    assert_equal true, Runtime::LinearScope.new.execute_source(source,
+      bindings: { handle: handle, payload: "data", Handles: handles }, target: "write",
+      allowed_operations: allowed)
+    assert_equal [[:write, handle, "data"], [:close, handle]], events
+  end
+
+  def test_actual_source_cli_requires_manifest_allowlist_and_rejects_unknown_operations
+    source_path = File.expand_path("../fixtures/linear_resources/write.rbv", __dir__)
+    Dir.mktmpdir do |directory|
+      manifest = File.join(directory, "allow.json")
+      File.write(manifest, JSON.generate(allowed_operations: %w[Handles.close Handles.write]))
+      out, = capture_io do
+        assert_equal 0, RubyVow::CLI.run(["resources", source_path, "--manifest", manifest, "--format", "json"])
+      end
+      assert_equal "TESTED", JSON.parse(out).fetch("status")
+      File.write(manifest, JSON.generate(allowed_operations: ["Handles.close"]))
+      out, = capture_io do
+        assert_equal 3, RubyVow::CLI.run(["resources", source_path, "--manifest", manifest, "--format", "json"])
+      end
+      assert_equal "UNKNOWN", JSON.parse(out).fetch("status")
+      File.write(manifest, "[]")
+      out, = capture_io do
+        assert_equal 2, RubyVow::CLI.run(["resources", source_path, "--manifest", manifest, "--format", "json"])
+      end
+      assert_equal "ERROR", JSON.parse(out).fetch("status")
+    end
+  end
+
+  def test_source_runner_rejects_linear_aliasing_and_normalized_binding_collisions
+    source = "# rubyvow: 2.0\nverified def write(left: linear Handle, right: linear Handle) -> Bool\n  defer Handles.close(move(left))\n  defer Handles.close(move(right))\n  true\nend\n"
+    shared = Object.new
+    error = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(source, bindings: { left: shared, right: shared },
+        target: "write", allowed_operations: ["Handles.close"])
+    end
+    assert_match(/one mutable object/, error.message)
+    collision = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(source, bindings: { left: shared, "left" => Object.new, right: Object.new },
+        target: "write", allowed_operations: ["Handles.close"])
+    end
+    assert_match(/collide after string normalization/, collision.message)
+  end
+
+  def test_source_errdefer_runs_only_for_explicit_exception_exit
+    exceptional = "# rubyvow: 2.0\nverified def fail(handle: linear Handle) -> Bool\n  errdefer Handles.close(move(handle))\n  raise \"boom\"\nend\n"
+    allowed = ["Handles.close"]
+    assert_equal "TESTED", RubyVow::Analysis::LinearResources.analyze_source(exceptional,
+      allowed_operations: allowed).fetch("status")
+    events = []
+    handle = Object.new
+    handles = Object.new
+    handles.define_singleton_method(:close) { |received| events << received }
+    error = assert_raises(RuntimeError) do
+      Runtime::LinearScope.new.execute_source(exceptional, bindings: { handle: handle, Handles: handles },
+        target: "fail", allowed_operations: allowed)
+    end
+    assert_equal "boom", error.message
+    assert_equal [handle], events
+
+    normal = exceptional.sub('raise "boom"', 'true')
+    assert_equal "REFUTED", RubyVow::Analysis::LinearResources.analyze_source(normal,
+      allowed_operations: allowed).fetch("status")
+  end
+
+  def test_malformed_or_unallowlisted_resource_source_fails_closed
+    malformed = "# rubyvow: 2.0\nverified def write(handle: linear Handle) -> Bool\n true\nend\nextra\n"
+    report = RubyVow::Analysis::LinearResources.analyze_source(malformed, allowed_operations: [])
+    assert_equal "UNKNOWN", report.fetch("status")
+    assert_equal "LINEAR_SOURCE_METHOD", report.fetch("errors").first.fetch("code")
+
+    branch = "# rubyvow: 2.0\nverified def write(handle: linear Handle) -> Bool\n if true\n true\n end\nend\n"
+    report = RubyVow::Analysis::LinearResources.analyze_source(branch, allowed_operations: [])
+    assert_equal "UNKNOWN", report.fetch("status")
+    assert_equal "LINEAR_SOURCE_CONTROL_FLOW", report.fetch("errors").first.fetch("code")
+  end
+
+  def test_lowerer_rejects_non_single_method_shape_implicit_rescue_and_multi_value_return
+    extra_top_level = RubyVow::Analysis::LinearResources.lower("true\nend; Object.new")
+    assert_equal "UNKNOWN", extra_top_level.fetch(:status)
+    assert_equal "LINEAR_SOURCE_PARSE", extra_top_level.fetch(:code)
+
+    implicit_rescue = RubyVow::Analysis::LinearResources.lower("true\nrescue\nfalse")
+    assert_equal "UNKNOWN", implicit_rescue.fetch(:status)
+    assert_equal "LINEAR_SOURCE_CONTROL_FLOW", implicit_rescue.fetch(:code)
+
+    multi_return = RubyVow::Analysis::LinearResources.lower("return true, false")
+    assert_equal "UNKNOWN", multi_return.fetch(:status)
+    assert_equal "LINEAR_SOURCE_RETURN", multi_return.fetch(:code)
   end
 
   def test_nonlocal_break_and_return_run_reverse_cleanup_and_preserve_primary_error

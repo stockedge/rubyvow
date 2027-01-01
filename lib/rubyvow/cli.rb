@@ -8,6 +8,7 @@ require "fileutils"
 require_relative "evidence_checker"
 require_relative "spec_diff"
 require_relative "analysis/source_effects"
+require_relative "analysis/linear_resources"
 require_relative "consumers"
 require_relative "spec_packages"
 require_relative "analysis/property_cli"
@@ -17,7 +18,7 @@ require_relative "build"
 module RubyVow
   module CLI
     EXIT = Consumers::EXIT_CODES
-    COMMANDS = %w[init build check effects verify prove infer spec-diff equiv prove-equivalent assumptions report proof-report lsp specs pbt model-check counterexample synthesize repair].freeze
+    COMMANDS = %w[init build check effects resources verify prove infer spec-diff equiv prove-equivalent assumptions report proof-report lsp specs pbt model-check counterexample synthesize repair].freeze
 
     def self.run(argv)
       args = argv.dup
@@ -126,6 +127,26 @@ module RubyVow
       end
       if command == "build"
         return opts[:verified] ? build_verified(opts) : build_plain(args, opts)
+      end
+      if command == "resources"
+        path = args.shift
+        unless path && File.file?(path) && opts[:manifest] && File.file?(opts[:manifest])
+          return emit({ schema: 1, status: "ERROR", errors: [{ code: "LINEAR_SOURCE_INPUT", message: "resources requires a .rbv source and --manifest JSON allowlist" }] }, 2, opts[:format])
+        end
+        begin
+          manifest = JSON.parse(File.read(opts[:manifest]), allow_duplicate_key: false)
+          raise ArgumentError, "resource manifest must be a JSON object" unless manifest.is_a?(Hash)
+          allowed = manifest.fetch("allowed_operations")
+          unless allowed.is_a?(Array) && allowed.all? { |item| item.is_a?(String) }
+            raise ArgumentError, "allowed_operations must be an array of operation names"
+          end
+          result = stringify_keys(Analysis::LinearResources.analyze_file(path, allowed_operations: allowed))
+          result["command"] = "resources"
+          code = { "TESTED" => 0, "REFUTED" => 1, "UNKNOWN" => 3 }.fetch(result["status"], 4)
+          return emit(result, code, opts[:format])
+        rescue JSON::ParserError, KeyError, ArgumentError => error
+          return emit({ schema: 1, status: "ERROR", errors: [{ code: "LINEAR_MANIFEST_INVALID", message: error.message }] }, 2, opts[:format])
+        end
       end
       if command == "spec-diff"
         old_path, new_path = args.shift(2)
