@@ -326,9 +326,18 @@ class MutationCorpusSoundnessTest < Minitest::Test
         gate_ready = Queue.new
         gate_release = Queue.new
         emitted = Queue.new
+        check_calls = Queue.new
+        check_mutex = Mutex.new
+        check_count = 0
         gate = lambda do |**_arguments|
-          gate_ready << true
-          gate_release.pop
+          number = check_mutex.synchronize do
+            check_count += 1
+          end
+          check_calls << number
+          if number == 1
+            gate_ready << true
+            gate_release.pop(timeout: 5)
+          end
           { status: "VALID", valid: true, dependency_closure: ["controlled-stage-race"], generated_artifacts: [], errors: [] }
         end
         emit = lambda do |payload, code, _format|
@@ -337,16 +346,46 @@ class MutationCorpusSoundnessTest < Minitest::Test
         end
         opts = { verified: true, evidence: evidence_path, manifest: manifest_path,
           output: output, format: "json" }
+        workers = []
+        holder_finished = false
+        race_result = nil
         with_stub(RubyVow::DependencyClosure, :check, gate) do
           with_stub(RubyVow::CLI, :emit, emit) do
-            workers = 2.times.map { Thread.new { RubyVow::CLI.build_verified(opts) } }
-            2.times { gate_ready.pop }
-            before_release&.call
-            2.times { gate_release << true }
-            values = workers.map(&:value)
-            [values, 2.times.map { emitted.pop }]
+            begin
+              holder = Thread.new { RubyVow::CLI.build_verified(opts) }
+              workers << holder
+              gate_ready.pop(timeout: 5) || raise("publication holder did not reach dependency check")
+              raise "holder check was not recorded" unless check_calls.pop(timeout: 5) == 1
+              contender = Thread.new { RubyVow::CLI.build_verified(opts) }
+              workers << contender
+              loser = emitted.pop(timeout: 5) || raise("contending publisher did not return")
+              raise "contender unexpectedly entered dependency checker" unless check_calls.empty?
+              before_release&.call
+              gate_release << true
+              holder_result = emitted.pop(timeout: 5) || raise("publication holder did not finish")
+              if before_release
+                expected_calls = 1
+              else
+                raise "holder did not perform its pre-publication dependency recheck" unless check_calls.pop(timeout: 5) == 2
+                expected_calls = 2
+              end
+              workers.each { |worker| worker.join(5) }
+              raise "publication worker did not join" if workers.any?(&:alive?)
+              holder_finished = true
+              raise "checker call count changed" unless check_mutex.synchronize { check_count } == expected_calls
+              race_result = [[loser.last, holder_result.last], [loser, holder_result]]
+            ensure
+              gate_release << true unless holder_finished
+              workers.each { |worker| worker.join(5) }
+              if workers.any?(&:alive?)
+                workers.select(&:alive?).each(&:kill)
+                workers.each(&:join)
+                raise "publication race workers failed to stop before fixture cleanup"
+              end
+            end
           end
         end
+        race_result
       end
 
       Dir.mktmpdir("rubyvow-f10-race-", File.join(ROOT, "work")) do |race_root|
@@ -362,9 +401,11 @@ class MutationCorpusSoundnessTest < Minitest::Test
         _codes, outcomes = run_race.call(relative, one_winner_path)
         statuses = outcomes.map { |payload, _code| payload.fetch(:status) }
         assert_equal 1, statuses.count("VERIFIED_BUILD_STAGED"), statuses.inspect
-        assert_equal 1, statuses.count("ERROR"), statuses.inspect
+        assert_equal 1, statuses.count("UNKNOWN"), statuses.inspect
+        assert outcomes.any? { |payload, _code| payload.dig(:errors, 0, :code) == "BUILD_OUTPUT_LOCKED" }
         assert_equal "module RaceInput; VALUE = 1; end\n", File.read(File.join(one_winner_path, relative))
         assert_empty Dir.glob("#{one_winner_path}.stage-*")
+        refute File.exist?("#{one_winner_path}.lock")
 
         changed_source = File.join(race_root, "changed.rb")
         File.write(changed_source, "module RaceInput; VALUE = 3; end\n")
@@ -375,9 +416,11 @@ class MutationCorpusSoundnessTest < Minitest::Test
         changed_output = File.join(race_root, "changed-output")
         _codes, changed_outcomes = run_race.call(changed_relative, changed_output,
           before_release: -> { File.write(changed_source, "module RaceInput; VALUE = 4; end\n") })
-        assert changed_outcomes.all? { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") }
+        assert_equal 1, changed_outcomes.count { |payload, _code| payload.fetch(:status) == "UNKNOWN" }
+        assert_equal 1, changed_outcomes.count { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") }
         refute File.exist?(changed_output)
         assert_empty Dir.glob("#{changed_output}.stage-*")
+        refute File.exist?("#{changed_output}.lock")
       end
       race_observation = outcomes.map do |payload, race_code|
         { "status" => payload.fetch(:status), "exit_code" => race_code,
@@ -395,15 +438,16 @@ class MutationCorpusSoundnessTest < Minitest::Test
           ("BUILD_SOURCE_DIGEST_CHANGED" if changed_outcomes.any? { |payload, _code| payload.dig(:errors, 0, :message).include?("build source digest changed") })
         ].compact.uniq,
         controls: { "one_concurrent_winner" => outcomes.count { |payload, _code| payload.fetch(:status) == "VERIFIED_BUILD_STAGED" } == 1,
-          "post_gate_source_mutation_rejected" => changed_outcomes.all? { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") } },
-        rejected: "two concurrent promotions produce one winner; post-check source mutation rejects both",
+          "post_gate_source_mutation_rejected" => changed_outcomes.count { |payload, code| code == 2 && payload.dig(:errors, 0, :message).include?("build source digest changed") } == 1 &&
+            changed_outcomes.count { |payload, _code| payload.fetch(:status) == "UNKNOWN" && payload.dig(:errors, 0, :code) == "BUILD_OUTPUT_LOCKED" } == 1 },
+        rejected: "one publisher holds the output lock, the contender is rejected, and source mutation blocks the holder before staging",
         details: { "path" => "input.rb", "digest_before_change" => digest,
           "digest_after_change" => Digest::SHA256.file(source).hexdigest, "mixed_run_rejected" => mixed.dig(:errors, 0, :code),
           "dependency_digest_changed" => true, "staging_created" => File.exist?(output_path),
           "concurrent_gate" => "DependencyClosure.check is stubbed VALID to isolate source staging race only",
           "race_result" => race_observation,
           "post_gate_mutation_result" => changed_observation,
-          "post_gate_mutation" => "both concurrent build source digest rechecks fail before rename" })
+          "post_gate_mutation" => "the locked publisher detects the changed source before staging; the contender is rejected by the lock" })
     end
   end
 
@@ -469,6 +513,8 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal "INCOMPLETE", summary.fetch("status")
     assert_equal 1, summary.fetch("observed_count")
     assert_equal 11, summary.fetch("missing_ids").length
+    assert_equal 12, summary.fetch("surviving_mutant_count")
+    assert_equal RubyVow::Soundness::MutationCorpus::IDS, summary.fetch("surviving_mutant_ids")
     assert_equal false, summary.fetch("protected_replay_complete")
     assert_equal false, summary.fetch("general_soundness_theorem_replayed")
     assert_equal %w[target_code checker], summary.fetch("mutation_groups").keys
@@ -491,9 +537,40 @@ class MutationCorpusSoundnessTest < Minitest::Test
     assert_equal "INCOMPLETE", misclassified.fetch("status")
     assert_equal %w[F01 F05], misclassified.fetch("mutation_groups").fetch("target_code").fetch("required_ids")
     assert_equal false, misclassified.fetch("mutation_groups").fetch("target_code").fetch("complete")
+    assert_equal 12, misclassified.fetch("surviving_mutant_count")
     assert_equal %w[F01 F05], misclassified.fetch("reason_mismatches").map { |item| item.fetch("id") } & %w[F01 F05]
     unexpected = fabricated + [fabricated.first.merge("id" => "F99")]
     assert_includes RubyVow::Soundness::MutationCorpus.summarize(unexpected).fetch("unexpected_ids"), "F99"
+  end
+
+  def test_summary_separates_program_mutants_from_verifier_faults_and_counts_survivors
+    complete_records = RubyVow::Soundness::MutationCorpus::IDS.map do |id|
+      definition = RubyVow::Soundness::MutationCorpus.case!(id)
+      statuses = Array(definition[:required_statuses]) + Array(definition[:acceptable_statuses]).first(1)
+      controls = Array(definition[:required_controls]).to_h { |name| [name, true] }
+      RubyVow::Soundness::MutationCorpus.evidence(id, observed: "observed", fired: true, rejected: "rejected",
+        reason_codes: Array(definition[:required_reason_codes]), statuses: statuses, controls: controls)
+    end
+    complete = RubyVow::Soundness::MutationCorpus.summarize(complete_records)
+    assert_equal "FINITE_CONTROLS_TESTED", complete.fetch("status")
+    assert_equal 2, complete.dig("detected_by_category", "program_mutations", "required_count")
+    assert_equal 2, complete.dig("detected_by_category", "program_mutations", "detected_count")
+    assert_equal 10, complete.dig("detected_by_category", "verifier_faults", "required_count")
+    assert_equal 10, complete.dig("detected_by_category", "verifier_faults", "detected_count")
+    assert_equal [], complete.fetch("surviving_mutant_ids")
+    assert_equal 0, complete.fetch("surviving_mutant_count")
+
+    survivor = complete_records.map(&:dup)
+    survivor.find { |record| record.fetch("id") == "F01" }["mutation_fired"] = false
+    failed = RubyVow::Soundness::MutationCorpus.summarize(survivor)
+    assert_equal "INCOMPLETE", failed.fetch("status")
+    assert_equal ["F01"], failed.fetch("surviving_mutant_ids")
+    assert_equal 1, failed.dig("detected_by_category", "program_mutations", "detected_count")
+
+    wrong_expected = complete_records.map(&:dup)
+    wrong_expected.find { |record| record.fetch("id") == "F05" }["expected"] = "REFUTED"
+    stale = RubyVow::Soundness::MutationCorpus.summarize(wrong_expected)
+    assert_equal ["F05"], stale.fetch("surviving_mutant_ids")
   end
 
   def test_invalidation_and_recovery_use_isolated_scratch_evidence

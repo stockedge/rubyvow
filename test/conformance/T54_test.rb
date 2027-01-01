@@ -10,9 +10,94 @@ require "tmpdir"
 require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/soundness/mutation_corpus"
 require_relative "../../lib/rubyvow/ledger"
+require_relative "../../lib/rubyvow/verification/recovery"
 
 class T54FaultControlsTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
+
+  def test_unknown_checker_impact_invalidates_checker_version_and_reverse_consumers
+    checker = "c" * 64
+    obligations = [
+      { "id" => "base", "dependency_ids" => [], "checker_digest" => checker },
+      { "id" => "consumer", "dependency_ids" => ["base"], "checker_digest" => checker },
+      { "id" => "unrelated", "dependency_ids" => [], "checker_digest" => checker },
+      { "id" => "other-version", "dependency_ids" => [], "checker_digest" => "d" * 64 }
+    ]
+    known = RubyVow::Verification::Quarantine.plan_recovery(obligations: obligations,
+      roots: ["base"], checker_digest: checker, impact_known: true)
+    assert_equal ["base", "consumer"], known.fetch(:stale_ids)
+    unknown = RubyVow::Verification::Quarantine.plan_recovery(obligations: obligations,
+      roots: ["base"], checker_digest: checker, impact_known: false)
+    assert_equal "CHECKER_WIDE", unknown.fetch(:impact)
+    assert_equal %w[base consumer unrelated], unknown.fetch(:stale_ids)
+    refute_includes unknown.fetch(:stale_ids), "other-version"
+    incomplete_identity = obligations.map(&:dup)
+    incomplete_identity.last.delete("checker_digest")
+    conservative = RubyVow::Verification::Quarantine.plan_recovery(obligations: incomplete_identity,
+      roots: ["base"], checker_digest: checker, impact_known: false)
+    assert_equal %w[base consumer other-version unrelated], conservative.fetch(:stale_ids)
+    empty_known = RubyVow::Verification::Quarantine.plan_recovery(obligations: obligations,
+      roots: [], checker_digest: checker, impact_known: true)
+    assert_equal "RECOVERY_IMPACT_ROOTS_EMPTY", empty_known.fetch(:reason_code)
+    duplicate = RubyVow::Verification::Recovery.invalidation_set(obligations: obligations + [obligations.first],
+      roots: ["base"], checker_digest: checker, impact_known: false)
+    assert_equal "RECOVERY_DUPLICATE_ID", duplicate.fetch(:reason_code)
+    malformed_edge = obligations.map(&:dup)
+    malformed_edge[1] = malformed_edge[1].merge("dependency_ids" => ["absent"])
+    assert_equal "RECOVERY_DEPENDENCY_EDGE_INVALID",
+      RubyVow::Verification::Recovery.invalidation_set(obligations: malformed_edge,
+        roots: ["base"], checker_digest: checker, impact_known: false).fetch(:reason_code)
+  end
+
+  def test_recovery_replays_old_witnesses_then_all_replacements_before_restore
+    events = []
+    items = [{ "id" => "base" }, { "id" => "consumer" }]
+    plan = RubyVow::Verification::Quarantine.plan_recovery(obligations: [
+      { "id" => "base", "dependency_ids" => [], "checker_digest" => "e" * 64 },
+      { "id" => "consumer", "dependency_ids" => ["base"], "checker_digest" => "e" * 64 }
+    ], roots: ["base"], checker_digest: "e" * 64, impact_known: true)
+    result = RubyVow::Verification::Recovery.replay_before_restore(items: items,
+      plan: plan, old_witnesses: [{ "id" => "old-counterexample" }],
+      replay_old: ->(witness) { events << [:old, witness.fetch("id")]; true },
+      replay_new: ->(item) { events << [:new, item.fetch("id")]; true })
+    assert_equal "RECOVERY_REPLAYED", result.fetch(:status)
+    assert_equal [[:old, "old-counterexample"], [:new, "base"], [:new, "consumer"]], events
+    assert_equal %w[base consumer], result.fetch(:restored_ids)
+    narrowed = plan.merge("stale_ids" => ["base"])
+    rejected_narrow_plan = RubyVow::Verification::Recovery.replay_before_restore(items: items,
+      plan: narrowed, old_witnesses: [{ "id" => "old-counterexample" }],
+      replay_old: ->(_witness) { true }, replay_new: ->(_item) { true })
+    assert_equal "RECOVERY_INPUT_INVALID", rejected_narrow_plan.fetch(:reason_code)
+    assert_empty rejected_narrow_plan.fetch(:restored_ids)
+  end
+
+  def test_old_witness_failure_or_partial_replacement_replay_blocks_every_restore
+    items = [{ "id" => "base" }, { "id" => "consumer" }]
+    replacement_calls = 0
+    plan = RubyVow::Verification::Quarantine.plan_recovery(obligations: [
+      { "id" => "base", "dependency_ids" => [], "checker_digest" => "f" * 64 },
+      { "id" => "consumer", "dependency_ids" => ["base"], "checker_digest" => "f" * 64 }
+    ], roots: ["base"], checker_digest: "f" * 64, impact_known: true)
+    failed_old = RubyVow::Verification::Recovery.replay_before_restore(items: items,
+      plan: plan, old_witnesses: [{ "id" => "old" }],
+      replay_old: ->(_witness) { false }, replay_new: ->(_item) { flunk "replacement replay ran before old witness replay" })
+    assert_equal "RECOVERY_OLD_WITNESS_REPLAY_FAILED", failed_old.fetch(:reason_code)
+    assert_empty failed_old.fetch(:restored_ids)
+
+    missing_old = RubyVow::Verification::Recovery.replay_before_restore(items: items,
+      plan: plan, old_witnesses: [], replay_old: ->(_witness) { true },
+      replay_new: ->(_item) { flunk "replacement replay ran without the historical witness" })
+    assert_equal "RECOVERY_OLD_WITNESS_MISSING", missing_old.fetch(:reason_code)
+    assert_empty missing_old.fetch(:restored_ids)
+
+    failed_new = RubyVow::Verification::Recovery.replay_before_restore(items: items,
+      plan: plan, old_witnesses: [{ "id" => "old" }],
+      replay_old: ->(_witness) { true },
+      replay_new: ->(_item) { replacement_calls += 1; replacement_calls == 1 })
+    assert_equal "RECOVERY_REPLACEMENT_REPLAY_FAILED", failed_new.fetch(:reason_code)
+    assert_empty failed_new.fetch(:restored_ids)
+    assert_equal 2, replacement_calls
+  end
 
   def test_f02_independent_prism_inventory_catches_deleted_early_return
     path = File.expand_path("../fixtures/t12_rails_policy/app/policies/document_policy.rb", __dir__)
@@ -91,11 +176,15 @@ class T54FaultControlsTest < Minitest::Test
       # Model the proof dependency graph recorded by this run. Invalidation
       # walks reverse edges so a changed base proof also stales every consumer.
       dependency_ids = keys.each_with_index.map do |id, index|
-        { "id" => id, "dependency_ids" => index.zero? ? [] : [keys[index - 1]] }
+        { "id" => id, "dependency_ids" => index.zero? ? [] : [keys[index - 1]],
+          "checker_digest" => report.fetch(:checker_digest) }
       end
       graph = RubyVow::DependencyClosure.dependency_graph(dependency_ids)
       assert_equal "VALID", graph.fetch(:status)
-      affected = RubyVow::DependencyClosure.reverse_dependency_closure(dependency_ids, [keys.first])
+      plan = RubyVow::Verification::Quarantine.plan_recovery(obligations: dependency_ids,
+        roots: [keys.first], checker_digest: report.fetch(:checker_digest), impact_known: true)
+      assert_equal "INVALIDATION_PLANNED", plan.fetch(:status)
+      affected = plan.fetch(:stale_ids)
       assert_equal keys.sort, affected.sort
 
       corrupted_report = RubyVow::EvidenceChecker.stringify(report)
@@ -149,6 +238,15 @@ class T54FaultControlsTest < Minitest::Test
       candidate = RubyVow::DependencyClosure.replay_candidate(report: recovered_report, manifest: manifest)
       assert_equal "CANDIDATE_REPLAYED", candidate.fetch(:status), candidate.inspect
       assert_equal false, candidate.fetch(:promotion_eligible)
+      restoration = RubyVow::Verification::Recovery.replay_before_restore(items: dependency_ids,
+        plan: plan, old_witnesses: [corrupted_report],
+        replay_old: lambda do |witness|
+          old_replay = RubyVow::EvidenceChecker.verify_isolated(source, witness)
+          !old_replay.fetch(:valid) && old_replay.fetch(:errors).include?("PROOF_CLAIM_MISMATCH:#{corrupted_obligation.fetch('id')}")
+        end,
+        replay_new: ->(_item) { candidate.fetch(:status) == "CANDIDATE_REPLAYED" && candidate.fetch(:valid) == true })
+      assert_equal "RECOVERY_REPLAYED", restoration.fetch(:status), restoration.inspect
+      assert_equal affected, restoration.fetch(:restored_ids)
       File.write(report_path, JSON.pretty_generate({ "report" => RubyVow::EvidenceChecker.stringify(recovered_report),
         "candidate_replay" => RubyVow::EvidenceChecker.stringify(candidate) }))
       ledger_items[0].dig("evidence")["sha256"] = Digest::SHA256.file(source).hexdigest

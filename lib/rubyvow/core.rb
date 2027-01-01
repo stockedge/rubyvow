@@ -60,7 +60,7 @@ module RubyVow
       lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
-      lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb
+      lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb lib/rubyvow/verification/recovery.rb
       lib/rubyvow/verification/process_runner.rb lean/RubyVow/KSemantics.lean lean/RubyVow/PrismBridge.lean lean/RubyVow/Soundness.lean
     ].freeze
 

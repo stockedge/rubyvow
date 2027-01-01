@@ -34,6 +34,10 @@ class ProtectedT54ReceiptTest < Minitest::Test
 
   def test_trusted_job_payload_builder_preserves_the_candidate_and_source_bindings
     binding = @payload.fetch('binding')
+    assert RubyVowTrustedCheckerJob.valid_mutation_summary?(@payload.fetch('mutation_summary'))
+    altered_summary = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
+    altered_summary.dig('detected_by_category', 'program_mutations')['detected_count'] = 1
+    refute RubyVowTrustedCheckerJob.valid_mutation_summary?(altered_summary)
     trusted_inventory = { 'files' => binding.fetch('source_files'), 'file_count' => binding.fetch('source_file_count'),
       'bytes' => binding.fetch('source_bytes'), 'sha256' => binding.fetch('source_inventory_sha256') }
     tests = @payload.fetch('suites').map do |item|
@@ -155,6 +159,23 @@ class ProtectedT54ReceiptTest < Minitest::Test
     summary = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
     summary.fetch('case_checks').last['status'] = 'FAILED'
     payload = @payload.merge('mutation_summary' => summary)
+    envelope = signed_envelope(payload)
+    result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
+      expected: expected_for(envelope, payload))
+    assert_equal 'MUTATION_SUMMARY_INVALID', result.fetch('reason_codes').first
+
+    survivor = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
+    survivor['surviving_mutant_ids'] = ['F01']
+    survivor['surviving_mutant_count'] = 1
+    payload = @payload.merge('mutation_summary' => survivor)
+    envelope = signed_envelope(payload)
+    result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
+      expected: expected_for(envelope, payload))
+    assert_equal 'MUTATION_SUMMARY_INVALID', result.fetch('reason_codes').first
+
+    mismatched_checks = JSON.parse(JSON.generate(@payload.fetch('mutation_summary')))
+    mismatched_checks.fetch('case_checks').first['observed_statuses'] = ['UNKNOWN']
+    payload = @payload.merge('mutation_summary' => mismatched_checks)
     envelope = signed_envelope(payload)
     result = Receipt.verify(envelope_bytes: envelope, public_key_bytes: @public_bytes,
       expected: expected_for(envelope, payload))

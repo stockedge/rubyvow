@@ -99,7 +99,8 @@ module RubyVow
           failed = record["category"] != definition.fetch(:category) || record["mutation_fired"] != true || record["observed"].nil? || record["observed"] == false ||
             record["observed"] == "" || record["rejection_evidence"].nil? || record["rejection_evidence"] == false ||
             record["rejection_evidence"] == "" || !missing_reasons.empty? || !missing_statuses.empty? ||
-            (!acceptable_statuses.empty? && matched_acceptable.empty?) || !missing_controls.empty?
+            (!acceptable_statuses.empty? && matched_acceptable.empty?) || !missing_controls.empty? ||
+            record["expected"] != definition.fetch(:expected) || record["layer"] != definition.fetch(:layer)
           { "id" => id, "category" => definition.fetch(:category), "mutation_fired" => record["mutation_fired"] == true,
             "expected" => definition[:expected], "required_reason_codes" => required_reasons,
             "observed_reason_codes" => actual_reasons, "missing_reason_codes" => missing_reasons,
@@ -107,7 +108,9 @@ module RubyVow
             "missing_statuses" => missing_statuses, "acceptable_statuses" => acceptable_statuses,
             "matched_acceptable_statuses" => matched_acceptable,
             "required_controls" => required_controls, "observed_controls" => actual_controls,
-            "missing_controls" => missing_controls, "status" => failed ? "FAILED" : "MATCHED" }
+            "missing_controls" => missing_controls,
+            "expected_metadata_matches" => record["expected"] == definition.fetch(:expected) && record["layer"] == definition.fetch(:layer),
+            "status" => failed ? "FAILED" : "MATCHED" }
         end
         reason_mismatches = case_checks.select { |item| item.fetch("status") != "MATCHED" }.map do |item|
           { "id" => item.fetch("id"), "missing_reason_codes" => item.fetch("missing_reason_codes"),
@@ -118,10 +121,18 @@ module RubyVow
         category_summary = CATEGORIES.to_h do |category|
           expected_ids = IDS.select { |id| CASES.fetch(id).fetch(:category) == category }
           matched_ids = case_checks.select { |item| item.fetch("category") == category && item.fetch("status") == "MATCHED" }.map { |item| item.fetch("id") }
+          surviving_ids = expected_ids - matched_ids
           [category, { "required_ids" => expected_ids, "observed_ids" => case_checks.select { |item| item.fetch("category") == category }.map { |item| item.fetch("id") },
             "matched_ids" => matched_ids, "required_count" => expected_ids.length, "observed_count" => matched_ids.length,
+            "detected_count" => matched_ids.length, "surviving_ids" => surviving_ids, "surviving_count" => surviving_ids.length,
             "complete" => matched_ids.sort == expected_ids.sort }]
         end
+        failed_ids = case_checks.select { |item| item.fetch("status") != "MATCHED" }.map { |item| item.fetch("id") }
+        surviving_ids = (missing + failed_ids).uniq.sort
+        detected_by_category = {
+          "program_mutations" => category_summary.fetch("target_code"),
+          "verifier_faults" => category_summary.fetch("checker")
+        }
         {
           "schema" => 1,
           "suite" => "T54 checker-mutants",
@@ -129,6 +140,9 @@ module RubyVow
           "cases" => by_id.values.sort_by { |item| item.fetch("id") },
           "case_checks" => case_checks,
           "mutation_groups" => category_summary,
+          "detected_by_category" => detected_by_category,
+          "surviving_mutant_ids" => surviving_ids,
+          "surviving_mutant_count" => surviving_ids.length,
           "reason_mismatches" => reason_mismatches,
           "required_count" => IDS.length,
           "observed_count" => by_id.length,

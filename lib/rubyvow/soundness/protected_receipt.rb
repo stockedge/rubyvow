@@ -211,6 +211,7 @@ module RubyVow
           summary['mutation_ids'] == ids && summary['required_count'] == ids.length && summary['observed_count'] == ids.length &&
           summary['all_mutations_fired'] == true && summary['missing_ids'] == [] && summary['unexpected_ids'] == [] &&
           summary['duplicate_ids'] == false && summary['reason_mismatches'] == [] && summary['protected_replay_complete'] == false &&
+          summary['surviving_mutant_ids'] == [] && summary['surviving_mutant_count'] == 0 &&
           summary['general_soundness_theorem_replayed'] == true && valid_pin?(summary['evidence_sha256']) &&
           summary.dig('general_soundness', 'status') == 'KERNEL_REPLAYED'
         cases = summary['case_checks']
@@ -221,6 +222,11 @@ module RubyVow
         recomputed = MutationCorpus.summarize(records)
         recomputed['status'] == 'FINITE_CONTROLS_TESTED' && recomputed['reason_mismatches'] == [] &&
           recomputed['observed_count'] == ids.length && recomputed['all_mutations_fired'] == true &&
+          summary['case_checks'] == recomputed['case_checks'] &&
+          summary['reason_mismatches'] == recomputed['reason_mismatches'] &&
+          summary['detected_by_category'] == recomputed['detected_by_category'] &&
+          summary['surviving_mutant_ids'] == recomputed['surviving_mutant_ids'] &&
+          summary['surviving_mutant_count'] == recomputed['surviving_mutant_count'] &&
           summary['mutation_groups'] == recomputed['mutation_groups'] &&
           valid_general_soundness_receipt?(summary['general_soundness'], binding)
       rescue StandardError

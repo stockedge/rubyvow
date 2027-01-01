@@ -5,6 +5,7 @@ require "digest"
 require "fileutils"
 require "securerandom"
 require "time"
+require_relative "recovery"
 
 module RubyVow
   module Verification
@@ -28,6 +29,15 @@ module RubyVow
         document["solvers"].any? { |entry| entry["fingerprint"] == fingerprint }
       rescue JSON::ParserError, SystemCallError
         true
+      end
+
+      # Calculate what a quarantined checker result invalidates without
+      # modifying the persisted solver quarantine registry. Unknown impact is
+      # conservative and may invalidate every obligation when checker identity
+      # metadata is incomplete.
+      def plan_recovery(obligations:, roots:, checker_digest:, impact_known:)
+        Recovery.invalidation_set(obligations: obligations, roots: roots,
+          checker_digest: checker_digest, impact_known: impact_known)
       end
 
       def record(reason_code:, details: {})

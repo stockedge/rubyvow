@@ -356,6 +356,11 @@ module RubyVowTrustedCheckerJob
       summary['unexpected_ids'] == [] && summary['duplicate_ids'] == false &&
       summary['reason_mismatches'] == [] && summary['case_checks'].is_a?(Array) &&
       summary['case_checks'].length == ids.length && summary['general_soundness_theorem_replayed'] == true &&
+      summary['surviving_mutant_ids'] == [] && summary['surviving_mutant_count'] == 0 &&
+      summary.dig('detected_by_category', 'program_mutations', 'required_count') == 2 &&
+      summary.dig('detected_by_category', 'program_mutations', 'detected_count') == 2 &&
+      summary.dig('detected_by_category', 'verifier_faults', 'required_count') == 10 &&
+      summary.dig('detected_by_category', 'verifier_faults', 'detected_count') == 10 &&
       summary.dig('mutation_groups', 'target_code', 'required_count') == 2 &&
       summary.dig('mutation_groups', 'target_code', 'observed_count') == 2 &&
       summary.dig('mutation_groups', 'target_code', 'complete') == true &&
@@ -363,7 +368,16 @@ module RubyVowTrustedCheckerJob
       summary.dig('mutation_groups', 'checker', 'observed_count') == 10 &&
       summary.dig('mutation_groups', 'checker', 'complete') == true &&
       summary.dig('general_soundness', 'status') == 'KERNEL_REPLAYED' &&
-      summary['protected_replay_complete'] == false
+      summary['protected_replay_complete'] == false && (begin
+        recomputed = RubyVow::Soundness::MutationCorpus.summarize(summary.fetch('cases'))
+        summary['case_checks'] == recomputed['case_checks'] &&
+          summary['reason_mismatches'] == recomputed['reason_mismatches'] &&
+          summary['detected_by_category'] == recomputed['detected_by_category'] &&
+          summary['surviving_mutant_ids'] == recomputed['surviving_mutant_ids'] &&
+          summary['surviving_mutant_count'] == recomputed['surviving_mutant_count'] &&
+          summary['mutation_groups'] == recomputed['mutation_groups'] &&
+          recomputed['status'] == 'FINITE_CONTROLS_TESTED'
+      end)
   rescue StandardError
     false
   end

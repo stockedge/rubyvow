@@ -240,11 +240,15 @@ module RubyVow
         end
         unless conflicts.empty?
           conflict_ids = conflicts.map { |obligation| obligation["id"] }
+          recovery_plan = RubyVow::Verification::Quarantine.plan_recovery(
+            obligations: Array(result["obligations"]), roots: conflict_ids,
+            checker_digest: result["checker_digest"], impact_known: false)
           persisted = RubyVow::Verification::Quarantine.record(reason_code: "SOLVER_REPLAY_CONFLICT",
             details: { "obligation_ids" => conflict_ids, "run_id" => result["run_id"] })
           result["status"] = "ERROR"
           result["quarantine"] = { "status" => persisted ? "QUARANTINED" : "QUARANTINE_PERSIST_FAILED",
-            "persisted" => persisted, "reason_code" => "SOLVER_REPLAY_CONFLICT", "obligation_ids" => conflict_ids }
+            "persisted" => persisted, "reason_code" => "SOLVER_REPLAY_CONFLICT", "obligation_ids" => conflict_ids,
+            "recovery_invalidation" => recovery_plan }
           result["errors"] = Array(result["errors"]) + [{ "code" => "SOLVER_REPLAY_CONFLICT", "message" => "Solver and independently replayed counterexample disagree; result quarantined" }]
           return emit(result, 4, opts[:format])
         end

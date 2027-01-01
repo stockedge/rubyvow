@@ -94,6 +94,11 @@ class T51SolverStatusAndConflictTest < Minitest::Test
       assert_equal "QUARANTINED", payload.dig("quarantine", "status")
       assert_equal true, payload.dig("quarantine", "persisted")
       assert_equal [obligation[:id]], payload.dig("quarantine", "obligation_ids")
+      assert_equal "INVALIDATION_PLANNED", payload.dig("quarantine", "recovery_invalidation", "status")
+      assert_equal "CHECKER_WIDE", payload.dig("quarantine", "recovery_invalidation", "impact")
+      assert_equal "SUPPLIED_OBLIGATION_INVENTORY", payload.dig("quarantine", "recovery_invalidation", "scope")
+      assert_equal true, payload.dig("quarantine", "recovery_invalidation", "followup_required")
+      assert_equal [obligation[:id]], payload.dig("quarantine", "recovery_invalidation", "stale_ids")
       assert File.file?(quarantine_path)
       assert_equal :unknown, RubyVow::Verification::Z3.new.check_unsat("(set-logic ALL)")[:status]
     ensure
