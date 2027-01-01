@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "tmpdir"
 require_relative "../../lib/rubyvow/core"
+require_relative "../../lib/rubyvow/evidence_checker"
 require_relative "../../lib/rubyvow/verification/lean"
 
 class T52ClosedProofAndFeasibilityTest < Minitest::Test
@@ -162,6 +163,75 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
       refute_nil witness
       assert_operator witness.fetch("n"), :>=, 0
       assert_operator witness.fetch("n"), :<=, 10
+    end
+  end
+
+  def test_zero_argument_large_integer_has_a_valid_nonvacuous_proof
+    huge = 2**100
+    with_source(<<~RBV) do |path|
+      # rubyvow: 1
+      class T52ZeroArgument
+        verified def self.large_constant() -> Integer
+          pure
+          ensures result == #{huge}
+          #{huge}
+        end
+      end
+    RBV
+      report = RubyVow::Core.check(path)
+      obligation = report[:obligations].fetch(0)
+      assert_equal 'SMT_VALID', obligation[:status], obligation.inspect
+      assert_equal true, obligation.dig(:evidence, :lean_valid)
+      assert_equal({}, obligation.dig(:evidence, :witness))
+      assert_includes obligation.dig(:evidence, :lean_source), 'theorem rubyvow_admissible : True'
+      assert_equal huge, obligation.dig(:evidence, :entry_exit_witness, :value)
+      isolated = RubyVow::EvidenceChecker.verify_isolated(path, RubyVow::EvidenceChecker.stringify(report))
+      assert isolated[:valid], isolated.inspect
+      assert_equal 'UNKNOWN', isolated[:decision]
+    end
+  end
+
+  def test_zero_argument_false_large_post_has_a_concrete_refutation
+    huge = 2**100
+    with_source(<<~RBV) do |path|
+      # rubyvow: 1
+      class T52ZeroArgumentFalsePost
+        verified def self.large_constant() -> Integer
+          pure
+          ensures result == #{huge + 1}
+          #{huge}
+        end
+      end
+    RBV
+      report = RubyVow::Core.check(path)
+      obligation = report[:obligations].fetch(0)
+      assert_equal 'REFUTED', obligation[:status], obligation.inspect
+      assert_equal({ 'result' => huge }, obligation[:counterexample])
+      isolated = RubyVow::EvidenceChecker.verify_isolated(path, RubyVow::EvidenceChecker.stringify(report))
+      assert isolated[:valid], isolated.inspect
+      assert_equal 'REFUTED', isolated[:decision]
+    end
+  end
+
+  def test_parametric_closed_integer_post_replays_with_int_literals
+    huge = 2**100
+    with_source(<<~RBV) do |path|
+      # rubyvow: 1
+      class T52ParametricClosedInteger
+        verified def self.large_constant(unused: Integer) -> Integer
+          pure
+          ensures result == #{huge}
+          #{huge}
+        end
+      end
+    RBV
+      report = RubyVow::Core.check(path)
+      obligation = report[:obligations].fetch(0)
+      assert_equal 'SMT_VALID', obligation[:status], obligation.inspect
+      assert_includes obligation.dig(:evidence, :lean_source), "(#{huge} : Int)"
+      isolated = RubyVow::EvidenceChecker.verify_isolated(path, RubyVow::EvidenceChecker.stringify(report))
+      assert isolated[:valid], isolated.inspect
+      assert_equal 'UNKNOWN', isolated[:decision]
     end
   end
 

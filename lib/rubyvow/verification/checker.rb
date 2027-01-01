@@ -528,13 +528,26 @@ module RubyVow
         vars = params.map { |p| "(#{p} : #{types[p] == 'Bool' ? 'Bool' : 'Int'})" }.join(' ')
         out = ['import Std', 'set_option autoImplicit false']
         proof = params.select { |p| types[p] == 'Bool' }.map { |p| "cases #{p} <;> " }.join + 'simp_all <;> omega'
-        posts.each_with_index { |post, i| out << "theorem rubyvow_post_#{i + 1} #{vars} (hpre : #{pre.lean}) : #{post.lean} := by #{proof}" }
-        out << "theorem rubyvow_admissible : ∃ #{params.join(' ')} : Int, #{pre.lean} := by"
+        pre_term = lean_integer_term(pre.lean, annotate_literals: true)
+        posts.each_with_index do |post, i|
+          post_term = lean_integer_term(post.lean, annotate_literals: true)
+          out << "theorem rubyvow_post_#{i + 1} #{vars} (hpre : #{pre_term}) : #{post_term} := by #{proof}"
+        end
+        if params.empty?
+          out << "theorem rubyvow_admissible : #{pre_term} := by #{proof}"
+          return out.join("\n")
+        end
+        out << "theorem rubyvow_admissible : ∃ #{params.join(' ')} : Int, #{pre_term} := by"
         witnesses = params.map { |p| types[p] == 'Bool' ? (witness.fetch(p) ? 'true' : 'false') : witness.fetch(p).to_s }
         binders = params.map { |p| "(#{p} : #{types[p] == 'Bool' ? 'Bool' : 'Int'})" }.join(' ')
-        out[-1] = "theorem rubyvow_admissible : ∃ #{binders}, #{pre.lean} := by"
+        out[-1] = "theorem rubyvow_admissible : ∃ #{binders}, #{pre_term} := by"
         out << "  exact ⟨#{witnesses.join(', ')}, by simp_all <;> omega⟩"
         out.join("\n")
+      end
+
+      def lean_integer_term(term, annotate_literals: true)
+        return term unless annotate_literals
+        term.gsub(/(?<![[:alnum:]_])\d+(?![[:alnum:]_])/) { |literal| "(#{literal} : Int)" }
       end
     end
   end

@@ -776,11 +776,15 @@ class T48DependencyClosureTest < Minitest::Test
     refute_empty report[:obligations]
     item = report[:obligations].first
     item[:status] = 'PROVED'
-    item[:evidence][:lean_source] = item[:evidence][:lean_source].sub(
-      'theorem rubyvow_post_1 (balance : Int) (amount : Int) (hpre : (((balance ≥ 0) ∧ (amount > 0)) ∧ (amount ≤ balance))) : ((balance - amount) = (balance - amount)) := by simp_all <;> omega',
-      'theorem rubyvow_post_1 (balance : Int) (amount : Int) (hpre : (((balance ≥ 0) ∧ (amount > 0)) ∧ (amount ≤ balance))) : True := by trivial')
+    original_proof = item.dig(:evidence, :lean_source)
+    refute_empty original_proof.to_s
+    altered_proof = original_proof.sub(/^theorem rubyvow_post_1\b.*$/) do |line|
+      line.sub(/^(theorem rubyvow_post_1\b.*\))\s*:\s.*?(?=\s:= by)/, '\1 : True')
+    end
+    refute_equal original_proof, altered_proof
+    item[:evidence][:lean_source] = altered_proof
     item[:artifact_digest] = Digest::SHA256.hexdigest(item[:evidence][:lean_source])
-    report[:proof_ref].each { |ref| ref[:artifact_digest] = item[:artifact_digest] }
+    report[:proof_ref].find { |ref| ref[:obligation_id] == item[:id] }[:artifact_digest] = item[:artifact_digest]
     replay = RubyVow::EvidenceChecker.verify_isolated(source, report)
     refute replay[:valid]
     assert replay[:errors].any?
