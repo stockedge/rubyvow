@@ -14,7 +14,7 @@ module RubyVow
     module LinearResources
       module_function
 
-      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [])
+      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [], result_locals: [])
         source = body.to_s
         source_locals = Array(local_names || linear_locals).map(&:to_s)
         parsed = Prism.parse("def __rubyvow_linear_probe(#{source_locals.join(', ')});\n#{source}\nend\n")
@@ -104,6 +104,31 @@ module RubyVow
             outcome = 'exception'
             break
           end
+          if node.is_a?(Prism::CallNode) && node.name == :discard_error &&
+              (node.receiver.nil? || constant_name(node.receiver) == 'RubyVow::Runtime::Result')
+            args = node.arguments&.arguments || []
+            positional = args.reject { |argument| argument.is_a?(Prism::KeywordHashNode) }
+            keywords = args.find { |argument| argument.is_a?(Prism::KeywordHashNode) }
+            reason_pair = keywords&.elements&.one? && keywords.elements.first
+            keyword_reason = reason_pair.value if reason_pair.is_a?(Prism::AssocNode) &&
+              reason_pair.key.is_a?(Prism::SymbolNode) && reason_pair.key.value == 'reason'
+            reason = positional[1] || keyword_reason
+            return failure('LINEAR_DISCARD_ERROR', 'discard_error requires one Result and a non-empty literal reason') unless
+              (positional.length == 2 && keywords.nil? || positional.length == 1 && keyword_reason) &&
+              reason.is_a?(Prism::StringNode) && !reason.unescaped.strip.empty?
+            if references_linear_value?(positional.first, linear)
+              return refutation('LINEAR_DISCARD_ERROR', 'discard_error cannot discard a linear value or a Result containing one')
+            end
+            unless positional.first.is_a?(Prism::LocalVariableReadNode) && result_locals.include?(positional.first.name.to_s)
+              return refutation('LINEAR_DISCARD_ERROR', 'discard_error requires a statically known Result value')
+            end
+            return failure('LINEAR_SOURCE_LOCAL', 'discard_error reads an undeclared local') if
+              positional.first.is_a?(Prism::LocalVariableReadNode) && !locals.include?(positional.first.name.to_s)
+            value = value_template(positional.first, linear)
+            return failure('LINEAR_SOURCE_EXPRESSION', 'discard_error accepts a supported Result local or literal') unless value
+            instructions << { 'op' => 'discard_error', 'value' => value, 'reason' => reason.unescaped }
+            next
+          end
           if node.is_a?(Prism::CallNode)
             call = operation_template(node, linear, allowed_operations)
             return failure('LINEAR_SOURCE_CALL', 'resource calls need a static constant receiver and supported arguments') unless call
@@ -164,6 +189,13 @@ module RubyVow
       end
       private_class_method :value_template
 
+      def references_linear_value?(node, linear)
+        return false unless node
+        return true if node.is_a?(Prism::LocalVariableReadNode) && linear.include?(node.name.to_s)
+        node.compact_child_nodes.any? { |child| references_linear_value?(child, linear) }
+      end
+      private_class_method :references_linear_value?
+
       def operation_template(node, linear, allowed_operations)
         return nil unless node.is_a?(Prism::CallNode) && node.receiver
         receiver = constant_name(node.receiver)
@@ -222,12 +254,18 @@ module RubyVow
         names = parsed_params.map { |match| match[1] }
         return [nil, nil] unless names.uniq.length == names.length
         linear = parsed_params.filter_map do |match|
-          match[1] if match[2].match?(/\Alinear\s+[A-Z]\w*\z/)
+          # A Result/Option containing a linear payload is itself treated as
+          # linear until the analyzer can prove a variant-specific extraction.
+          match[1] if match[2].match?(/\Alinear\s+[A-Z]\w*\z/) || match[2].match?(/\blinear\s+[A-Z]\w*/)
+        end
+        result_locals = parsed_params.filter_map do |match|
+          match[1] if match[2].match?(/\AResult\s*\[/)
         end
         body = lines[(start + 1)...finish].reject do |line|
           line.strip.empty? || line.lstrip.start_with?('#') || line.match?(/\A\s*(?:requires|ensures|fails|ensures_on|pure|modifies)\b/)
         end.join
-        [{ name: header[1], params: linear.map { |name| { name: name, linear: true } }, local_names: names }, body]
+        [{ name: header[1], params: linear.map { |name| { name: name, linear: true } }, local_names: names,
+          result_locals: result_locals }, body]
       end
       private_class_method :one_method
 
@@ -256,7 +294,12 @@ module RubyVow
         return unknown('LINEAR_SOURCE_METHOD', 'expected exactly one supported verified method') unless header
         return unknown('LINEAR_SOURCE_TARGET', 'requested resource method does not match source') if target && target.to_s != header[:name]
         lowered = lower(body, linear_locals: header[:params].map { |param| param[:name] }, local_names: header[:local_names],
-                        allowed_operations: allowed_operations)
+                        allowed_operations: allowed_operations, result_locals: header[:result_locals])
+        if lowered[:status] == 'REFUTED'
+          return { 'schema' => 1, 'status' => 'REFUTED', 'complete' => true, 'source_derived' => true,
+            'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
+            'target' => header[:name], 'errors' => [{ 'code' => lowered.fetch(:code), 'message' => lowered.fetch(:message) }] }
+        end
         return unknown(lowered[:code], lowered[:message], source: source) unless lowered[:status] == 'TESTED'
         Services.analyze('resource_paths' => lowered.fetch(:paths)).merge(
           'source_derived' => true, 'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
@@ -287,6 +330,11 @@ module RubyVow
         { status: 'UNKNOWN', code: code, message: message }
       end
       private_class_method :failure
+
+      def refutation(code, message)
+        { status: 'REFUTED', code: code, message: message }
+      end
+      private_class_method :refutation
     end
   end
 end

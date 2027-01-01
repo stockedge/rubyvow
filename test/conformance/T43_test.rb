@@ -2,6 +2,8 @@
 
 require "minitest/autorun"
 require "rubyvow/runtime/result"
+require "rubyvow/analysis/linear_resources"
+require "rubyvow/runtime/linear_resources"
 require "open3"
 require "pathname"
 
@@ -40,6 +42,16 @@ class T43ResultOptionTest < Minitest::Test
     assert_raises(ArgumentError) { R.attempt(Exception) { raise "invalid catcher" } }
   end
 
+  def test_attempt_wraps_a_normal_err_value_as_success_without_flattening
+    inner = R::Err.new(:domain_failure)
+
+    outer = R.attempt { inner }
+
+    assert_instance_of R::Ok, outer
+    assert_same inner, outer.value
+    assert_same inner, R.unwrap!(outer)
+  end
+
   def test_fallback_runs_once_only_for_err_or_none
     count = 0
     assert_equal false, R.or_else(R::Some.new(false)) { count += 1; :fallback }
@@ -58,8 +70,67 @@ class T43ResultOptionTest < Minitest::Test
   def test_discard_error_requires_a_useful_reason
     result = R::Err.new(:expected_error_value)
     assert_equal "handled by caller", R.discard_error(result, reason: "handled by caller")
+    assert_equal "handled positionally", R.discard_error(result, "handled positionally")
     assert_raises(ArgumentError) { R.discard_error(result, reason: "  \t\n") }
+    assert_raises(ArgumentError) { R.discard_error(result, "positional", reason: "keyword") }
     assert_raises(ArgumentError) { R.discard_error(R::Ok.new(1), reason: "ignored") }
+  end
+
+  def test_static_discard_accepts_ordinary_result_with_keyword_or_positional_reason
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def discard(result: Result[Option[Integer], Hash[String, Integer]]) -> String
+        RubyVow::Runtime::Result.discard_error(result, reason: "handled")
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source, target: "discard")
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    error = R::Err.new(:expected_failure)
+    assert_equal "handled", RubyVow::Runtime::LinearScope.new.execute_source(source,
+      bindings: { result: error }, target: "discard")
+
+    positional = source.sub('reason: "handled"', '"handled"')
+    positional_report = RubyVow::Analysis::LinearResources.analyze_source(positional, target: "discard")
+    assert_equal "TESTED", positional_report.fetch("status"), positional_report.inspect
+    assert_equal "handled", RubyVow::Runtime::LinearScope.new.execute_source(positional,
+      bindings: { result: error }, target: "discard")
+
+    integer = <<~RBV
+      # rubyvow: 2.0
+      verified def discard(value: Integer) -> String
+        discard_error(value, "ignored")
+      end
+    RBV
+    integer_report = RubyVow::Analysis::LinearResources.analyze_source(integer, target: "discard")
+    assert_equal "REFUTED", integer_report.fetch("status"), integer_report.inspect
+    assert_includes integer_report.fetch("errors").map { |item| item.fetch("code") }, "LINEAR_DISCARD_ERROR"
+
+    literal = integer.sub('discard_error(value, "ignored")', 'discard_error(123, "ignored")')
+    literal_report = RubyVow::Analysis::LinearResources.analyze_source(literal, target: "discard")
+    assert_equal "REFUTED", literal_report.fetch("status"), literal_report.inspect
+    assert_includes literal_report.fetch("errors").map { |item| item.fetch("code") }, "LINEAR_DISCARD_ERROR"
+  end
+
+  def test_static_discard_rejects_direct_and_nested_result_linear_values
+    direct = <<~RBV
+      # rubyvow: 2.0
+      verified def discard(handle: linear Handle) -> String
+        RubyVow::Runtime::Result.discard_error(RubyVow::Runtime::Result::Err.new(handle), "ignored")
+      end
+    RBV
+    direct_report = RubyVow::Analysis::LinearResources.analyze_source(direct, target: "discard")
+    assert_equal "REFUTED", direct_report.fetch("status"), direct_report.inspect
+    assert_includes direct_report.fetch("errors").map { |item| item.fetch("code") }, "LINEAR_DISCARD_ERROR"
+
+    wrapped = <<~RBV
+      # rubyvow: 2.0
+      verified def discard(result: Result[Option[Integer], Hash[String, linear Handle]]) -> String
+        RubyVow::Runtime::Result.discard_error(result, "ignored")
+      end
+    RBV
+    wrapped_report = RubyVow::Analysis::LinearResources.analyze_source(wrapped, target: "discard")
+    assert_equal "REFUTED", wrapped_report.fetch("status"), wrapped_report.inspect
+    assert_includes wrapped_report.fetch("errors").map { |item| item.fetch("code") }, "LINEAR_DISCARD_ERROR"
   end
 
   def test_err_is_a_normal_transaction_result_but_unwrap_exception_rolls_back

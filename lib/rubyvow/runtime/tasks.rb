@@ -33,6 +33,7 @@ module RubyVow
         @events = []
         @trace = []
         @current_time = 0
+        @run_started = false
       end
 
       attr_reader :current_time
@@ -40,6 +41,7 @@ module RubyVow
       def trace = deep_copy(@trace)
 
       def schedule(time:, kind:, payload: nil, external: false)
+        raise TaskScopeError, "virtual schedule is already running or complete" if @run_started
         raise ArgumentError, "time must be a nonnegative Integer" unless time.is_a?(Integer) && time >= @current_time
         raise ArgumentError, "kind must be a nonempty String" unless kind.is_a?(String) && !kind.empty?
         @events << Event.new(time: time, kind: kind, payload: deep_copy(payload), order: @events.length, external: !!external)
@@ -47,6 +49,8 @@ module RubyVow
       end
 
       def run
+        raise TaskScopeError, "virtual schedule can run only once" if @run_started
+        @run_started = true
         if @events.any?(&:external)
           return report("UNKNOWN", "external event prevents deterministic replay", "external_event" => true)
         end
@@ -54,7 +58,7 @@ module RubyVow
         until @events.empty?
           time = @events.map(&:time).min
           same_time = @events.select { |event| event.time == time }.sort_by(&:order)
-          selected = @choices.fetch(choices_used, 0)
+          selected = same_time.length > 1 ? @choices.fetch(choices_used, 0) : 0
           if selected.negative? || selected >= same_time.length
             return report("UNKNOWN", "choice index is outside the simultaneous event set", "choices_used" => choices_used)
           end
@@ -75,7 +79,8 @@ module RubyVow
       def replay(saved)
         return report("UNKNOWN", "saved virtual schedule receipt is invalid", "reason" => "schedule_receipt_invalid") unless
           saved.is_a?(Hash) && saved["schema"] == 1 && saved["kind"] == "rubyvow_virtual_schedule" &&
-          saved["status"] == "TESTED" && saved["trace"].is_a?(Array)
+          saved["status"] == "TESTED" && saved["schedule_complete"] == true &&
+          saved["complete"] == false && valid_trace?(saved["trace"])
         return report("UNKNOWN", "program digest changed", "reason" => "program_changed") unless saved["program_digest"] == @program_digest
         return report("UNKNOWN", "replay seed changed", "reason" => "seed_changed") unless saved["seed"] == @seed
         return report("UNKNOWN", "replay event policy changed", "reason" => "schedule_policy_changed") unless
@@ -90,16 +95,30 @@ module RubyVow
 
       def snapshot
         { "schema" => 1, "kind" => "rubyvow_virtual_schedule", "status" => @last_status || "UNKNOWN",
+          "complete" => false, "schedule_complete" => @last_status == "TESTED",
           "program_digest" => @program_digest, "seed" => @seed, "max_events" => @max_events,
           "choices" => @choices.dup, "trace" => deep_copy(@trace) }
       end
 
       private
 
+      def valid_trace?(trace)
+        return false unless trace.is_a?(Array) && trace.length <= @max_events
+        return true if trace.empty?
+        trace.all? do |event|
+          event.is_a?(Hash) && event["time"].is_a?(Integer) && event["time"] >= 0 &&
+            event["kind"].is_a?(String) && !event["kind"].empty? && event.key?("payload") &&
+            event["choice"].is_a?(Integer) && event["choice"] >= 0 &&
+            event["order"].is_a?(Integer) && event["order"] >= 0
+        end && trace.each_cons(2).all? { |left, right| left["time"] <= right["time"] } &&
+          trace.map { |event| event["order"] }.uniq.length == trace.length
+      end
+      private :valid_trace?
+
       def report(status, message, extra = {})
         @last_status = status
         { "schema" => 1, "kind" => "rubyvow_virtual_schedule", "status" => status,
-          "complete" => false, "seed" => @seed, "program_digest" => @program_digest,
+          "complete" => false, "schedule_complete" => status == "TESTED", "seed" => @seed, "program_digest" => @program_digest,
           "current_time" => @current_time, "message" => message, "trace" => deep_copy(@trace),
           "randomized" => false, "selection_policy" => "explicit_choices_then_insertion_order" }.merge(extra)
       end

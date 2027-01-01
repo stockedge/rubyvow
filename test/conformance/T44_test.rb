@@ -5,6 +5,7 @@ require "timeout"
 require "rubyvow/runtime/tasks"
 require "rubyvow/runtime/resources"
 require "rubyvow/runtime/scheduler_replay"
+require "rubyvow/runtime/virtual_task_replay"
 
 class T44TaskScopeReplayTest < Minitest::Test
   Runtime = RubyVow::Runtime
@@ -271,6 +272,67 @@ class T44TaskScopeReplayTest < Minitest::Test
     snapshot = scheduler.snapshot
     snapshot.dig("trace", 0, "payload", "nested") << "mutated_snapshot"
     assert_equal ["before"], scheduler.snapshot.dig("trace", 0, "payload", "nested")
+  end
+
+  def test_virtual_schedule_receipt_is_complete_and_cannot_be_extended_after_run
+    scheduler = Runtime::VirtualScheduler.new(program_digest: "t44-program", seed: 3)
+      .schedule(time: 4, kind: "service_response", payload: { "value" => 8 })
+    report = scheduler.run
+
+    assert_equal "TESTED", report.fetch("status")
+    assert_equal false, report.fetch("complete")
+    assert_equal true, report.fetch("schedule_complete")
+    assert_equal "TESTED", scheduler.snapshot.fetch("status")
+    assert_raises(Runtime::TaskScopeError) { scheduler.schedule(time: 5, kind: "input") }
+    assert_raises(Runtime::TaskScopeError) { scheduler.run }
+  end
+
+  def test_virtual_choices_apply_only_to_simultaneous_events
+    scheduler = Runtime::VirtualScheduler.new(program_digest: "t44-choice-program", seed: 4, choices: [1])
+      .schedule(time: 0, kind: "single")
+      .schedule(time: 2, kind: "first")
+      .schedule(time: 2, kind: "second")
+
+    report = scheduler.run
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    assert_equal %w[single second first], report.fetch("trace").map { |event| event.fetch("kind") }
+  end
+
+  def test_virtual_task_service_scenario_replays_bound_program_inputs_and_responses
+    arguments = {
+      program_bytes: "task sample v1", inputs: { "order" => 17 }, responses: { "stock" => { "available" => true } },
+      tasks: [{ "id" => "worker", "steps" => [
+        { "time" => 1, "op" => "input", "key" => "order" },
+        { "time" => 2, "op" => "service", "service" => "Inventory", "operation" => "check",
+          "request" => { "sku" => "A" }, "response_key" => "stock" },
+        { "time" => 3, "op" => "checkpoint" }
+      ], "finish_time" => 4 }]
+    }
+    receipt = Runtime::VirtualTaskReplay.capture(**arguments)
+    assert_equal "TESTED", receipt.fetch("status"), receipt.inspect
+    assert_equal false, receipt.fetch("complete")
+    assert_equal true, receipt.fetch("schedule_complete")
+    assert_equal ["fork", "input", "service", "checkpoint", "join"], receipt.fetch("trace").map { |e| e.fetch("kind") }
+    replay = Runtime::VirtualTaskReplay.replay(**arguments, saved: receipt)
+    assert_equal "REPLAYED", replay.fetch("status"), replay.inspect
+    assert_equal true, replay.fetch("all_events_consumed")
+
+    changed_inputs = arguments.merge(inputs: { "order" => 18 })
+    assert_equal "REJECTED", Runtime::VirtualTaskReplay.replay(**changed_inputs, saved: receipt).fetch("status")
+    tampered = receipt.merge("trace" => receipt.fetch("trace") + [{ "time" => 5, "kind" => "extra" }])
+    assert_includes Runtime::VirtualTaskReplay.replay(**arguments, saved: tampered).fetch("reason_codes"), "VIRTUAL_TASK_TRACE_DIVERGED"
+    external = arguments.merge(tasks: [{ "id" => "worker", "steps" => [{ "time" => 1, "op" => "external_io" }], "finish_time" => 2 }])
+    assert_includes Runtime::VirtualTaskReplay.capture(**external).fetch("reason_codes"), "VIRTUAL_EXTERNAL_EFFECT"
+
+    reordered_steps = arguments.merge(choices: [1], tasks: [{ "id" => "worker", "steps" => [
+      { "time" => 1, "op" => "checkpoint" }, { "time" => 1, "op" => "checkpoint" }
+    ], "finish_time" => 2 }])
+    assert_includes Runtime::VirtualTaskReplay.capture(**reordered_steps).fetch("reason_codes"), "VIRTUAL_TASK_CAUSALITY"
+
+    reordered_join = arguments.merge(choices: [1], tasks: [{ "id" => "worker", "steps" => [
+      { "time" => 1, "op" => "checkpoint" }
+    ], "finish_time" => 1 }])
+    assert_includes Runtime::VirtualTaskReplay.capture(**reordered_join).fetch("reason_codes"), "VIRTUAL_TASK_CAUSALITY"
   end
 
   def test_provider_releases_after_parent_exception_only_after_child_join

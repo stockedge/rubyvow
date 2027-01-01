@@ -92,6 +92,9 @@ module RubyVow
           raise RuntimeError, value.to_s
         when 'value'
           resolve_value(instruction.fetch('value'))
+        when 'discard_error'
+          require_relative 'result'
+          RubyVow::Runtime::Result.discard_error(resolve_value(instruction.fetch('value')), instruction.fetch('reason'))
         when 'move'
           source = instruction.fetch('name')
           target = instruction.fetch('target')

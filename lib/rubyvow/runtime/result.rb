@@ -59,7 +59,11 @@ module RubyVow
         raise ArgumentError, "expected Result/Option value"
       end
 
-      def discard_error(result, reason:)
+      def discard_error(result, positional_reason = nil, reason: nil)
+        if !positional_reason.nil? && !reason.nil?
+          raise ArgumentError, "provide discard_error reason once"
+        end
+        reason = positional_reason unless positional_reason.nil?
         raise ArgumentError, "reason must be a non-empty String" unless reason.is_a?(String) && !reason.strip.empty?
         raise ArgumentError, "expected Result::Err" unless result.is_a?(Err)
         reason
