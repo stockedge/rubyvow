@@ -223,4 +223,87 @@ theorem translation_certificate_sound (certificate : TranslationCertificate)
     exact _root_.eval_preserved functions environment (toK certificate.output)
   · exact _root_.erased_preserved functions environment certificate.outputIR
 
+/-- Compose the independent AST translation certificate with the full-K
+    acceptance theorem.  This closes the boundary from the checked K source
+    through lowered IR to the erased Ruby observation for every admitted
+    environment, while retaining the full contract, coverage, and totality
+    conclusions of the acceptance certificate. -/
+theorem fullK_accept_with_translation_sound
+    (translation : TranslationCertificate)
+    (translationValid : certificateValid translation)
+    (functions : _root_.StaticCall)
+    (policy : _root_.RubyVow.Soundness.FullKPolicy)
+    (contract : _root_.RubyVow.Soundness.FullKContract)
+    (expectedTargets : List String)
+    (expectedContract : _root_.RubyVow.Soundness.FullKContract)
+    (expectedShapes : List (String × _root_.RubyVow.Soundness.KShape))
+    (expectedTotal : Bool)
+    (certificate : _root_.RubyVow.Soundness.FullKCertificate functions policy
+      translation.sourceK contract translation.outputIR)
+    (accepted : _root_.RubyVow.Soundness.fullKAccept policy expectedTargets
+      translation.sourceK expectedContract expectedShapes expectedTotal
+      translation.sourceK contract translation.outputIR certificate = true) :
+    _root_.RubyVow.Soundness.fullKCovers policy certificate ∧
+    (∃ environment, policy.admitted environment ∧
+      _root_.RubyVow.Soundness.fullKPre functions contract environment) ∧
+    (∀ environment, policy.admitted environment →
+      _root_.RubyVow.Soundness.fullKPre functions contract environment →
+      (_root_.RubyVow.Soundness.observationsK functions environment translation.sourceK =
+          _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR ∧
+       _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR =
+          _root_.RubyVow.Soundness.observationsRuby functions environment
+            (_root_.eraseIR translation.outputIR) ∧
+       (∀ outcome, outcome ∈ _root_.RubyVow.Soundness.observationsRuby functions environment
+            (_root_.eraseIR translation.outputIR) →
+          _root_.RubyVow.Soundness.fullKAllowed functions contract environment outcome) ∧
+       _root_.Outcome.invalid ∉ _root_.RubyVow.Soundness.observationsRuby functions environment
+          (_root_.eraseIR translation.outputIR) ∧
+       (policy.requiresTotal = true →
+          _root_.RubyVow.Soundness.terminates functions environment translation.outputIR))) := by
+  have lowered : _root_.lower translation.sourceK = translation.outputIR := by
+    calc
+      _ = _root_.lower (toK translation.source) := congrArg _root_.lower translationValid.2.1.symm
+      _ = _root_.lower (toK translation.output) := congrArg (fun expression =>
+        _root_.lower (toK expression)) translationValid.1
+      _ = translation.outputIR := translationValid.2.2.1
+  have acceptedSound := _root_.RubyVow.Soundness.fullK_accept_three_way_observation_correspondence
+    functions policy translation.sourceK contract translation.outputIR expectedTargets
+    translation.sourceK expectedContract expectedShapes expectedTotal certificate accepted
+  rcases acceptedSound with ⟨covered, nonVacuous, outcomes⟩
+  refine ⟨covered, nonVacuous, ?_⟩
+  intro environment admitted precondition
+  rcases outcomes environment admitted precondition with
+    ⟨kIr, irRuby, _kUnique, _irUnique, _rubyUnique, allowed, invalidAbsent, total⟩
+  have outputRuby : _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR =
+      _root_.RubyVow.Soundness.observationsRuby functions environment (_root_.eraseIR translation.outputIR) := by
+    simpa [lowered] using irRuby
+  constructor
+  · exact kIr
+  constructor
+  · exact outputRuby
+  constructor
+  · intro outcome observed
+    have observedIR : outcome ∈ _root_.RubyVow.Soundness.observationsIR functions environment
+        translation.outputIR := by
+      rw [outputRuby]
+      exact observed
+    have observedK : outcome ∈ _root_.RubyVow.Soundness.observationsK functions environment
+        translation.sourceK := by
+      rw [kIr]
+      exact observedIR
+    exact allowed outcome observedK
+  constructor
+  · intro invalidObserved
+    have invalidIR : _root_.Outcome.invalid ∈
+        _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR := by
+      rw [outputRuby]
+      exact invalidObserved
+    have invalidK : _root_.Outcome.invalid ∈
+        _root_.RubyVow.Soundness.observationsK functions environment translation.sourceK := by
+      rw [kIr]
+      exact invalidIR
+    have allowedInvalid := allowed _ invalidK
+    simp [_root_.RubyVow.Soundness.fullKAllowed] at allowedInvalid
+  · exact total
+
 end RubyVow.PrismBridge

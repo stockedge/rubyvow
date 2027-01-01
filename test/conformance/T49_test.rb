@@ -43,6 +43,18 @@ class T49IndependentLeanKernelTest < Minitest::Test
     assert_match(/rfl failed|type mismatch/i, false_result[:output])
   end
 
+  def test_full_k_acceptance_composes_with_real_bridge_certificate_and_rejects_mismatch
+    source = full_k_bridge_source
+    result = @lean.check(source)
+
+    assert result[:valid], result[:output]
+    assert_includes result[:output], 'RubyVow.PrismBridge.fullK_accept_with_translation_sound'
+    assert_includes result[:output], 'T49Bridge.positive_full_k_acceptance'
+    assert_includes result[:output], 'T49Bridge.positive_full_k_soundness'
+    assert_includes result[:output], 'T49Bridge.mismatched_translation_is_rejected'
+    assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+  end
+
   def test_type_invalid_proof_cannot_pass_kernel_recheck
     result = @lean.check("import Std\ntheorem false_is_true : False := by\n  exact True.intro\n")
     refute result[:valid]
@@ -56,6 +68,80 @@ class T49IndependentLeanKernelTest < Minitest::Test
   end
 
   private
+
+  def full_k_bridge_source
+    semantics = File.read(File.expand_path('../../lean/RubyVow/KSemantics.lean', __dir__))
+    bridge = File.read(File.expand_path('../../lean/RubyVow/PrismBridge.lean', __dir__))
+      .sub(/^import RubyVow\.KSemantics\s*/, '')
+    generated_certificate = <<~LEAN
+      namespace T49Bridge
+      open RubyVow.Soundness RubyVow.PrismBridge
+
+      def functions : StaticCall := fun _ _ => .invalid
+      def contract : FullKContract := {
+        preconditions := [], ensures := [.boolean true], fails := [], ensuresOn := []
+      }
+      def policy : FullKPolicy := {
+        requiredTargets := ["Bridge.constant"], parameterShapes := [],
+        admitted := fun environment => environment = [], requiresTotal := true
+      }
+      def translation : TranslationCertificate := {
+        source := .integer 7, output := .integer 7,
+        sourceK := .integer 7, outputIR := .integer 7,
+        rows := flatten (.integer 7)
+      }
+      theorem translation_is_valid : certificateValid translation := by
+        simp [certificateValid, translation, toK, lower, flatten, flattenAt, rowAt]
+      def generatedCertificate : FullKCertificate functions policy translation.sourceK
+          contract translation.outputIR where
+        targetKeys := ["Bridge.constant"]
+        admissionExact := by
+          intro environment
+          cases environment with
+          | nil => simp [policy, bindingsMatchShapes]
+          | cons binding rest => simp [policy, bindingsMatchShapes]
+        contractAllowed := by
+          intro environment _ _ outcome observed
+          simp only [observationsIR, List.mem_singleton] at observed
+          change outcome = .normal (.integer 7) at observed
+          subst outcome
+          simp [fullKAllowed, contractFormulas, contractFormula, contract, evalK]
+        nonVacuous := by
+          refine ⟨[], ?_, ?_⟩ <;> simp [policy, fullKPre, contractFormulas, contract]
+        totality := by
+          intro environment _ _
+          exact ⟨.normal (.integer 7), rfl⟩
+      theorem positive_full_k_acceptance :
+          fullKAccept policy ["Bridge.constant"] translation.sourceK contract [] true
+            translation.sourceK contract translation.outputIR generatedCertificate = true := by
+        rfl
+      theorem positive_full_k_soundness :
+          fullKCovers policy generatedCertificate ∧
+          (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+          (∀ environment, policy.admitted environment → fullKPre functions contract environment →
+            observationsK functions environment translation.sourceK =
+              observationsIR functions environment translation.outputIR ∧
+            observationsIR functions environment translation.outputIR =
+              observationsRuby functions environment (eraseIR translation.outputIR) ∧
+            (∀ outcome, outcome ∈ observationsRuby functions environment (eraseIR translation.outputIR) →
+              fullKAllowed functions contract environment outcome) ∧
+            Outcome.invalid ∉ observationsRuby functions environment (eraseIR translation.outputIR) ∧
+            (policy.requiresTotal = true → terminates functions environment translation.outputIR)) := by
+        exact fullK_accept_with_translation_sound translation translation_is_valid functions policy
+          contract ["Bridge.constant"] contract [] true generatedCertificate positive_full_k_acceptance
+
+      def mismatchedTranslation : TranslationCertificate := {
+        source := .integer 7, output := .integer 8,
+        sourceK := .integer 7, outputIR := .integer 8,
+        rows := flatten (.integer 7)
+      }
+      theorem mismatched_translation_is_rejected :
+          ¬ certificateValid mismatchedTranslation := by
+        simp [certificateValid, mismatchedTranslation]
+      end T49Bridge
+    LEAN
+    [semantics, bridge, generated_certificate].join("\n")
+  end
 
   def lean_executable_available?
     configured = ENV["RUBYVOW_LEAN"]
