@@ -43,6 +43,7 @@ module RubyVow
               item[:kind] == 'ensures_on' ? [item[:kind], item[:exception], item[:text]] : [item[:kind], item[:text]]
             end,
             singleton: method[:singleton],
+            mode: method[:mode],
             params: method[:params].map { |item| [item[:name], item[:type]] },
             return_type: method[:return_type], body: method[:body].strip,
             declared_exceptions: method[:exceptions].keys.map(&:to_s).sort,
@@ -331,6 +332,12 @@ module RubyVow
             visit.call(node.body, nested)
             return
           end
+          if node.type == :module_node
+            name = node.constant_path.location.slice
+            nested = namespace.empty? ? name : "#{namespace}::#{name}"
+            visit.call(node.body, nested)
+            return
+          end
           if node.type == :call_node && %i[verified total].include?(node.name)
             definition = node.arguments&.arguments&.find { |child| child.type == :def_node }
             if definition
@@ -374,7 +381,7 @@ module RubyVow
                 clauses: clauses, singleton: !receiver.nil?, params: params,
                 declared_exceptions: declared_exceptions,
                 records: record_declarations,
-                return_type: return_type.first, body: body
+                return_type: return_type.first, body: body, mode: node.name.to_s
               }
               return
             end
@@ -400,6 +407,208 @@ module RubyVow
                  end
           return nil unless type
           [parameter.name.to_s, type]
+        end
+      end
+
+      # Convert the separate raw-Prism inventory into the narrow representation
+      # consumed by the contract encoder. This is intentionally fed by the
+      # independently walked Prism tree, not Frontend::Source method objects.
+      def prism_method_contract(row)
+        clauses = row.fetch(:clauses).map do |clause|
+          if clause.first == 'ensures_on'
+            { kind: 'ensures_on', exception: clause.fetch(1), text: clause.fetch(2) }
+          else
+            { kind: clause.first, text: clause.fetch(1) }
+          end
+        end
+        records = row.fetch(:records).to_h do |name, fields|
+          [name, fields.map { |field, type| { name: field, type: type } }]
+        end
+        { params: row.fetch(:params).map { |name, type| { name: name, type: type } },
+          clauses: clauses, records: records }
+      end
+
+      def prism_k_expression_term(body, row)
+        parsed = Prism.parse(body.to_s)
+        raise ArgumentError, 'PRISM_SOURCE_EXPRESSION_INVALID' unless parsed.success?
+        statements = Array(parsed.value.statements&.body).compact
+        raise ArgumentError, 'PRISM_SOURCE_EXPRESSION_ARITY' unless statements.length == 1
+        prism_k_node_term(statements.first, row, tail: true)
+      end
+
+      def prism_k_node_term(node, row, tail: false)
+        case node
+        when Prism::IntegerNode then ".integer (#{node.value})"
+        when Prism::TrueNode then '.boolean true'
+        when Prism::FalseNode then '.boolean false'
+        when Prism::NilNode then '.nil'
+        when Prism::ParenthesesNode
+          statements = Array(node.body&.body).compact
+          raise ArgumentError, 'PRISM_PARENTHESES_ARITY' unless statements.length == 1
+          prism_k_node_term(statements.first, row, tail: tail)
+        when Prism::ReturnNode
+          arguments = Array(node.arguments&.arguments)
+          raise ArgumentError, 'PRISM_RETURN_ARITY' unless arguments.length == 1
+          raise ArgumentError, 'PRISM_NONTERMINAL_RETURN' unless tail
+          prism_k_node_term(arguments.first, row)
+        when Prism::IfNode
+          yes = Array(node.statements&.body).compact
+          no = node.subsequent.is_a?(Prism::ElseNode) ? Array(node.subsequent.statements&.body).compact : []
+          raise ArgumentError, 'PRISM_BRANCH_EMPTY' if yes.empty? || no.length > 1 || yes.length > 1
+          yes_term = prism_k_node_term(yes.first, row, tail: tail)
+          no_term = no.empty? ? '.nil' : prism_k_node_term(no.first, row, tail: tail)
+          ".branch (#{prism_k_node_term(node.predicate, row)}) (#{yes_term}) (#{no_term})"
+        when Prism::CallNode
+          if node.receiver.nil? && node.arguments.nil?
+            return ".variable #{lean_string(node.name.to_s)}"
+          end
+          if node.name == :raise && node.receiver.nil?
+            argument = Array(node.arguments&.arguments).first
+            raise ArgumentError, 'PRISM_RAISE_ARGUMENT' unless argument.is_a?(Prism::ConstantReadNode)
+            return ".raise #{lean_string(argument.name.to_s)}"
+          end
+          operators = { :+ => 'add', :- => 'subtract', :* => 'multiply', :== => 'equal', :!= => 'notEqual',
+            :< => 'less', :<= => 'lessEqual', :> => 'greater', :>= => 'greaterEqual', :'&&' => 'andThen', :'||' => 'orElse' }
+          if operators.key?(node.name) && node.receiver
+            arguments = Array(node.arguments&.arguments)
+            raise ArgumentError, 'PRISM_OPERATOR_ARITY' unless arguments.length == 1
+            return ".#{operators.fetch(node.name)} (#{prism_k_node_term(node.receiver, row)}) (#{prism_k_node_term(arguments.first, row)})"
+          end
+          if node.name == :! && node.receiver
+            return ".not (#{prism_k_node_term(node.receiver, row)})"
+          end
+          if node.name == :-@ && node.receiver
+            return ".negate (#{prism_k_node_term(node.receiver, row)})"
+          end
+          if node.receiver && node.arguments.nil?
+            receiver_name = node.receiver.is_a?(Prism::CallNode) && node.receiver.receiver.nil? && node.receiver.arguments.nil? ? node.receiver.name.to_s : nil
+            parameter = Array(row[:params]).find { |name, _type| name == receiver_name }
+            if parameter
+              fields = row.fetch(:records)[parameter.last]
+              index = Array(fields).index { |name, _type| name == node.name.to_s }
+              if index
+                value = ".variable #{lean_string(receiver_name)}"
+                index.times { value = ".second (#{value})" }
+                return ".first (#{value})"
+              end
+            end
+          end
+          raise ArgumentError, "PRISM_SOURCE_NODE_UNSUPPORTED:#{node.name}"
+        else
+          raise ArgumentError, "PRISM_SOURCE_NODE_UNSUPPORTED:#{node.class.name}"
+        end
+      end
+
+      def lean_policy_shapes(method)
+        method[:params].map do |parameter|
+          type = parameter[:type]
+          fields = method[:records][type]
+          shape = if fields
+                    values = fields.map { |field| lean_scalar_shape(field[:type]) }
+                    values = values + ['.nil']
+                    values.reverse.reduce { |tail, head| ".pair #{head} (#{tail})" }
+                  else
+                    lean_scalar_shape(type)
+                  end
+          "(#{lean_string(parameter[:name])}, #{shape})"
+        end.join(', ')
+      end
+
+      def lean_admission_exact(method, indent: 0)
+        parameter_shapes = []
+        method[:params].each do |parameter|
+          fields = method[:records][parameter[:type]]
+          if fields
+            shape = fields.map { |field| lean_scalar_shape(field[:type]) }
+            shape = shape.reverse.reduce { |tail, head| "#{head} (#{tail})" }
+            shape = ".pair #{shape} .nil" if fields.length == 1
+            if fields.length > 1
+              # Each declared record is represented as an ordered nested pair
+              # whose final tail is nil.
+              shape = shape.sub(/\(([^()]*)\)\z/, '( .nil )') if false
+              shape = fields.map { |field| lean_scalar_shape(field[:type]) }.reverse.reduce('.nil') do |tail, head|
+                ".pair #{head} (#{tail})"
+              end
+            end
+          else
+            shape = lean_scalar_shape(parameter[:type])
+          end
+          parameter_shapes << shape
+        end
+        walk_shape = nil
+        walk_bindings = nil
+        shape_witnesses = []
+        walk_shape = lambda do |value_name, shape, continuation, indent|
+          lines = []
+          branches = { '.integer' => 'integer', '.boolean' => 'boolean', '.nil' => 'nil', '.pair' => 'pair' }
+          constructor = branches.fetch(shape.split.first)
+          lines << "#{' ' * indent}cases #{value_name} <;> simp [bindingsMatchShapes, valueMatchesShape, policy] at hshape"
+          if constructor == 'pair'
+            lines << "#{' ' * indent}case pair #{value_name}_head #{value_name}_tail =>"
+            # Pair shapes are emitted as `.pair SHAPE (TAIL)`; split only at
+            # the outer constructor and recurse over the corresponding values.
+            left, right = shape.sub(/^\.pair\s+/, '').then do |text|
+              depth = 0; split = nil
+              text.chars.each_with_index do |char, index|
+                depth += 1 if char == '('
+                depth -= 1 if char == ')'
+                if char == ' ' && depth.zero?
+                  split = index
+                  break
+                end
+              end
+              raise ArgumentError, 'invalid generated K shape' unless split
+              [text[0...split], text[(split + 1)..].sub(/^\(/, '').sub(/\)$/, '')]
+            end
+            lines.concat(walk_shape.call("#{value_name}_head", left, ->(*_) { walk_shape.call("#{value_name}_tail", right, continuation, indent + 4) }, indent + 2))
+          else
+            case_binder = constructor == 'nil' ? '' : " #{value_name}_typed"
+            lines << "#{' ' * indent}case #{constructor}#{case_binder} =>"
+            shape_witnesses << "#{value_name}_typed" unless constructor == 'nil'
+            lines.concat(continuation.call(value_name, constructor, indent + 2))
+          end
+          lines
+        end
+        walk_bindings = lambda do |index, environment_name, indent|
+          if index >= method[:params].length
+            return ["#{' ' * indent}cases #{environment_name} with",
+              "#{' ' * (indent + 2)}| nil =>", "#{' ' * (indent + 4)}refine ⟨#{shape_witnesses.join(', ')}, ?_⟩",
+              "#{' ' * (indent + 4)}simp_all [bindingsMatchShapes, valueMatchesShape, policy]",
+              "#{' ' * (indent + 2)}| cons _ _ => simp [bindingsMatchShapes, valueMatchesShape, policy] at hshape"]
+          end
+          value_id = "rv_admitted_value_#{index}"
+          name_id = "rv_admitted_name_#{index}"
+          rest_id = "rv_admitted_tail_#{index}"
+          continuation = lambda do |_name, _constructor, next_indent|
+            walk_bindings.call(index + 1, rest_id, next_indent)
+          end
+          ["#{' ' * indent}cases #{environment_name} with",
+           "#{' ' * (indent + 2)}| nil => simp [bindingsMatchShapes, valueMatchesShape, policy] at hshape",
+           "#{' ' * (indent + 2)}| cons rv_admitted_binding_#{index} #{rest_id} =>",
+           "#{' ' * (indent + 4)}rcases rv_admitted_binding_#{index} with ⟨#{name_id}, #{value_id}⟩"] +
+            walk_shape.call(value_id, parameter_shapes[index], continuation, indent + 4)
+        end
+        binders = if method[:params].any? { |parameter| method[:records].key?(parameter[:type]) }
+                    fields = method[:params].first.then { |parameter| method[:records][parameter[:type]] }
+                    fields.each_index.map { |index| "rv_record_field_#{index}" }.join(', ')
+                  else
+                    method[:params].map { |parameter| parameter[:name] }.join(', ')
+                  end
+        reverse = walk_bindings.call(0, 'environment', indent + 6).join("\n")
+        ["#{' ' * (indent + 2)}admissionExact := by",
+          "#{' ' * (indent + 4)}intro environment",
+          "#{' ' * (indent + 4)}constructor",
+          "#{' ' * (indent + 4)}· intro hadmitted",
+          "#{' ' * (indent + 6)}rcases hadmitted with ⟨#{binders}, henv⟩",
+          "#{' ' * (indent + 6)}subst environment",
+          "#{' ' * (indent + 6)}simp [bindingsMatchShapes, valueMatchesShape, policy]",
+          "#{' ' * (indent + 4)}· intro hshape",
+          reverse].join("\n")
+      end
+
+      def lean_scalar_shape(type)
+        { 'Integer' => '.integer', 'Bool' => '.boolean', 'Nil' => '.nil' }.fetch(type) do
+          raise ArgumentError, "unsupported protected parameter shape #{type}"
         end
       end
 
@@ -449,6 +658,12 @@ module RubyVow
         end
 
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
+        trusted_row = prism_contract_inventory(source).fetch(method[:target])
+        trusted_method = prism_method_contract(trusted_row)
+        expected_contract_term = lean_full_k_contract(trusted_method)
+        expected_source_term = prism_k_expression_term(trusted_row.fetch(:body), trusted_row)
+        expected_shapes_term = lean_policy_shapes(trusted_method)
+        expected_total = trusted_row.fetch(:mode) == 'total' ? 'true' : 'false'
         witness = if method[:return_type] == 'Bool' && method[:params].length == 1 &&
                      method[:records].key?(method[:params].first[:type])
                     find_record_witness(method[:params].first, method[:records].fetch(method[:params].first[:type]), requires)
@@ -458,17 +673,22 @@ module RubyVow
         return method_result(method, 'NOT_PROVED', nil, ['NONVACUOUS_DOMAIN_NOT_ESTABLISHED']) unless witness
 
         proof = if method[:clauses].any? { |item| item[:kind] == 'fails' } && method[:clauses].any? { |item| item[:kind] == 'ensures' }
-                  emit_mixed_exception_proof(method, source_tree, ir_tree)
+                  emit_mixed_exception_proof(method, source_tree, ir_tree, expected_contract_term,
+                    expected_source_term, expected_shapes_term, expected_total)
                 elsif method[:clauses].any? { |item| item[:kind] == 'fails' }
-                  emit_exception_proof(method, source_tree, ir_tree)
+                  emit_exception_proof(method, source_tree, ir_tree, expected_contract_term,
+                    expected_source_term, expected_shapes_term, expected_total)
                 elsif method[:return_type] == 'Bool'
                   if method[:params].all? { |item| item[:type] == 'Bool' }
-                    emit_boolean_proof(method, source_tree, ir_tree)
+                    emit_boolean_proof(method, source_tree, ir_tree, expected_contract_term,
+                      expected_source_term, expected_shapes_term, expected_total)
                   else
-                    emit_record_boolean_proof(method, source_tree, ir_tree)
+                    emit_record_boolean_proof(method, source_tree, ir_tree, expected_contract_term,
+                      expected_source_term, expected_shapes_term, expected_total)
                   end
                 else
-                  emit_proof(method, source_tree, ir_tree, emitted)
+                  emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term,
+                    expected_source_term, expected_shapes_term, expected_total)
                 end
         checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
@@ -782,14 +1002,17 @@ module RubyVow
         end
       end
 
-      def emit_boolean_proof(method, source_tree, ir_tree)
+      def emit_boolean_proof(method, source_tree, ir_tree, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
         semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
-        pre_prop = requires.map { |text| "((#{lean_boolean_contract(text, params)}) = true)" }.join(' ∧ ')
-        post_prop = ensures.map { |text| "((#{lean_boolean_contract(text, params, result_name: 'result')}) = true)" }.join(' ∧ ')
+        contract_term = lean_full_k_contract(method)
+        expected_contract_term ||= contract_term
+        expected_source_term ||= PrismBridge.lean_k_control(source_tree)
+        expected_shapes_term ||= lean_policy_shapes(method)
+        expected_total ||= 'true'
         environment_bindings = params.map { |name| "(#{lean_string(name)}, .boolean #{name})" }.join(', ')
         existential = params.map { |name| "(#{name} : Bool)" }.join(' ')
         witness = find_witness(method[:params], requires)
@@ -799,7 +1022,7 @@ module RubyVow
           params.zip(witness).sort_by { |name, _value| -name.length }.each do |name, value|
             rendered = rendered.gsub(/\b#{Regexp.escape(name)}\b/, value ? 'true' : 'false')
           end
-          "(#{lean_boolean_contract(rendered, [])} = true)"
+          "((#{lean_boolean_contract(rendered, [])}) = true)"
         end.map { |term| "(#{term})" }.join(' ∧ ')
         witness_pre = 'True' if witness_pre.empty?
         witness_bindings = params.zip(witness).map { |name, value| "(#{lean_string(name)}, .boolean #{value ? 'true' : 'false'})" }.join(', ')
@@ -816,43 +1039,47 @@ module RubyVow
           def outputTerm : IRExpr := #{output_term}
           def functions : StaticCall := fun _ _ => .invalid
           def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{environment_bindings}]
-          def precondition (environment : Environment) : Prop := #{pre_prop}
-          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
-            match outcome with
-            | .normal (.boolean result) => #{post_prop}
-            | _ => False
-          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
-          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def contract : FullKContract := #{contract_term}
+          def expectedContract : FullKContract := #{expected_contract_term}
+          def expectedSource : KExpr := #{expected_source_term}
+          def expectedTargets : List String := [#{lean_string(method[:target])}]
+          def expectedShapes : List (String × KShape) := [#{expected_shapes_term}]
+          def expectedTotal : Bool := #{expected_total}
+          def precondition (environment : Environment) : Prop := fullKPre functions contract environment
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop := fullKAllowed functions contract environment outcome
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], parameterShapes := [#{lean_policy_shapes(method)}], admitted := isAdmitted, requiresTotal := #{method[:mode] == 'total' ? 'true' : 'false'} }
           def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
             targetKeys := [#{lean_string(method[:target])}]
+#{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
-              simp_all [contract, contractAllowed, precondition, boolAt, lookup, evalIR, outputTerm, rubyTruthy]
+              simp_all [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+                contract, boolAt, lookup, assign, evalK, evalIR, outputTerm, rubyTruthy] <;> omega
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.map { |value| value ? 'true' : 'false' }.join(', ')}, rfl⟩
-              · change #{witness_pre}
-                simp
+              · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                  intAt] <;> omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
-          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem accepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal sourceTerm contract outputTerm certificate = true := by rfl
           theorem full_proof : fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-              (∀ environment, policy.admitted environment → contract.pre environment →
+              (∃ environment, policy.admitted environment ∧ precondition environment) ∧
+              (∀ environment, policy.admitted environment → precondition environment →
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
         LEAN
         [semantics, generated].join("\n")
       end
 
-      def emit_record_boolean_proof(method, source_tree, ir_tree)
+      def emit_record_boolean_proof(method, source_tree, ir_tree, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
         semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         parameter = method[:params].fetch(0)
@@ -873,9 +1100,11 @@ module RubyVow
         witness_value = lean_ordered_record_value(witness_terms)
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
-        pre_prop = requires.map { |text| "(#{lean_record_contract(text, parameter, fields)})" }.join(' ∧ ')
-        pre_prop = 'True' if pre_prop.empty?
-        post_prop = ensures.map { |text| "(#{lean_record_contract(text, parameter, fields, result_name: 'result')})" }.join(' ∧ ')
+        contract_term = lean_full_k_contract(method)
+        expected_contract_term ||= contract_term
+        expected_source_term ||= PrismBridge.lean_k_control(source_tree)
+        expected_shapes_term ||= lean_policy_shapes(method)
+        expected_total ||= 'true'
         witness_pre_terms = requires.map do |text|
           rendered = normalize_record_contract_text(text, parameter[:name], fields)
           fields.zip(witness).each do |field, value|
@@ -913,39 +1142,43 @@ module RubyVow
           def outputTerm : IRExpr := #{output_term}
           def functions : StaticCall := fun _ _ => .invalid
           def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [(#{lean_string(parameter[:name])}, #{environment_value})]
-          def precondition (environment : Environment) : Prop := #{pre_prop}
-          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
-            match outcome with
-            | .normal (.boolean result) => #{post_prop}
-            | _ => False
-          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
-          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def contract : FullKContract := #{contract_term}
+          def expectedContract : FullKContract := #{expected_contract_term}
+          def expectedSource : KExpr := #{expected_source_term}
+          def expectedTargets : List String := [#{lean_string(method[:target])}]
+          def expectedShapes : List (String × KShape) := [#{expected_shapes_term}]
+          def expectedTotal : Bool := #{expected_total}
+          def precondition (environment : Environment) : Prop := fullKPre functions contract environment
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop := fullKAllowed functions contract environment outcome
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], parameterShapes := [#{lean_policy_shapes(method)}], admitted := isAdmitted, requiresTotal := #{method[:mode] == 'total' ? 'true' : 'false'} }
           def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
             targetKeys := [#{lean_string(method[:target])}]
+#{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{binders.map { |binder| binder[:name] }.join(', ')}, henv⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
-              simp_all [contract, contractAllowed, precondition, boolAt, recordIntAt, recordBoolAt,
-                recordNth, lookup, evalIR, outputTerm, rubyTruthy] <;> omega
+              simp_all [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+                contract, recordIntAt, recordBoolAt, recordNth, lookup, assign, evalK, evalIR, outputTerm, rubyTruthy,
+                decide_eq_true_eq] <;> omega
             nonVacuous := by
               refine ⟨[(#{lean_string(parameter[:name])}, #{witness_value})], ?_, ?_⟩
               · exact ⟨#{witness.map { |value| value == true || value == false ? value.to_s : value.to_s }.join(', ')}, rfl⟩
               · have witness_holds : #{witness_pre} := by first | omega | decide
-                simpa [contract, precondition, recordIntAt, recordBoolAt, recordNth, lookup] using witness_holds
+                simpa [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup] using witness_holds
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
-          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem accepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal sourceTerm contract outputTerm certificate = true := by rfl
           theorem full_proof : fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-              (∀ environment, policy.admitted environment → contract.pre environment →
+              (∃ environment, policy.admitted environment ∧ precondition environment) ∧
+              (∀ environment, policy.admitted environment → precondition environment →
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
         LEAN
         [semantics, generated].join("\n")
       end
@@ -1015,12 +1248,17 @@ module RubyVow
         "Value.pair (#{values.first}) (#{lean_ordered_record_value(values.drop(1))})"
       end
 
-      def emit_exception_proof(method, source_tree, ir_tree)
+      def emit_exception_proof(method, source_tree, ir_tree, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
         semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }
+        contract_term = lean_full_k_contract(method)
+        expected_contract_term ||= contract_term
+        expected_source_term ||= PrismBridge.lean_k_control(source_tree)
+        expected_shapes_term ||= lean_policy_shapes(method)
+        expected_total ||= 'true'
         pre_prop = requires.map { |text| "(#{lean_contract(text, params)})" }.join(' ∧ ')
         pre_prop = 'True' if pre_prop.empty?
         post_prop = posts.map do |clause|
@@ -1048,49 +1286,58 @@ module RubyVow
           def outputTerm : IRExpr := #{output_term}
           def functions : StaticCall := fun _ _ => .invalid
           def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{environment_bindings}]
-          def precondition (environment : Environment) : Prop := #{pre_prop}
-          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
-            match outcome with
-            | .raised exception => #{post_prop}
-            | _ => False
-          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
-          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def contract : FullKContract := #{contract_term}
+          def expectedContract : FullKContract := #{expected_contract_term}
+          def expectedSource : KExpr := #{expected_source_term}
+          def expectedTargets : List String := [#{lean_string(method[:target])}]
+          def expectedShapes : List (String × KShape) := [#{expected_shapes_term}]
+          def expectedTotal : Bool := #{expected_total}
+          def precondition (environment : Environment) : Prop := fullKPre functions contract environment
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop := fullKAllowed functions contract environment outcome
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], parameterShapes := [#{lean_policy_shapes(method)}], admitted := isAdmitted, requiresTotal := #{method[:mode] == 'total' ? 'true' : 'false'} }
           def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
             targetKeys := [#{lean_string(method[:target])}]
+#{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
-              simp_all [contract, contractAllowed, precondition, lookup, intAt, evalIR, outputTerm]
+              simp_all [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+                contract, lookup, assign, intAt, evalK, evalIR, outputTerm]
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.join(', ')}, rfl⟩
-              · change #{witness_pre}
-                first | trivial | omega
+              · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                  intAt] <;> omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
-          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem accepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal sourceTerm contract outputTerm certificate = true := by rfl
           theorem full_proof : fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-              (∀ environment, policy.admitted environment → contract.pre environment →
+              (∃ environment, policy.admitted environment ∧ precondition environment) ∧
+              (∀ environment, policy.admitted environment → precondition environment →
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
         LEAN
         [semantics, generated].join("\n")
       end
 
-      def emit_mixed_exception_proof(method, source_tree, ir_tree)
+      def emit_mixed_exception_proof(method, source_tree, ir_tree, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
         semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
         posts = method[:clauses].select { |item| item[:kind] == 'ensures_on' }
+        contract_term = lean_full_k_contract(method)
+        expected_contract_term ||= contract_term
+        expected_source_term ||= PrismBridge.lean_k_control(source_tree)
+        expected_shapes_term ||= lean_policy_shapes(method)
+        expected_total ||= 'true'
         pre_prop = requires.map { |text| "(#{lean_contract(text, params)})" }.join(' ∧ ')
         pre_prop = 'True' if pre_prop.empty?
         normal_prop = ensures.map { |text| "(#{lean_contract(text, params, result_name: 'result')})" }.join(' ∧ ')
@@ -1124,22 +1371,6 @@ module RubyVow
         exception_bindings = params.zip(exception_witness).map { |name, value| "(#{lean_string(name)}, .integer (#{value}))" }.join(', ')
         normal_quantified = normal_witness.join(', ')
         exception_quantified = exception_witness.join(', ')
-        normal_holds = requires.map do |text|
-          rendered = text.dup
-          params.zip(normal_witness).sort_by { |name, _value| -name.length }.each do |name, value|
-            rendered.gsub!(/\b#{Regexp.escape(name)}\b/, value.to_s)
-          end
-          "(#{IR::Expression.new(rendered).lean})"
-        end.join(' ∧ ')
-        exception_holds = requires.map do |text|
-          rendered = text.dup
-          params.zip(exception_witness).sort_by { |name, _value| -name.length }.each do |name, value|
-            rendered.gsub!(/\b#{Regexp.escape(name)}\b/, value.to_s)
-          end
-          "(#{IR::Expression.new(rendered).lean})"
-        end.join(' ∧ ')
-        normal_holds = 'True' if normal_holds.empty?
-        exception_holds = 'True' if exception_holds.empty?
         source_term = PrismBridge.lean_k_control(source_tree)
         output_term = PrismBridge.lean_ir_control(ir_tree)
         guard_prop = IR::Expression.new(branch[:condition]).lean
@@ -1156,14 +1387,16 @@ module RubyVow
               simpa [observationsIR] using observed
             rw [h_eval] at h_observed
             subst outcome
-            simp_all [contract, contractAllowed, precondition, intAt, lookup, hguard] <;> omega
+            simp_all [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+              contract, intAt, lookup, assign, evalK, hguard] <;> omega
           · have h_eval : evalIR functions #{admitted_environment} outputTerm = #{false_outcome} := by
               simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, hguard]
             have h_observed : outcome = evalIR functions #{admitted_environment} outputTerm := by
               simpa [observationsIR] using observed
             rw [h_eval] at h_observed
             subst outcome
-            simp_all [contract, contractAllowed, precondition, intAt, lookup, hguard] <;> omega
+            simp_all [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+              contract, intAt, lookup, assign, evalK, hguard] <;> omega
         LEAN
         generated = <<~LEAN
           set_option autoImplicit false
@@ -1172,18 +1405,20 @@ module RubyVow
           def outputTerm : IRExpr := #{output_term}
           def functions : StaticCall := fun _ _ => .invalid
           def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{env_bindings}]
-          def precondition (environment : Environment) : Prop := #{pre_prop}
-          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
-            match outcome with
-            | .normal (.integer result) => #{normal_prop}
-            | .raised exception => #{exception_prop}
-            | _ => False
-          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true }
-          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
+          def contract : FullKContract := #{contract_term}
+          def expectedContract : FullKContract := #{expected_contract_term}
+          def expectedSource : KExpr := #{expected_source_term}
+          def expectedTargets : List String := [#{lean_string(method[:target])}]
+          def expectedShapes : List (String × KShape) := [#{expected_shapes_term}]
+          def expectedTotal : Bool := #{expected_total}
+          def precondition (environment : Environment) : Prop := fullKPre functions contract environment
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop := fullKAllowed functions contract environment outcome
+          def policy : FullKPolicy := { requiredTargets := [#{lean_string(method[:target])}], parameterShapes := [#{lean_policy_shapes(method)}], admitted := isAdmitted, requiresTotal := #{method[:mode] == 'total' ? 'true' : 'false'} }
           def normalWitnessEnvironment : Environment := [#{normal_bindings}]
           def exceptionWitnessEnvironment : Environment := [#{exception_bindings}]
           def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
             targetKeys := [#{lean_string(method[:target])}]
+#{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
@@ -1192,45 +1427,50 @@ module RubyVow
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.join(', ')}, rfl⟩
-              · change #{witness_pre}
-                first | trivial | omega
+              · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                  intAt] <;> omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
-          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem accepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal sourceTerm contract outputTerm certificate = true := by rfl
           theorem normal_exit_nonvacuous : isAdmitted normalWitnessEnvironment ∧
               precondition normalWitnessEnvironment ∧
               evalIR functions normalWitnessEnvironment outputTerm = .normal (.integer (#{normal_result})) := by
             refine ⟨?_, ?_, ?_⟩
             · exact ⟨#{normal_quantified}, rfl⟩
-            · change #{normal_holds}
-              first | trivial | omega
+            · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                intAt] <;> omega
             · simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, normalWitnessEnvironment]
           theorem exception_exit_nonvacuous : isAdmitted exceptionWitnessEnvironment ∧
               precondition exceptionWitnessEnvironment ∧
               evalIR functions exceptionWitnessEnvironment outputTerm = .raised #{lean_string(branch[:exception])} := by
             refine ⟨?_, ?_, ?_⟩
             · exact ⟨#{exception_quantified}, rfl⟩
-            · change #{exception_holds}
-              first | trivial | omega
+            · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                intAt] <;> omega
             · simp [evalIR, outputTerm, intAt, lookup, rubyTruthy, exceptionWitnessEnvironment]
           theorem full_proof : fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-              (∀ environment, policy.admitted environment → contract.pre environment →
+              (∃ environment, policy.admitted environment ∧ precondition environment) ∧
+              (∀ environment, policy.admitted environment → precondition environment →
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
         LEAN
         [semantics, generated].join("\n")
       end
 
-      def emit_proof(method, source_tree, ir_tree, emitted)
+      def emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
         root = File.expand_path('../../..', __dir__)
         semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
+        contract_term = lean_full_k_contract(method)
+        expected_contract_term ||= contract_term
+        expected_source_term ||= PrismBridge.lean_k_control(source_tree)
+        expected_shapes_term ||= lean_policy_shapes(method)
+        expected_total ||= 'true'
         pre_terms = requires.map { |text| lean_contract(text, params) }
         pre_prop = pre_terms.map { |term| "(#{term})" }.join(' ∧ ')
         pre_prop = 'True' if pre_prop.empty?
@@ -1267,41 +1507,45 @@ module RubyVow
           def outputTerm : IRExpr := #{ir_term}
           def functions : StaticCall := fun _ _ => .invalid
           def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{env_bindings}]
-          def precondition (environment : Environment) : Prop := #{pre_prop}
-          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop :=
-            match outcome with
-            | .normal (.integer result) => #{post_prop}
-            | _ => False
+          def contract : FullKContract := #{contract_term}
+          def expectedContract : FullKContract := #{expected_contract_term}
+          def expectedSource : KExpr := #{expected_source_term}
+          def expectedTargets : List String := [#{lean_string(method[:target])}]
+          def expectedShapes : List (String × KShape) := [#{expected_shapes_term}]
+          def expectedTotal : Bool := #{expected_total}
+          def precondition (environment : Environment) : Prop := fullKPre functions contract environment
+          def contractAllowed (environment : Environment) (outcome : Outcome) : Prop := fullKAllowed functions contract environment outcome
           def policy : FullKPolicy := {
-            requiredTargets := [#{lean_string(method[:target])}], admitted := isAdmitted, requiresTotal := true
+            requiredTargets := [#{lean_string(method[:target])}], parameterShapes := [#{lean_policy_shapes(method)}],
+            admitted := isAdmitted, requiresTotal := #{method[:mode] == 'total' ? 'true' : 'false'}
           }
-          def contract : FullKContract := { pre := precondition, allowed := contractAllowed }
           def certificate : FullKCertificate functions policy sourceTerm contract outputTerm where
             targetKeys := [#{lean_string(method[:target])}]
+#{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
               rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
-              simp [contract, contractAllowed, precondition, intAt, lookup, evalIR, outputTerm] at hpre ⊢
-              omega
+              simp [contractAllowed, precondition, fullKAllowed, fullKPre, contractFormula, contractFormulas,
+                contract, intAt, lookup, assign, evalK, evalIR, outputTerm] at hpre ⊢ <;> omega
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
               · exact ⟨#{witness.join(', ')}, rfl⟩
-              · change #{witness_pre_prop}
-                omega
+              · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
+                  intAt] <;> omega
             totality := by
               intro environment _ _
               exact ⟨evalIR functions environment outputTerm, rfl⟩
-          theorem accepted : fullKAccept policy sourceTerm contract outputTerm certificate = true := by rfl
+          theorem accepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal sourceTerm contract outputTerm certificate = true := by rfl
           theorem full_proof : fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-              (∀ environment, policy.admitted environment → contract.pre environment →
+              (∃ environment, policy.admitted environment ∧ precondition environment) ∧
+              (∀ environment, policy.admitted environment → precondition environment →
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contract.allowed environment outcome) ∧
+                (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm certificate accepted
+            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
           #{theorem_lines.map { |line| line.sub("(hpre : #{pre_prop})", "(hpre : #{parameter_pre_prop})") }.join("\n")}
         LEAN
         [semantics, generated].join("\n")
@@ -1330,6 +1574,76 @@ module RubyVow
         environment = params.to_h { |parameter| [parameter.is_a?(Hash) ? parameter[:name] : parameter, :boolean] }
         environment[result_name] = :boolean if result_name
         lean_boolean_term(tree, environment, result_name: result_name)
+      end
+
+      # Render user contract expressions as K syntax. The Lean checker receives
+      # only these data constructors and evaluates them itself; it never trusts
+      # a producer-supplied `Environment → Prop` or `Outcome → Prop` closure.
+      def lean_contract_data(text, params, result_name: nil, records: {})
+        normalized = text.to_s
+        records.each do |parameter, fields|
+          fields.each do |field|
+            normalized.gsub!(/(?<![A-Za-z0-9_])#{Regexp.escape(parameter)}\.#{Regexp.escape(field[:name])}(?![A-Za-z0-9_])/,
+              record_field_placeholder(field[:name]))
+          end
+        end
+        expression = IR::Expression.new(normalized)
+        field_locations = records.flat_map do |parameter, fields|
+          fields.each_with_index.map { |field, index| [record_field_placeholder(field[:name]), [parameter, index]] }
+        end.to_h
+        contract_data_node(expression.tree, field_locations, result_name: result_name)
+      end
+
+      def lean_full_k_contract(method)
+        records = method[:params].each_with_object({}) do |parameter, out|
+          fields = method[:records][parameter[:type]]
+          out[parameter[:name]] = fields if fields
+        end
+        formulas = ->(kind, result: false) do
+          method[:clauses].select { |clause| clause[:kind] == kind }.map do |clause|
+            "(#{lean_contract_data(clause[:text], method[:params].map { |item| item[:name] }, result_name: (result ? 'result' : nil), records: records)})"
+          end
+        end
+        pre = formulas.call('requires').join(', ')
+        ensures = formulas.call('ensures', result: true).join(', ')
+        fails = method[:clauses].select { |clause| clause[:kind] == 'fails' }.map do |clause|
+          lean_string(clause[:text].split(/[\s,]+/).first)
+        end.join(', ')
+        on = method[:clauses].select { |clause| clause[:kind] == 'ensures_on' }.map do |clause|
+          expression = lean_contract_data(clause[:text], method[:params].map { |item| item[:name] }, records: records)
+          "(#{lean_string(clause[:exception])}, [#{expression}])"
+        end.join(', ')
+        "{ preconditions := [#{pre}], ensures := [#{ensures}], fails := [#{fails}], ensuresOn := [#{on}] }"
+      end
+
+      def contract_data_node(node, field_locations, result_name: nil)
+        case node[0]
+        when :integer then ".integer (#{node[1]})"
+        when :nil then '.nil'
+        when :var
+          return ".boolean #{node[1]}" if %w[true false].include?(node[1])
+          return ".variable #{lean_string('result')}" if node[1] == result_name
+          if (location = field_locations[node[1]])
+            parameter, index = location
+            value = ".variable #{lean_string(parameter)}"
+            index.times { value = ".second (#{value})" }
+            return ".first (#{value})"
+          end
+          ".variable #{lean_string(node[1])}"
+        when :unary
+          constructor = node[1] == '!' ? 'not' : 'negate'
+          ".#{constructor} (#{contract_data_node(node[2], field_locations, result_name: result_name)})"
+        when :if
+          ".branch (#{contract_data_node(node[1], field_locations, result_name: result_name)}) " \
+            "(#{contract_data_node(node[2], field_locations, result_name: result_name)}) " \
+            "(#{contract_data_node(node[3], field_locations, result_name: result_name)})"
+        when :binary
+          constructor = { '+' => 'add', '-' => 'subtract', '*' => 'multiply', '==' => 'equal', '!=' => 'notEqual',
+            '<' => 'less', '<=' => 'lessEqual', '>' => 'greater', '>=' => 'greaterEqual', '&&' => 'andThen', '||' => 'orElse' }.fetch(node[1])
+          ".#{constructor} (#{contract_data_node(node[2], field_locations, result_name: result_name)}) " \
+            "(#{contract_data_node(node[3], field_locations, result_name: result_name)})"
+        else raise ArgumentError, "unsupported contract data node #{node[0]}"
+        end
       end
 
       def lean_boolean_term(node, environment, result_name: nil)

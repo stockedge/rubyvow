@@ -25,6 +25,22 @@ class FullKProofTest < Minitest::Test
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
     refute_includes method[:used_axioms], 'sorryAx'
+    assert_includes method.fetch(:proof), 'def expectedContract : FullKContract'
+    refute_includes method.fetch(:proof), 'allowed :=', 'accepted contract is represented as data, not a caller predicate'
+
+    substituted_contract = method.fetch(:proof).sub(
+      /def expectedContract : FullKContract := \{[^\n]+\}/,
+      'def expectedContract : FullKContract := { preconditions := [], ensures := [], fails := [], ensuresOn := [] }')
+    refute_equal method.fetch(:proof), substituted_contract, 'contract substitution did not reach expected data'
+    rejected = RubyVow::Verification::Lean.new.check(substituted_contract, timeout_seconds: 480)
+    refute rejected[:valid], 'Lean accepted an arbitrary empty contract in place of the independently derived obligation'
+
+    substituted_targets = method.fetch(:proof).sub(
+      'def expectedTargets : List String := ["AccountMath.withdraw"]',
+      'def expectedTargets : List String := ["Other.withdraw"]')
+    refute_equal method.fetch(:proof), substituted_targets, 'target substitution did not reach the trusted obligation'
+    rejected_targets = RubyVow::Verification::Lean.new.check(substituted_targets, timeout_seconds: 480)
+    refute rejected_targets[:valid], 'Lean accepted a target list different from the independently parsed target'
   end
 
   def test_proves_nonvacuous_boolean_contract_with_nil_value_semantics
@@ -48,7 +64,7 @@ class FullKProofTest < Minitest::Test
     method = proof.fetch(:methods).fetch(0)
     assert_equal 'PROVED', method[:status]
     assert_equal 'KERNEL_CHECKED', method[:bridge_status]
-    assert_match(/Value\.nil/, method[:proof])
+    assert_includes method[:proof], '(.notEqual (.variable "result") (.nil))'
     refute_includes method[:used_axioms], 'sorryAx'
   end
 
@@ -121,7 +137,7 @@ class FullKProofTest < Minitest::Test
     assert_equal ['RejectionError'], inventory.fetch(:declared_exceptions)
     proof = RubyVow::Verification::FullKProof.emit_exception_proof(
       method, [:expr, [:raise, 'RejectionError']], [:expr, [:raise, 'RejectionError']])
-    assert_includes proof, 'exception = "RejectionError"'
+    assert_includes proof, 'fails := ["RejectionError"]'
     assert_includes proof, 'IRExpr.raise "RejectionError"'
 
     changed = Marshal.load(Marshal.dump(method))
@@ -171,8 +187,8 @@ class FullKProofTest < Minitest::Test
     source_tree = [:expr, source_expression]
     ir_tree = [:expr, ir_expression]
     proof = RubyVow::Verification::FullKProof.emit_record_boolean_proof(method, source_tree, ir_tree)
-    assert_includes proof, 'recordIntAt environment "box" 0'
-    assert_includes proof, 'recordIntAt environment "box" 1'
+    assert_includes proof, '(.first (.variable "box"))'
+    assert_includes proof, '(.first (.second (.variable "box")))'
     assert_includes proof, 'Value.pair (Value.integer (rv_record_field_0)) (Value.pair (Value.integer (rv_record_field_1)) Value.nil)'
     assert_includes proof, 'Value.pair (Value.integer (-2)) (Value.pair (Value.integer (-2)) Value.nil)'
     assert_includes proof, 'KExpr.first (KExpr.second (KExpr.variable "box"))'
@@ -205,7 +221,7 @@ class FullKProofTest < Minitest::Test
     proof = RubyVow::Verification::FullKProof.emit_record_boolean_proof(
       method, [:expr, [:field, 'enabled', 0, [:var, 'gate']]],
       [:expr, [:field, 'enabled', 0, [:variable, 'gate']]])
-    assert_includes proof, 'recordBoolAt environment "gate" 0'
+    assert_includes proof, '(.first (.variable "gate"))'
     assert_includes proof, 'Value.pair (Value.boolean rv_record_field_0) Value.nil'
     assert_includes proof, 'Value.pair (Value.boolean true) Value.nil'
   end
@@ -558,6 +574,29 @@ class FullKProofTest < Minitest::Test
     assert_equal 'balance - amount', raw.fetch(:body)
   end
 
+  def test_raw_prism_contract_inventory_qualifies_nested_module_namespaces
+    source = <<~RBV
+      # rubyvow: 1
+      module Outer
+        module Inner
+          verified def self.increment(value: Integer) -> Integer
+            pure
+            requires value >= 0
+            ensures result == value + 1
+            value + 1
+          end
+        end
+      end
+    RBV
+
+    inventory = RubyVow::Verification::FullKProof.prism_contract_inventory(source)
+    row = inventory.fetch('Outer::Inner.increment')
+
+    assert_equal [['value', 'Integer']], row.fetch(:params)
+    assert_equal 'value + 1', row.fetch(:body)
+    assert_equal [['ensures', 'result == value + 1']], row.fetch(:clauses).last(1)
+  end
+
   def test_rejects_raw_body_with_an_extra_statement
     source = File.read(SOURCE, encoding: 'UTF-8')
     changed = source.sub(/    balance - amount\r?\n/, "    balance - amount; 0\n")
@@ -605,6 +644,23 @@ class FullKProofTest < Minitest::Test
       assert_equal 'NOT_PROVED', proof.dig(:methods, 0, :status)
       assert_includes proof.dig(:methods, 0, :errors), 'NONVACUOUS_DOMAIN_NOT_ESTABLISHED'
     end
+  end
+
+  def test_raw_prism_expected_source_normalizes_terminal_returns_and_fails_closed_after_them
+    row = { params: [['value', 'Integer']], records: {} }
+
+    assert_equal '.add (.variable "value") (.integer (1))',
+      RubyVow::Verification::FullKProof.prism_k_expression_term('return value + 1', row)
+    assert_equal '.branch (.less (.variable "value") (.integer (0))) ' \
+      '(.add (.variable "value") (.integer (1))) (.add (.variable "value") (.integer (2)))',
+      RubyVow::Verification::FullKProof.prism_k_expression_term(
+        'if value < 0; return value + 1; else; value + 2; end', row)
+
+    error = assert_raises(ArgumentError) do
+      RubyVow::Verification::FullKProof.prism_k_expression_term(
+        'if value < 0; return value + 1; end; value + 2', row)
+    end
+    assert_equal 'PRISM_SOURCE_EXPRESSION_ARITY', error.message
   end
 
   private

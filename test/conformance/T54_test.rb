@@ -209,8 +209,8 @@ class T54FaultControlsTest < Minitest::Test
     assert_equal "REJECTED", rejected.fetch("status"), "general theorem mutation unexpectedly replayed: #{rejected.inspect}"
 
     contract_mutant = source.sub(
-      "source = withdrawSource ∧\n    contract = .withdraw ∧",
-      "source = withdrawSource ∨\n    contract = .withdraw ∧")
+      "source = expectedSource ∧ contract = expectedContract ∧",
+      "source = expectedSource ∧ contract ≠ expectedContract ∧")
     refute_equal source, contract_mutant, "accept contract decision mutation did not reach its target"
     rejected_contract = RubyVow::Soundness::MutationCorpus.replay_general_soundness(source: contract_mutant, source_path: path)
     assert_equal "REJECTED", rejected_contract.fetch("status"), "accept_sound accepted an unchecked contract branch"
@@ -226,15 +226,20 @@ class T54FaultControlsTest < Minitest::Test
       theorem fullK_accept_sound
           (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
           (contract : FullKContract) (body : IRExpr)
+          (expectedTargets : List String) (expectedSource : KExpr) (expectedContract : FullKContract)
+          (expectedShapes : List (String × KShape)) (expectedTotal : Bool)
           (certificate : FullKCertificate functions policy source contract body)
-          (haccepted : fullKAccept policy source contract body certificate = true) :
+          (haccepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal source contract body certificate = true) :
           /- ∀ environment, policy.admitted environment → contract.pre environment →
              observationsK functions environment source = observationsIR functions environment body ∧
              policy.requiresTotal = true → terminates functions environment body -/
           fullKCovers policy certificate := by
         have hcheck : certificate.targetKeys = policy.requiredTargets ∧
+            policy.requiredTargets = expectedTargets ∧ policy.parameterShapes = expectedShapes ∧
+            policy.requiresTotal = expectedTotal ∧ source = expectedSource ∧ contract = expectedContract ∧
             policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source := of_decide_eq_true haccepted
-        exact ⟨hcheck.1, hcheck.2.1, hcheck.2.2.1⟩
+        rcases hcheck with ⟨hkeys, _, _, _, _, _, hnodup, hnonempty, _⟩
+        exact ⟨hkeys, hnodup, hnonempty⟩
     LEAN
     weakened_source = source.sub(/^theorem fullK_accept_sound\b.*?(?=^def withdrawPositiveEnvironment)/m, weakened_theorem + "\n\n")
     refute_equal source, weakened_source, "weaker proposition mutation did not reach its target"

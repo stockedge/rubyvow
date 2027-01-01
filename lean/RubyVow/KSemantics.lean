@@ -1323,6 +1323,11 @@ theorem accept_sound
     · intro _
       exact ⟨evalIR functions environment body, rfl⟩
 
+inductive KShape where
+  | integer | boolean | nil
+  | pair : KShape → KShape → KShape
+deriving Repr, DecidableEq
+
 -- Full-K certificate boundary. Unlike the minimal withdraw checker above,
 -- this interface accepts any K constructor. The executable guard checks exact
 -- target coverage and exact `lower` output identity; Lean then checks the
@@ -1330,47 +1335,97 @@ theorem accept_sound
 -- output AST types below.
 structure FullKPolicy where
   requiredTargets : List String
+  parameterShapes : List (String × KShape)
   admitted : Environment → Prop
   requiresTotal : Bool
 
+-- Contracts crossing the protected boundary are syntax, not caller supplied
+-- predicates.  The checker evaluates this closed K expression language.
 structure FullKContract where
-  pre : Environment → Prop
-  allowed : Environment → Outcome → Prop
+  preconditions : List KExpr
+  ensures : List KExpr
+  fails : List String
+  ensuresOn : List (String × List KExpr)
+deriving Repr, DecidableEq
+
+def contractFormula (functions : StaticCall) (environment : Environment) (formula : KExpr) : Prop :=
+  evalK functions environment formula = .normal (.boolean true)
+
+def contractFormulas (functions : StaticCall) (environment : Environment) (formulas : List KExpr) : Prop :=
+  ∀ formula, formula ∈ formulas → contractFormula functions environment formula
+
+def fullKPre (functions : StaticCall) (contract : FullKContract) (environment : Environment) : Prop :=
+  contractFormulas functions environment contract.preconditions
+
+def fullKAllowed (functions : StaticCall) (contract : FullKContract)
+    (environment : Environment) (outcome : Outcome) : Prop :=
+  match outcome with
+  | .normal value =>
+      contract.ensures.length > 0 ∧
+      contractFormulas functions (assign environment "result" value) contract.ensures
+  | .raised exception =>
+      exception ∈ contract.fails ∧
+      (∃ formulas, (exception, formulas) ∈ contract.ensuresOn ∧
+        contractFormulas functions environment formulas)
+  | .invalid => False
+
+def valueMatchesShape : KShape → Value → Prop
+  | .integer, .integer _ => True
+  | .boolean, .boolean _ => True
+  | .nil, .nil => True
+  | .pair left right, .pair first second => valueMatchesShape left first ∧ valueMatchesShape right second
+  | _, _ => False
+
+def bindingsMatchShapes : List (String × KShape) → Environment → Prop
+  | [], [] => True
+  | (name, shape) :: expected, (actual, value) :: environment =>
+      name = actual ∧ valueMatchesShape shape value ∧ bindingsMatchShapes expected environment
+  | _, _ => False
 
 structure FullKCertificate (functions : StaticCall) (policy : FullKPolicy)
     (source : KExpr) (contract : FullKContract) (body : IRExpr) where
   targetKeys : List String
-  contractAllowed : ∀ environment, policy.admitted environment → contract.pre environment →
-    ∀ outcome, outcome ∈ observationsIR functions environment body → contract.allowed environment outcome
-  nonVacuous : ∃ environment, policy.admitted environment ∧ contract.pre environment
-  totality : ∀ environment, policy.admitted environment → contract.pre environment →
+  admissionExact : ∀ environment,
+    policy.admitted environment ↔ bindingsMatchShapes policy.parameterShapes environment
+  contractAllowed : ∀ environment, policy.admitted environment → fullKPre functions contract environment →
+    ∀ outcome, outcome ∈ observationsIR functions environment body → fullKAllowed functions contract environment outcome
+  nonVacuous : ∃ environment, policy.admitted environment ∧ fullKPre functions contract environment
+  totality : ∀ environment, policy.admitted environment → fullKPre functions contract environment →
     terminates functions environment body
 
 def fullKCovers {functions : StaticCall} {source : KExpr} {contract : FullKContract} {body : IRExpr}
     (policy : FullKPolicy) (certificate : FullKCertificate functions policy source contract body) : Prop :=
   certificate.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ []
 
-def fullKAccept {functions : StaticCall} (policy : FullKPolicy) (source : KExpr)
-    (contract : FullKContract) (body : IRExpr)
+def fullKAccept {functions : StaticCall} (policy : FullKPolicy)
+    (expectedTargets : List String) (expectedSource : KExpr) (expectedContract : FullKContract)
+    (expectedShapes : List (String × KShape)) (expectedTotal : Bool)
+    (source : KExpr) (contract : FullKContract) (body : IRExpr)
     (certificate : FullKCertificate functions policy source contract body) : Bool :=
   decide (certificate.targetKeys = policy.requiredTargets ∧
+    policy.requiredTargets = expectedTargets ∧ policy.parameterShapes = expectedShapes ∧
+    policy.requiresTotal = expectedTotal ∧ source = expectedSource ∧ contract = expectedContract ∧
     policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source)
 
 theorem fullK_accept_sound
     (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
     (contract : FullKContract) (body : IRExpr)
+    (expectedTargets : List String) (expectedSource : KExpr) (expectedContract : FullKContract)
+    (expectedShapes : List (String × KShape)) (expectedTotal : Bool)
     (certificate : FullKCertificate functions policy source contract body)
-    (haccepted : fullKAccept policy source contract body certificate = true) :
+    (haccepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal source contract body certificate = true) :
     fullKCovers policy certificate ∧
-    (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-    (∀ environment, policy.admitted environment → contract.pre environment →
+    (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+    (∀ environment, policy.admitted environment → fullKPre functions contract environment →
       (observationsK functions environment source = observationsIR functions environment body ∧
-       (∀ outcome, outcome ∈ observationsIR functions environment body → contract.allowed environment outcome) ∧
+       (∀ outcome, outcome ∈ observationsIR functions environment body → fullKAllowed functions contract environment outcome) ∧
        (policy.requiresTotal = true → terminates functions environment body))) := by
   have hcheck : certificate.targetKeys = policy.requiredTargets ∧
+      policy.requiredTargets = expectedTargets ∧ policy.parameterShapes = expectedShapes ∧
+      policy.requiresTotal = expectedTotal ∧ source = expectedSource ∧ contract = expectedContract ∧
       policy.requiredTargets.Nodup ∧ policy.requiredTargets ≠ [] ∧ body = lower source :=
     of_decide_eq_true haccepted
-  rcases hcheck with ⟨hkeys, hnodup, hnonempty, hbody⟩
+  rcases hcheck with ⟨hkeys, htargets, hshapes, htotal, hsource, hcontract, hnodup, hnonempty, hbody⟩
   constructor
   · exact ⟨hkeys, hnodup, hnonempty⟩
   constructor

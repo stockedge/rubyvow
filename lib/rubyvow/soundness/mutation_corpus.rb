@@ -27,15 +27,17 @@ module RubyVow
         theorem rubyvow_t54_expected_fullK_type
             (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
             (contract : FullKContract) (body : IRExpr)
+            (expectedTargets : List String) (expectedSource : KExpr) (expectedContract : FullKContract)
+            (expectedShapes : List (String × KShape)) (expectedTotal : Bool)
             (certificate : FullKCertificate functions policy source contract body)
-            (haccepted : fullKAccept policy source contract body certificate = true) :
+            (haccepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal source contract body certificate = true) :
             fullKCovers policy certificate ∧
-            (∃ environment, policy.admitted environment ∧ contract.pre environment) ∧
-            (∀ environment, policy.admitted environment → contract.pre environment →
+            (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+            (∀ environment, policy.admitted environment → fullKPre functions contract environment →
               (observationsK functions environment source = observationsIR functions environment body ∧
-               (∀ outcome, outcome ∈ observationsIR functions environment body → contract.allowed environment outcome) ∧
+               (∀ outcome, outcome ∈ observationsIR functions environment body → fullKAllowed functions contract environment outcome) ∧
                (policy.requiresTotal = true → terminates functions environment body))) := by
-          exact fullK_accept_sound functions policy source contract body certificate haccepted
+          exact fullK_accept_sound functions policy source contract body expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate haccepted
         end RubyVow.Soundness
       LEAN
 

@@ -182,7 +182,9 @@ module RubyVowTrustedCandidateReplay
     input_manifest ||= [{ "path" => relative_path.to_s.tr("\\", "/"), "digest" => source_digest }]
     proof_ref = report.fetch("proof_ref")
     translation_status = report.dig("translation_certificate_replay", "status") || "NOT_REPLAYED"
-    full_replay = translation_status == "CANDIDATE_REPLAYED"
+    protected_baseline_valid = protected_baseline.is_a?(Hash) && protected_baseline["valid"] == true &&
+      protected_baseline["baseline_digest"].to_s.match?(/\A[0-9a-f]{64}\z/)
+    full_replay = translation_status == "CANDIDATE_REPLAYED" && protected_baseline_valid
     replay_digest = Digest::SHA256.hexdigest(JSON.generate({
       "source_digest" => source_digest, "checker_digest" => RubyVow::Core.checker_digest,
       "proof_ref" => proof_ref, "translation_status" => translation_status,
@@ -201,13 +203,21 @@ module RubyVowTrustedCandidateReplay
       "proof_ref" => proof_ref, "replay_result" => (full_replay ? "CANDIDATE_REPLAYED" : "CANDIDATE_IR_REPLAYED"),
       "translation_replay_status" => translation_status,
       "tcb" => (Array(report["tcb"]) + ["trusted candidate replay helper", "RubyVow::Core"]).uniq,
-      "reason_codes" => (full_replay ? [] : ["TRANSLATION_REPLAY_INCOMPLETE"]), "obligations" => Array(report["obligations"]).map { |item|
+      "reason_codes" => (full_replay ? [] : (protected_baseline_valid ? [] : ["PROTECTED_BASELINE_UNAVAILABLE"]) +
+        (translation_status == "CANDIDATE_REPLAYED" ? [] : ["TRANSLATION_REPLAY_INCOMPLETE"])), "obligations" => Array(report["obligations"]).map { |item|
         { "id" => item.fetch("id"), "claim" => item.fetch("claim"), "status" => item.fetch("status"),
           "backend" => item.fetch("backend"), "assurance" => item.fetch("assurance"),
           "artifact_digest" => item.fetch("artifact_digest") }
       },
       "source_manifest_digest" => Digest::SHA256.hexdigest(RubyVow::Soundness::ProtectedReceipt.canonical_json(input_manifest)),
       "protected_baseline" => protected_baseline,
+      "protected_receipt_scope" => (protected_baseline_valid ? {
+        "baseline_digest" => protected_baseline.fetch("baseline_digest"),
+        "target_set" => "exact trusted pre-change targets",
+        "method_signature_and_policy" => "must match trusted pre-change source",
+        "contract_clauses" => "must match trusted pre-change source",
+        "implementation" => "may change only while retaining trusted exits and call edges"
+      } : nil),
       "trusted_checkout" => trusted_commit, "candidate_checkout" => candidate_commit,
       "candidate_inventory_digest" => inventory_digest, "candidate_replay_digest" => replay_digest,
       "generated_artifacts" => manifest.fetch("generated_artifacts"),
@@ -217,7 +227,13 @@ module RubyVowTrustedCandidateReplay
           "status" => item.fetch("status"), "translation_replay_status" => item.dig("translation_replay", "status") }
       end,
       "required_sources" => source_results.map { |item| item.fetch("path") },
-      "scope" => (full_replay ? "all candidate target-bearing .rbv sources; every enumerated target replayed; trusted pre-change target, contract, call-edge, and exit inventory preserved; external approval not established" : "all candidate target-bearing .rbv sources enumerated; at least one proof or translation replay incomplete; pre-change scope preserved; external approval not established"),
+      "scope" => if full_replay
+                   "all candidate target-bearing .rbv sources replayed against the exact trusted pre-change target, method policy, and contract scope; implementation-only changes retain baseline exits and call edges; local replay does not approve spec changes"
+                 elsif protected_baseline_valid
+                   "all candidate target-bearing .rbv sources enumerated; at least one proof or translation replay incomplete; protected pre-change scope checked; local replay does not approve spec changes"
+                 else
+                   "candidate-only replay has no valid protected pre-change baseline; no protected scope or release approval established"
+                 end,
       "status" => (full_replay ? "CANDIDATE_REPLAYED" : "CONDITIONAL"), "complete" => full_replay
     }
   end
