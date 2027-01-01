@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "weakref"
+require_relative "services"
 
 module RubyVow
   module Runtime
@@ -43,7 +44,7 @@ module RubyVow
     # invokes release for each successful acquisition in reverse order. This is
     # a runtime cleanup helper; it cannot prevent aliases from escaping.
     class ResourceScope
-      Definition = Struct.new(:name, :needs, :acquire, :release, :service, :wrapper_for, :root, keyword_init: true)
+      Definition = Struct.new(:name, :needs, :acquire, :release, :service, :wrapper_for, :root, :provider, keyword_init: true)
 
       def initialize(definitions, allowed_roots: nil)
         raise ArgumentError, "definitions must be an Array" unless definitions.is_a?(Array)
@@ -114,6 +115,23 @@ module RubyVow
         @instances.fetch(outermost.name)
       end
 
+      def call(service_name, operation, *args, **kwargs, &block)
+        method_name = operation.to_s
+        unless method_name.match?(/\A[a-z_]\w*[!?=]?\z/)
+          raise ArgumentError, "invalid service operation: #{method_name}"
+        end
+        instance = service(service_name)
+        begin
+          implementation = instance.class.public_instance_method(method_name)
+        rescue NameError
+          raise ServiceContractError, "#{instance.class} does not provide instance operation #{method_name} for #{service_name}"
+        end
+        if [BasicObject, Object, Kernel].include?(implementation.owner)
+          raise ServiceContractError, "#{method_name} is not a provider-defined instance operation for #{service_name}"
+        end
+        implementation.bind_call(instance, *args, **kwargs, &block)
+      end
+
       def release_errors_for(error)
         id = error.object_id
         RESOURCE_RELEASE_ERRORS_LOCK.synchronize do
@@ -132,13 +150,29 @@ module RubyVow
         name = d.name.to_s
         needs = Array(d.needs).map(&:to_s)
         raise ArgumentError, "invalid resource name: #{name}" unless name.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
-        raise ArgumentError, "resource acquire and release must be callable" unless d.acquire.respond_to?(:call) && d.release.respond_to?(:call)
         service = (d.service || name).to_s
         wrapper_for = d.wrapper_for&.to_s
         root = d.root&.to_s
         raise ArgumentError, "invalid service name: #{service}" unless service.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*\z/)
-        Definition.new(name: name, needs: needs.freeze, acquire: d.acquire, release: d.release,
-                       service: service, wrapper_for: wrapper_for, root: root)
+        acquire = d.acquire
+        release = d.release
+        if d.provider
+          provider = d.provider
+          raise ArgumentError, "resource provider must be a Class" unless provider.is_a?(Class)
+          raise ArgumentError, "class provider cannot mix provider: with acquire/release callbacks" if acquire || release
+          unless provider.respond_to?(:acquire) && provider.respond_to?(:release)
+            raise ArgumentError, "class provider #{provider} must define both acquire and release"
+          end
+          acquire = if wrapper_for
+                      ->(inner, _dependencies) { provider.public_send(:acquire, inner) }
+                    else
+                      ->(_dependencies) { provider.public_send(:acquire) }
+                    end
+          release = ->(instance) { provider.public_send(:release, instance) }
+        end
+        raise ArgumentError, "resource acquire and release must be callable" unless acquire.respond_to?(:call) && release.respond_to?(:call)
+        Definition.new(name: name, needs: needs.freeze, acquire: acquire, release: release,
+                       service: service, wrapper_for: wrapper_for, root: root, provider: d.provider)
       end
 
       def validate_services!

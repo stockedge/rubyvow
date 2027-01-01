@@ -87,6 +87,117 @@ class T41ServiceLayersTest < Minitest::Test
     assert_equal [:acquire_base, :acquire_wrapper, :release_base], wrapper_events
   end
 
+  def test_real_operations_run_through_three_acquired_services_and_two_wrappers
+    events = []
+    clock_class = Class.new do
+      def now = 17
+    end
+    store_class = Class.new do
+      def initialize(writes) = (@writes = writes)
+      def put(value)
+        @writes << value
+        true
+      end
+      def values = @writes.dup
+    end
+    store_wrapper_class = Class.new do
+      def initialize(inner, events) = (@inner = inner; @events = events)
+      def put(value)
+        @events << "store_wrapper:#{value}"
+        @inner.put(value)
+      end
+      def values = @inner.values
+    end
+    notify_class = Class.new do
+      def initialize(events) = (@events = events)
+      def send(value)
+        @events << "notify:#{value}"
+        true
+      end
+    end
+    notify_wrapper_class = Class.new do
+      def initialize(inner, events) = (@inner = inner; @events = events)
+      def send(value)
+        @events << "notify_wrapper:#{value}"
+        @inner.send(value)
+      end
+    end
+
+    writes = []
+    clock_class.define_singleton_method(:acquire) { events << :acquire_clock; new }
+    clock_class.define_singleton_method(:release) { |_instance| events << :release_clock }
+    store_class.define_singleton_method(:acquire) { events << :acquire_store; new(writes) }
+    store_class.define_singleton_method(:release) { |_instance| events << :release_store }
+    store_wrapper_class.define_singleton_method(:acquire) { |inner| events << :acquire_store_log; new(inner, events) }
+    store_wrapper_class.define_singleton_method(:release) { |_instance| events << :release_store_log }
+    notify_class.define_singleton_method(:acquire) { events << :acquire_notify; new(events) }
+    notify_class.define_singleton_method(:release) { |_instance| events << :release_notify }
+    notify_wrapper_class.define_singleton_method(:acquire) { |inner| events << :acquire_notify_meter; new(inner, events) }
+    notify_wrapper_class.define_singleton_method(:release) { |_instance| events << :release_notify_meter }
+    definitions = [
+      { name: 'App::ClockProvider', service: 'App::Clock', root: 'rails_boot', needs: [],
+        provider: clock_class },
+      { name: 'App::StoreProvider', service: 'App::Store', root: 'rails_boot', needs: ['App::ClockProvider'],
+        provider: store_class },
+      { name: 'App::StoreLog', service: 'App::Store', wrapper_for: 'App::StoreProvider', root: 'rails_boot',
+        needs: ['App::StoreProvider'], provider: store_wrapper_class },
+      { name: 'App::NotifyProvider', service: 'App::Notify', root: 'rails_boot', needs: ['App::StoreLog'],
+        provider: notify_class },
+      { name: 'App::NotifyMeter', service: 'App::Notify', wrapper_for: 'App::NotifyProvider', root: 'rails_boot',
+        needs: ['App::NotifyProvider'], provider: notify_wrapper_class }
+    ]
+
+    Runtime::ResourceScope.new(definitions, allowed_roots: ['rails_boot']).run do |resources|
+      assert_equal true, resources.call('App::Store', :put, 'payload')
+      assert_equal true, resources.call('App::Notify', :send, 'alert')
+      assert_equal ['payload'], resources.service('App::Store').values
+      assert_raises(Runtime::ServiceContractError) { resources.call('App::Store', :missing_operation) }
+      assert_raises(Runtime::ServiceContractError) { resources.call('App::Store', :to_s) }
+    end
+
+    assert_includes events, 'store_wrapper:payload'
+    assert_includes events, 'notify_wrapper:alert'
+    assert_equal [:release_notify_meter, :release_notify, :release_store_log, :release_store, :release_clock], events.last(5)
+  end
+
+  def test_failed_acquire_cleans_its_partial_state_and_releases_prior_successes
+    events = []
+    ready_provider = Class.new
+    ready_provider.define_singleton_method(:acquire) { events << :ready_acquired; :ready }
+    ready_provider.define_singleton_method(:release) { |_value| events << :ready_released; raise 'cleanup failed' }
+    partial_provider = Class.new
+    partial_provider.define_singleton_method(:acquire) do
+      events << :partial_started
+      begin
+        raise 'acquire failed'
+      rescue RuntimeError
+        events << :partial_rolled_back
+        raise
+      end
+    end
+    partial_provider.define_singleton_method(:release) { |_value| events << :partial_released }
+    definitions = [
+      { name: 'App::Ready', needs: [], provider: ready_provider },
+      { name: 'App::Partial', needs: ['App::Ready'], provider: partial_provider }
+    ]
+    scope = Runtime::ResourceScope.new(definitions)
+    error = assert_raises(RuntimeError) do
+      scope.run { flunk 'body must not execute after acquire failure' }
+    end
+    assert_equal 'acquire failed', error.message
+    assert_equal [:ready_acquired, :partial_started, :partial_rolled_back, :ready_released], events
+    assert_equal [{ 'name' => 'App::Ready', 'class' => 'RuntimeError', 'message' => 'cleanup failed' }],
+      scope.release_errors_for(error)
+  end
+
+  def test_class_provider_requires_acquire_and_release_as_a_pair
+    provider = Class.new
+    provider.define_singleton_method(:acquire) { :resource }
+    assert_raises(ArgumentError) do
+      Runtime::ResourceScope.new([{ name: 'App::Incomplete', provider: provider }])
+    end
+  end
+
   def test_precondition_strengthening_is_refuted_and_weaker_requirement_is_accepted
     manifest = {
       services: [{ name: "App::Store", operations: {
