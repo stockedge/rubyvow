@@ -46,6 +46,7 @@ module RubyVow
     T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
     CLI_TESTS = %w[
       test/cli_boundary_test.rb
+      test/cli_backend_test.rb
       test/cli_source_effects_test.rb
       test/cli_integer_effects_test.rb
       test/effect_row_cli_test.rb

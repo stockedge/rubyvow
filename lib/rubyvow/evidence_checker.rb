@@ -424,6 +424,11 @@ module RubyVow
       errors << "OBLIGATION_COVERAGE_MISMATCH" unless actual_ids.sort == expected_ids.sort
       expected_by_id = expected[:obligations].to_h { |o| [o["id"], o] }
       strict_schema3 = report["schema"] == 3
+      smt_replay = if report["verification_backend"] == "smt" && obligations.any? do |item|
+                       item.is_a?(Hash) && item["status"] == "SMT_VALID" && item["backend"] == "smt" && item["assurance"] == "solver_validated"
+                     end
+                     verify_smt_backend_replay(path, report)
+                   end
       obligations.each do |o|
         required_metadata = %w[scope requested_scope basis axioms dependency_ids]
         errors << "OBLIGATION_METADATA_MISSING" if strict_schema3 && !required_metadata.all? { |key| o.key?(key) }
@@ -443,7 +448,12 @@ module RubyVow
         errors << "OBLIGATION_BASIS_MISMATCH:#{want['id']}" if strict_schema3 && o["basis"] != expected_basis
         evidence = o["evidence"]
         lean_source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
-        if %w[PROVED SMT_VALID].include?(o["status"]) || lean_source
+        if o["status"] == "SMT_VALID" && o["backend"] == "smt" && o["assurance"] == "solver_validated" && !lean_source
+          errors << "SMT_BACKEND_IDENTITY_INVALID:#{want['id']}" unless report["verification_backend"] == "smt"
+          errors << "SMT_ARTIFACT_METADATA_INVALID:#{want['id']}" unless o["artifact_digest"].nil? && o["axioms"] == []
+          errors << "SMT_SOURCE_REPLAY_FAILED:#{want['id']}" unless smt_replay
+          errors << "SMT_EVIDENCE_INVALID:#{want['id']}" unless evidence.is_a?(Hash) && evidence["z3"].to_s.match?(/\A\s*unsat\b/i)
+        elsif %w[PROVED SMT_VALID].include?(o["status"]) || lean_source
           unless evidence.is_a?(Hash) && evidence["lean_source"].is_a?(String) && o["artifact_digest"] == Digest::SHA256.hexdigest(evidence["lean_source"])
             errors << "PROOF_ARTIFACT_MISSING_OR_TAMPERED:#{want['id']}"
             next
@@ -476,6 +486,30 @@ module RubyVow
       { valid: errors.empty?, expected_targets: expected_targets, expected_obligations: expected[:obligations], errors: errors }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
+    end
+
+    # SMT_VALID is not a proof. For the explicit SMT route, independently rerun
+    # the source-derived finite obligation check in this isolated consumer and
+    # compare every reported obligation identity, claim, state, and digest.
+    # This keeps the report honest without invoking Lean or trusting producer
+    # solver output as evidence of its own validity.
+    def verify_smt_backend_replay(path, report)
+      return false unless report["verification_backend"] == "smt"
+      replay = Core.check(path, backend: :smt)
+      return false unless replay[:verification_backend] == "smt"
+      actual = Array(report["obligations"]).to_h { |item| [item["id"].to_s, item] }
+      repeated = Array(replay[:obligations]).to_h { |item| [item[:id].to_s, item] }
+      return false unless actual.keys.sort == repeated.keys.sort
+      actual.all? do |id, item|
+        check = repeated.fetch(id)
+        item["claim"] == check[:claim] && item["status"] == check[:status] &&
+          item["source_digest"] == check[:source_digest] && item["spec_digest"] == check[:spec_digest] &&
+          item["backend"] == check[:backend] &&
+          item.dig("evidence", "lean_source").nil? &&
+          item.dig("evidence", "z3").to_s == check.dig(:evidence, :z3).to_s
+      end
+    rescue StandardError
+      false
     end
 
     def slice(source, location)

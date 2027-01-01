@@ -16,6 +16,7 @@ require_relative "analysis/linear_resources"
 require_relative "consumers"
 require_relative "spec_packages"
 require_relative "analysis/property_cli"
+require_relative "analysis/trace_properties"
 require_relative "analysis/offline_synthesis"
 require_relative "analysis/contract_synthesis"
 require_relative "analysis/contract_repair"
@@ -101,7 +102,7 @@ module RubyVow
       command = "equiv" if command == "prove-equivalent"
       command = "verify" if command == "prove"
 
-      opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil,
+      opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil, property: nil,
                left_target: "call", right_target: "call",
                before: nil,
                target: nil, contract_repair: false, counterexamples: nil,
@@ -116,6 +117,7 @@ module RubyVow
         o.on("--approval-lock PATH") { |v| opts[:approval_lock] = v }
         o.on("--seed INTEGER", Integer) { |v| opts[:seed] = v }
         o.on("--runs INTEGER", Integer) { |v| opts[:runs] = v }
+        o.on("--property NAME") { |v| opts[:property] = v }
         o.on("--left-target NAME") { |v| opts[:left_target] = v }
         o.on("--right-target NAME") { |v| opts[:right_target] = v }
         o.on("--before PATH") { |v| opts[:before] = v }
@@ -134,8 +136,19 @@ module RubyVow
       rescue OptionParser::ParseError => e
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: e.message }] }, 2, opts[:format])
       end
+      if opts[:backend]
+        unless %w[lean smt].include?(opts[:backend])
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "VERIFY_BACKEND_INVALID", message: "--backend must be lean or smt" }] }, 2, opts[:format])
+        end
+        unless command == "verify"
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: "VERIFY_BACKEND_COMMAND", message: "--backend is only supported by verify and prove" }] }, 2, opts[:format])
+        end
+      end
       if (command == "synthesize" && opts[:target]) || (command == "verify" && opts[:contract_repair])
         return contract_synthesis_command(command, args, opts)
+      end
+      if opts[:property] && !%w[model-check counterexample].include?(command)
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "PROPERTY_COMMAND", message: "--property is only supported by model-check and counterexample" }] }, 2, opts[:format])
       end
       if opts[:contract_repair] || opts[:counterexamples] || opts[:pins] || opts[:max_candidates] || opts[:target]
         return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "contract synthesis options require synthesize --target or verify --repair --target" }] }, 2, opts[:format])
@@ -174,8 +187,52 @@ module RubyVow
                      seed = opts[:seed] || input["seed"]
                      raise ArgumentError, "pbt requires --seed or a manifest seed" unless seed.is_a?(Integer)
                      RubyVow::Analysis::PropertyCLI.pbt(input, seed: seed, runs: opts[:runs])
-                   when "model-check" then RubyVow::Analysis::PropertyCLI.model_check(input)
-                   when "counterexample" then RubyVow::Analysis::PropertyCLI.replay(input)
+                   when "model-check"
+                     if opts[:property]
+                       unless %w[safety progress conformance linearizability].include?(opts[:property])
+                         raise ArgumentError, "--property must be safety, progress, conformance, or linearizability"
+                       end
+                       raise ArgumentError, "property manifest must be a JSON object" unless input.is_a?(Hash)
+                       if input.key?("property") && input["property"] != opts[:property]
+                         raise ArgumentError, "--property does not match the manifest property"
+                       end
+                       shape_ok = case opts[:property]
+                                  when "safety" then input["states"].is_a?(Array) && input["forbidden_states"].is_a?(Array)
+                                  when "progress" then input["events"].is_a?(Array) && input["max_steps"].is_a?(Integer) && input["max_steps"].positive?
+                                  when "conformance" then input["model_trace"].is_a?(Array) && input["observed_trace"].is_a?(Array)
+                                  when "linearizability" then input["history"].is_a?(Array)
+                                  end
+                       raise ArgumentError, "manifest does not contain the required #{opts[:property]} property inputs" unless shape_ok
+                       RubyVow::Analysis::TraceProperties.analyze(input.merge("property" => opts[:property]))
+                     else
+                       RubyVow::Analysis::PropertyCLI.model_check(input)
+                     end
+                   when "counterexample"
+                     if opts[:property]
+                       unless %w[safety progress conformance linearizability].include?(opts[:property])
+                         raise ArgumentError, "--property must be safety, progress, conformance, or linearizability"
+                       end
+                       unless input.is_a?(Hash) && input["input"].is_a?(Hash) && input["report"].is_a?(Hash)
+                         raise ArgumentError, "property counterexample replay requires {\"input\": ..., \"report\": ...}"
+                       end
+                       replay_input = input.fetch("input")
+                       raise ArgumentError, "counterexample input must be a JSON object" unless replay_input.is_a?(Hash)
+                       if replay_input.key?("property") && replay_input["property"] != opts[:property]
+                         raise ArgumentError, "counterexample --property does not match the saved input"
+                       end
+                       replay_input = replay_input.merge("property" => opts[:property])
+                       raise ArgumentError, "saved property report must contain a concrete REFUTED counterexample" unless input.fetch("report")["status"] == "REFUTED"
+                       replayed = RubyVow::Analysis::TraceProperties.replay(replay_input, input.fetch("report"))
+                       raise ArgumentError, "property counterexample replay did not reproduce" if replayed["status"] == "REJECTED"
+                       if replay_input["property"] == "linearizability" && replayed["status"] == "REPLAYED" &&
+                           replayed["reproduced_status"] == "REFUTED"
+                         replayed["shrink"] = RubyVow::Analysis::TraceProperties.shrink_counterexample(
+                           replay_input, original_report: input.fetch("report"))
+                       end
+                       replayed
+                     else
+                       RubyVow::Analysis::PropertyCLI.replay(input)
+                     end
                    when "synthesize"
                      examples = input.fetch("examples")
                      unless examples.is_a?(Array)
@@ -204,7 +261,9 @@ module RubyVow
           result = stringify_keys(result)
           code = case result["status"]
                  when "REFUTED" then 1
+                 when "REPLAYED" then result["reproduced_status"] == "REFUTED" ? 1 : 0
                  when "TESTED", "UNIQUE_CANDIDATE" then 0
+                 when "REJECTED" then 4
                  when "BOUNDED", "AMBIGUOUS", "NO_CANDIDATE", "SEARCH_LIMIT", "UNKNOWN", "PROPOSED_REPAIR" then 3
                  else 4
                  end
@@ -321,7 +380,7 @@ module RubyVow
         end
       end
       begin
-        result = RubyVow::Core.check(path)
+        result = RubyVow::Core.check(path, backend: opts[:backend])
         result = result.to_h if result.respond_to?(:to_h)
         unless result.is_a?(Hash)
           return emit({ schema: 3, status: "ERROR", errors: [{ code: "CORE_SHAPE", message: "core returned a non-object" }] }, 4, opts[:format])
@@ -353,6 +412,7 @@ module RubyVow
         coverage = RubyVow::Consumers.verify_source_report(path, result)
         result = coverage.fetch("report")
         result["command"] = command
+        result["backend_requested"] = opts[:backend] if opts[:backend]
         if command == "report"
           result["contract_report"] = contract_report(result, before_path: opts[:before],
             current_path: path, approval_lock: opts[:approval_lock], coverage_valid: coverage.fetch("valid"))
@@ -366,11 +426,16 @@ module RubyVow
           internal_failure = codes.include?("INDEPENDENT_CHECK_FAILED")
           return emit(result, internal_failure ? 4 : 3, opts[:format])
         end
+        if opts[:backend] == "lean" && result["status"] == "PROVED" &&
+            Array(result["obligations"]).all? { |obligation| obligation["status"] == "PROVED" }
+          result["independent_checker"] = true
+          result["complete"] = true
+          result["obligations"].each { |obligation| obligation["basis"] = "independent_checker" }
+        end
         # A checker result is only accepted when the exact contract and evidence fields exist.
         # This boundary intentionally refuses producer statuses without complete evidence.
         code = adjudicate(result)
         result["schema"] ||= 3
-        result["backend_requested"] = opts[:backend] if opts[:backend]
         emit(result, code, opts[:format])
       rescue StandardError => e
         emit({ schema: 3, status: "ERROR", errors: [{ code: "CORE_FAILURE", message: "#{e.class}: #{e.message}" }] }, 4, opts[:format])

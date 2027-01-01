@@ -23,6 +23,18 @@ The seed can be supplied on the command line with `--seed`; `--runs` overrides t
 
 `model-check` enumerates states in the declared integer ranges, up to 100,000 combinations, and stops at the first failing state. A clean enumeration returns `BOUNDED` and exit 3 only when `explored == search_limit` and `enumeration_complete` is true. A failing state returns `REFUTED` and exit 1 with the exact states examined through that counterexample. Finite model reports can be replayed with `counterexample`; replay recomputes the bounded enumeration and rejects altered state counts or counterexamples. The result remains incomplete with respect to inputs outside those ranges. `verify` does not read or consume a model-check result.
 
+## Scheduler trace properties
+
+`model-check --property` selects `safety`, `progress`, `conformance`, or `linearizability`. The JSON manifest supplies the corresponding `states` and `forbidden_states`, `events` and positive `max_steps`, `model_trace` and `observed_trace`, or `history`. Missing required fields, an unknown property name, or a conflicting manifest `property` returns `ERROR` with exit 2. A zero-target model returns `UNKNOWN` with exit 3. `REFUTED` returns exit 1; `TESTED` and `BOUNDED` retain their finite-scope meaning, with `BOUNDED` returning exit 3.
+
+```sh
+rubyvow model-check order.json --property safety --format json
+```
+
+`counterexample --property NAME` replays only a saved `REFUTED` property report against its exact input. Supply a wrapper JSON file containing `input` and `report`; `input` may omit `property` because the CLI option supplies it. A property mismatch or altered input is an input error (exit 2). A reproduced counterexample returns `REPLAYED`, records the reproduced `REFUTED` status, and exits 1. Replay checks the full report and trace against recomputation. For a linearizability counterexample, the CLI also greedily removes calls only when the same modeled violation still replays. The shrink receipt retains the original report digest, operation intervals, and property. This replays the finite history model; it does not run the underlying application implementation.
+
+Progress pairs each request with one later response carrying the same explicit ID; one response cannot discharge multiple requests. Missing IDs and zero request targets remain `UNKNOWN`. Linearizability accepts completed `increment` and `read` operations with integer results, derives real-time precedence from invocation and completion times, and reports its order bound. Incomplete calls, unsupported operations, missing results, and truncated searches remain `UNKNOWN`. Finite checks do not establish claims outside submitted states, events, or history.
+
 ## Offline synthesis
 
 `synthesize` accepts examples with consistent input names and Integer or Boolean outputs:

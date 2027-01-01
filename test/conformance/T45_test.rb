@@ -3,8 +3,12 @@
 require "minitest/autorun"
 require "rubyvow/analysis/trace_properties"
 require "rubyvow/runtime/scheduler_replay"
+require "tmpdir"
+require "json"
+require_relative "../support/installed_rubyvow"
 
 class T45TracePropertiesTest < Minitest::Test
+  include InstalledRubyVow
   A = RubyVow::Analysis::TraceProperties
 
   def test_safety_distinguishes_explored_states_from_an_incomplete_bound
@@ -15,9 +19,16 @@ class T45TracePropertiesTest < Minitest::Test
                     "forbidden_states" => ["Cancelled"], "depth_complete" => true)
     assert_equal "REFUTED", bad.fetch("status")
     assert_equal 1, bad.fetch("errors").first.fetch("state_index")
+    assert_equal 2, bad.fetch("explored_states")
     bounded = A.analyze("property" => "safety", "states" => ["Pending"],
                         "forbidden_states" => [], "depth_complete" => false)
     assert_equal "UNKNOWN", bounded.fetch("status")
+    empty = A.analyze("property" => "safety", "states" => [], "forbidden_states" => [], "depth_complete" => true)
+    assert_equal "UNKNOWN", empty.fetch("status")
+    assert_equal "SAFETY_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
+    empty = A.analyze("property" => "safety", "states" => [], "forbidden_states" => [], "depth_complete" => true)
+    assert_equal "UNKNOWN", empty.fetch("status")
+    assert_equal "SAFETY_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
   end
 
   def test_progress_checks_deadline_boundary_and_keeps_truncated_trace_unknown
@@ -44,6 +55,34 @@ class T45TracePropertiesTest < Minitest::Test
                         "events" => [{ "kind" => "request", "id" => "a" }, { "kind" => "tick" }, { "kind" => "tick" }])
     assert_equal "REFUTED", elapsed.fetch("status")
     assert_equal "deadline_elapsed_without_response", elapsed.dig("cutoff", "checks", 0, "result")
+    assert_equal "UNKNOWN", A.analyze("property" => "progress", "max_steps" => 2, "events" => []).fetch("status")
+    missing_ids = A.analyze("property" => "progress", "max_steps" => 1,
+      "events" => [{ "kind" => "request" }, { "kind" => "response" }])
+    assert_equal "UNKNOWN", missing_ids.fetch("status")
+    assert_equal "PROGRESS_ID_MISSING", missing_ids.fetch("errors").first.fetch("code")
+    duplicate_response = A.analyze("property" => "progress", "max_steps" => 1,
+      "events" => [{ "kind" => "request", "id" => "a" }, { "kind" => "request", "id" => "a" },
+                   { "kind" => "response", "id" => "a" }])
+    assert_equal "REFUTED", duplicate_response.fetch("status")
+    mixed_cutoff = A.analyze("property" => "progress", "max_steps" => 1,
+      "events" => [{ "kind" => "request", "id" => "early" }, { "kind" => "tick" },
+                   { "kind" => "request", "id" => "expired" }, { "kind" => "tick" }])
+    assert_equal "REFUTED", mixed_cutoff.fetch("status")
+    empty = A.analyze("property" => "progress", "max_steps" => 2, "events" => [])
+    assert_equal "UNKNOWN", empty.fetch("status")
+    assert_equal "PROGRESS_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
+    missing_ids = A.analyze("property" => "progress", "max_steps" => 1,
+                            "events" => [{ "kind" => "request" }, { "kind" => "response" }])
+    assert_equal "UNKNOWN", missing_ids.fetch("status")
+    assert_equal "PROGRESS_ID_MISSING", missing_ids.fetch("errors").first.fetch("code")
+    duplicate_response = A.analyze("property" => "progress", "max_steps" => 1,
+      "events" => [{ "kind" => "request", "id" => "a" }, { "kind" => "request", "id" => "a" },
+                   { "kind" => "response", "id" => "a" }])
+    assert_equal "REFUTED", duplicate_response.fetch("status")
+    mixed_cutoff = A.analyze("property" => "progress", "max_steps" => 1,
+      "events" => [{ "kind" => "request", "id" => "early" }, { "kind" => "tick" },
+                   { "kind" => "request", "id" => "expired" }, { "kind" => "tick" }])
+    assert_equal "REFUTED", mixed_cutoff.fetch("status")
   end
 
   def test_conformance_checks_both_missing_and_extra_observed_events
@@ -55,6 +94,9 @@ class T45TracePropertiesTest < Minitest::Test
     extra = A.analyze("property" => "conformance", "model_trace" => model,
                       "observed_trace" => model + [{ "state" => "Paid", "op" => "ship" }])
     assert_equal "REFUTED", extra.fetch("status")
+    empty = A.analyze("property" => "conformance", "model_trace" => [], "observed_trace" => [])
+    assert_equal "UNKNOWN", empty.fetch("status")
+    assert_equal "CONFORMANCE_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
   end
 
   def test_conformance_records_real_and_virtual_scheduler_provenance_separately
@@ -131,6 +173,7 @@ class T45TracePropertiesTest < Minitest::Test
               { "op" => "increment", "invoke" => 1, "complete" => 2, "result" => 2 }]
     analyzed = A.analyze("property" => "linearizability", "history" => linear)
     assert_equal "TESTED", analyzed.fetch("status")
+    assert_equal false, analyzed.dig("cutoff", "search_exhausted")
     assert_equal "real_time_precedence", analyzed.dig("pruning", "rule")
     assert_equal 2, analyzed.dig("pruning", "candidate_orders")
     assert_equal 2, analyzed.dig("pruning", "eligible_orders")
@@ -151,6 +194,15 @@ class T45TracePropertiesTest < Minitest::Test
     )
     assert_equal "UNKNOWN", impossible_interval.fetch("status")
     assert_equal "LINEAR_INVALID_INTERVAL", impossible_interval.fetch("errors").first.fetch("code")
+    assert_equal "LINEAR_RESULT_MISSING", A.analyze("property" => "linearizability", "history" => [
+      { "op" => "read", "invoke" => 0, "complete" => 1 }
+    ]).fetch("errors").first.fetch("code")
+    assert_equal "LINEAR_OPERATION_UNSUPPORTED", A.analyze("property" => "linearizability", "history" => [
+      { "op" => "write", "invoke" => 0, "complete" => 1, "result" => 1 }
+    ]).fetch("errors").first.fetch("code")
+    empty = A.analyze("property" => "linearizability", "history" => [])
+    assert_equal "UNKNOWN", empty.fetch("status")
+    assert_equal "LINEAR_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
   end
 
   def test_replay_rejects_mutated_input_and_appended_trailing_event
@@ -181,6 +233,119 @@ class T45TracePropertiesTest < Minitest::Test
     assert_equal 1, report.dig("pruning", "eligible_orders")
     assert_equal 1, report.dig("pruning", "pruned_orders")
     assert_equal [0, 1], report.fetch("linearization")
+    assert_equal true, report.dig("cutoff", "search_exhausted")
     assert_equal "REPLAYED", A.replay(input, report).fetch("status")
+  end
+
+  def test_linearizability_counterexample_shrink_preserves_domain_causality_and_violation
+    input = { "property" => "linearizability", "initial" => 0, "history" => [
+      { "op" => "increment", "invoke" => 0, "complete" => 3, "result" => 1 },
+      { "op" => "increment", "invoke" => 1, "complete" => 2, "result" => 1 },
+      { "op" => "read", "invoke" => 4, "complete" => 5, "result" => 1 }
+    ] }
+    original = A.analyze(input)
+    assert_equal "REFUTED", original.fetch("status")
+    shrunk = A.shrink_counterexample(input, original_report: original)
+    assert_equal "REPLAYED", shrunk.fetch("status"), shrunk.inspect
+    assert_equal "linearizability", shrunk.fetch("property")
+    assert_equal "LINEAR_COUNTEREXAMPLE", shrunk.fetch("violation_code")
+    assert_equal 3, shrunk.fetch("original_call_count")
+    assert_equal 2, shrunk.fetch("shrunk_call_count")
+    assert_equal true, shrunk.fetch("causal_intervals_preserved")
+    assert_equal true, shrunk.fetch("same_violation_reproduced")
+    assert_equal "REFUTED", shrunk.dig("replay", "reproduced_status")
+
+    invalid = A.shrink_counterexample(input, original_report: A.analyze(input.merge("history" => [])))
+    assert_equal "REJECTED", invalid.fetch("status")
+  end
+
+  def test_installed_cli_routes_four_properties_and_replays_only_matching_refutations
+    with_installed_rubyvow do |invoke, _gem_root|
+      Dir.mktmpdir("rubyvow-t45-property") do |directory|
+        fixtures = {
+          "safety" => { "states" => ["bad"], "forbidden_states" => ["bad"], "depth_complete" => true },
+          "progress" => { "events" => [{ "kind" => "request", "id" => "x" }, { "kind" => "response", "id" => "x" }], "max_steps" => 1 },
+          "conformance" => { "model_trace" => [{ "op" => "tick" }], "observed_trace" => [{ "op" => "tick" }] },
+          "linearizability" => { "history" => [{ "op" => "read", "invoke" => 0, "complete" => 1, "result" => 0 }] }
+        }
+        fixtures.each do |property, body|
+          path = write_json(directory, "#{property}.json", body)
+          output, error, process = invoke.call("model-check", path, "--property", property, "--format", "json")
+          expected = property == "safety" ? 1 : 0
+          assert_equal expected, process.exitstatus, "#{property}: #{error} #{output}"
+          assert_equal(property == "safety" ? "REFUTED" : "TESTED", JSON.parse(output).fetch("status"))
+        end
+        { "safety" => { "states" => [] }, "progress" => { "events" => [] },
+          "conformance" => { "model_trace" => [] }, "linearizability" => {} }.each do |property, body|
+          malformed = write_json(directory, "missing-#{property}.json", body)
+          _out, _error, malformed_status = invoke.call("model-check", malformed, "--property", property, "--format", "json")
+          assert_equal 2, malformed_status.exitstatus, property
+        end
+
+        unsafe = fixtures.fetch("safety")
+        input_path = write_json(directory, "unsafe.json", unsafe)
+        _stdout, _stderr, _status = invoke.call("model-check", input_path, "--property", "safety", "--format", "json")
+        report = JSON.parse(_stdout)
+        replay_path = write_json(directory, "replay.json", { "input" => unsafe, "report" => report })
+        replay_out, replay_error, replay_status = invoke.call("counterexample", replay_path, "--property", "safety", "--format", "json")
+        assert_equal 1, replay_status.exitstatus, replay_error
+        assert_equal "REPLAYED", JSON.parse(replay_out).fetch("status")
+        assert_equal "REFUTED", JSON.parse(replay_out).fetch("reproduced_status")
+
+        altered = write_json(directory, "altered.json", { "input" => unsafe.merge("states" => ["safe"]), "report" => report })
+        _altered_out, _altered_error, altered_status = invoke.call("counterexample", altered, "--property", "safety", "--format", "json")
+        assert_equal 2, altered_status.exitstatus
+        _unsupported_out, _unsupported_error, unsupported_status = invoke.call("model-check", input_path, "--property", "bogus", "--format", "json")
+        assert_equal 2, unsupported_status.exitstatus
+        conflicting = write_json(directory, "conflicting.json", unsafe.merge("property" => "safety"))
+        _wrong_out, _wrong_error, wrong_status = invoke.call("model-check", conflicting, "--property", "progress", "--format", "json")
+        assert_equal 2, wrong_status.exitstatus
+        missing_shape = write_json(directory, "missing-shape.json", unsafe)
+        _missing_out, _missing_error, missing_status = invoke.call("model-check", missing_shape, "--property", "progress", "--format", "json")
+        assert_equal 2, missing_status.exitstatus
+
+        pbt_manifest = write_json(directory, "pbt.json", {
+          "property" => "x >= 0", "generators" => { "x" => { "type" => "integer", "min" => -20, "max" => 20 } },
+          "seed" => 1, "runs" => 100
+        })
+        pbt_out, pbt_error, pbt_status = invoke.call("pbt", pbt_manifest, "--format", "json")
+        assert_equal 1, pbt_status.exitstatus, pbt_error
+        pbt_report = JSON.parse(pbt_out)
+        assert_operator pbt_report.fetch("shrink_steps"), :>, 0
+        assert_operator pbt_report.dig("counterexample", "x"), :<, 0
+        assert_operator pbt_report.dig("counterexample", "x").abs, :<, pbt_report.dig("original_input", "x").abs
+        pbt_replay_path = write_json(directory, "pbt-replay.json", pbt_report)
+        pbt_replay_out, pbt_replay_error, pbt_replay_status = invoke.call("counterexample", pbt_replay_path, "--format", "json")
+        assert_equal 1, pbt_replay_status.exitstatus, pbt_replay_error
+        assert_equal "REFUTED", JSON.parse(pbt_replay_out).fetch("status")
+
+        history_input = { "history" => [
+          { "op" => "increment", "invoke" => 0, "complete" => 3, "result" => 1 },
+          { "op" => "increment", "invoke" => 1, "complete" => 2, "result" => 1 },
+          { "op" => "read", "invoke" => 4, "complete" => 5, "result" => 1 }
+        ] }
+        history_path = write_json(directory, "history.json", history_input)
+        history_out, history_error, history_status = invoke.call("model-check", history_path,
+          "--property", "linearizability", "--format", "json")
+        assert_equal 1, history_status.exitstatus, history_error
+        history_report = JSON.parse(history_out)
+        shrink_path = write_json(directory, "history-replay.json", { "input" => history_input, "report" => history_report })
+        shrink_out, shrink_error, shrink_status = invoke.call("counterexample", shrink_path,
+          "--property", "linearizability", "--format", "json")
+        assert_equal 1, shrink_status.exitstatus, shrink_error
+        shrink_report = JSON.parse(shrink_out)
+        assert_equal "REFUTED", shrink_report.fetch("reproduced_status")
+        assert_equal 2, shrink_report.dig("shrink", "shrunk_call_count")
+        assert_equal true, shrink_report.dig("shrink", "same_violation_reproduced")
+      end
+    end
+  end
+
+  private
+
+  def write_json(directory, name, value)
+    path = File.join(directory, name)
+    File.write(path, JSON.generate(value))
+    path
   end
 end

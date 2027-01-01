@@ -416,6 +416,7 @@ class AcceptanceSummaryTest < Minitest::Test
   def test_cli_and_core_regressions_are_registered_and_missing_tests_fail_closed
     assert_equal %w[
       test/cli_boundary_test.rb
+      test/cli_backend_test.rb
       test/cli_source_effects_test.rb
       test/cli_integer_effects_test.rb
       test/effect_row_cli_test.rb

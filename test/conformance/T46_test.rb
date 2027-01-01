@@ -171,6 +171,11 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal 'declared_exception', exception_witness[:exit]
     assert_equal 'ArgumentError', exception_witness[:exception]
     assert_equal 'TESTED', exception_witness[:status]
+    exception_guarantees = exception[:guarantee_classifications].find { |item| item[:target] == 'T46Exception.reject' }
+    refute_nil exception_guarantees
+    assert_includes exception_guarantees[:not_requested], 'normal_contract'
+    assert_equal 'SMT_VALID', exception_guarantees[:obligations].find { |item| item[:dimension] == 'exception_contract' }[:status]
+    assert_equal 'UNKNOWN', exception_guarantees[:obligations].find { |item| item[:dimension] == 'effects' }[:status]
 
     no_raise = check(<<~RBV)
       # rubyvow: 1
@@ -185,6 +190,9 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal 'CONDITIONAL', no_raise[:status], no_raise.inspect
     assert_equal %w[T46NoRaise.increment:ensures:1 T46NoRaise.increment:no_raise], no_raise[:obligations].map { |item| item[:id] }.sort
     assert_equal 'CONDITIONAL', no_raise[:obligations].find { |item| item[:id].end_with?(':no_raise') }[:status]
+    no_raise_guarantees = no_raise[:guarantee_classifications].find { |item| item[:target] == 'T46NoRaise.increment' }
+    assert_equal 'CONDITIONAL', no_raise_guarantees[:obligations].find { |item| item[:dimension] == 'no_raise' }[:status]
+    assert_equal 'UNKNOWN', no_raise_guarantees[:obligations].find { |item| item[:dimension] == 'type_safety' }[:status]
 
     violation = check(<<~RBV)
       # rubyvow: 1
@@ -220,6 +228,59 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal 0, exit_witness.dig(:input, 'input')
     assert_equal 0, exit_witness.dig(:outcome, 'result')
     assert_match(/\A[0-9a-f]{64}\z/, feasible.dig(:evidence, :spec_digest))
+  end
+
+  def test_independent_guarantee_classification_does_not_promote_witnesses_or_cross_dimensions
+    checker = RubyVow::Verification::Guarantees.new
+    report = checker.classify(
+      id_prefix: 'T46.classify',
+      requested: { type_safety: true, normal_contract: true, exception_contract: true,
+                   termination: true, effects: true, translation: false },
+      evidence: {
+        normal_contract: [{ id: 'normal:witness', status: 'TESTED' }],
+        exception_contract: [{ id: 'exception:ensures_on', status: 'SMT_VALID' }],
+        termination: [{ id: 'termination', status: 'UNKNOWN' }],
+        effects: [{ id: 'fails:ArgumentError', status: 'TESTED' }]
+      }
+    )
+    by_dimension = report[:obligations].to_h { |item| [item[:dimension], item] }
+
+    assert_equal %w[effects exception_contract normal_contract termination type_safety], by_dimension.keys.sort
+    assert_equal 'UNKNOWN', by_dimension.fetch('type_safety')[:status]
+    assert_equal 'UNKNOWN', by_dimension.fetch('normal_contract')[:status]
+    assert_equal 'SMT_VALID', by_dimension.fetch('exception_contract')[:status]
+    assert_equal 'UNKNOWN', by_dimension.fetch('termination')[:status]
+    assert_equal 'UNKNOWN', by_dimension.fetch('effects')[:status]
+    assert_equal %w[no_raise runtime_safety translation], report[:not_requested].sort
+    refute_includes by_dimension.keys, 'translation'
+  end
+
+  def test_declared_exception_is_not_evidence_for_no_raise
+    checker = RubyVow::Verification::Guarantees.new
+    report = checker.classify(
+      requested: { exception_contract: true, effects: true },
+      evidence: { exception_contract: [{ id: 'fails:ArgumentError', status: 'CONDITIONAL' }] }
+    )
+    by_dimension = report[:obligations].to_h { |item| [item[:dimension], item] }
+    assert_equal 'CONDITIONAL', by_dimension.fetch('exception_contract')[:status]
+    assert_equal 'UNKNOWN', by_dimension.fetch('effects')[:status]
+    assert_equal ['GUARANTEE_EVIDENCE_MISSING'], by_dimension.fetch('effects')[:reason_codes]
+  end
+
+  def test_malformed_or_unbound_claims_cannot_be_dropped_or_counted_as_proofs
+    checker = RubyVow::Verification::Guarantees.new
+    report = checker.classify(
+      requested: { normal_contract: true, exception_contract: true, unknown_dimension: true },
+      evidence: {
+        normal_contract: [{ id: 'valid', status: 'PROVED' }, 'PROVED'],
+        exception_contract: ['PROVED']
+      }
+    )
+    by_dimension = report[:obligations].to_h { |item| [item[:dimension], item] }
+    assert_equal 'UNKNOWN', by_dimension.fetch('normal_contract')[:status]
+    assert_equal ['GUARANTEE_EVIDENCE_MALFORMED'], by_dimension.fetch('normal_contract')[:reason_codes]
+    assert_equal 'UNKNOWN', by_dimension.fetch('exception_contract')[:status]
+    assert_equal ['unknown_dimension'], report[:unsupported_requests]
   end
 
   private

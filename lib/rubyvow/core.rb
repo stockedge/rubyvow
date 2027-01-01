@@ -103,7 +103,7 @@ module RubyVow
     end
     def environment_digest
       lean_command = ENV['RUBYVOW_LEAN'] || File.join(ENV.fetch('USERPROFILE', ''), '.elan', 'toolchains', 'leanprover--lean4---v4.37.1', 'bin', 'lean.exe')
-      lean_command = 'lean' unless File.file?(lean_command)
+      lean_command = 'lean' unless ENV.key?('RUBYVOW_LEAN') || File.file?(lean_command)
       configured = {
         'RUBYVOW_Z3' => ENV.fetch('RUBYVOW_Z3', 'z3'),
         'RUBYVOW_LEAN' => lean_command,
@@ -143,7 +143,9 @@ module RubyVow
     end
 
     def check(path, source_path: nil, replay_candidate: false, candidate_root: nil,
-              transaction_model: nil, transaction_input: nil)
+              transaction_model: nil, transaction_input: nil, backend: nil)
+      backend = backend&.to_sym
+      raise ArgumentError, "unknown verification backend: #{backend}" unless backend.nil? || %i[lean smt].include?(backend)
       candidate_root = File.realpath(candidate_root) if candidate_root
       source = File.binread(path)
       if candidate_root
@@ -195,14 +197,17 @@ module RubyVow
       errors.concat(override_errors.map do |item|
         error(item[:code], item[:message], item[:line], item[:column]).merge(file: override_error_file)
       end)
-      state_result = if state_class_source
+      state_result = if state_class_source && backend != :smt
                        Verification::StateChecker.new.check(source)
                      end
       if state_result
         obligations.concat(state_result[:obligations] || [])
         errors.concat((state_result[:errors] || []).map { |e| e.merge(file: File.expand_path(path)) })
       end
-      loop_result = loop_source ? Verification::LoopChecker.new.check(source) : nil
+      loop_result = loop_source && backend != :smt ? Verification::LoopChecker.new.check(source) : nil
+      if backend == :smt && (state_class_source || loop_source)
+        errors << error('BACKEND_UNSUPPORTED_TARGET', 'The SMT backend does not cover state-class invariants or total-loop obligations', nil, nil)
+      end
       if loop_result
         (loop_result[:obligations] || []).each do |obligation|
           obligation[:source_digest] = digest
@@ -211,7 +216,7 @@ module RubyVow
         obligations.concat(loop_result[:obligations] || [])
         errors.concat((loop_result[:errors] || []).map { |e| e.merge(file: File.expand_path(path)) })
       end
-      finite_collection_checks = source_fetch_domain_checks(input.methods, source, path, digest)
+      finite_collection_checks = source_fetch_domain_checks(input.methods, source, path, digest, backend: backend)
       yield_contract_present = input.methods.any? do |method|
         (method[:mode] == 'verified' || method[:mode] == 'total') &&
           Array(method[:clauses]).any? { |clause| clause[:kind] == 'yields' }
@@ -237,7 +242,7 @@ module RubyVow
         next if loop_source
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         result = Verification::Checker.new(method, digest, path, transaction_model: transaction_model,
-                                           transaction_input: transaction_input, source: checker_source).run
+                                           transaction_input: transaction_input, source: checker_source, backend: backend).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
@@ -255,6 +260,10 @@ module RubyVow
             source_ownership_checks << ownership_check.transform_keys(&:to_sym).merge(target: method[:target])
           end
           next unless method[:mode] == 'verified' || method[:mode] == 'total'
+          if backend == :smt
+            translation_checks << { target: method[:target], status: 'NOT_RUN', reason_codes: ['BACKEND_NOT_RUN'] }
+            next
+          end
           translated = Verification::KCorrespondence.new.check_frontend(source, target: method[:target], path: path)
           if translated[:obligations].empty?
             outside_k = Array(translated[:reason_codes]).include?('K_UNSUPPORTED') ||
@@ -275,6 +284,36 @@ module RubyVow
         end
       end
       translation_certificates = translation_certificates_for(translation_checks, digest)
+      guarantee_classifications = input.methods.filter_map do |method|
+        next unless %w[verified total].include?(method[:mode])
+        target = method[:target].to_s
+        clauses = Array(method[:clauses])
+        exception_only = clauses.any? { |clause| clause[:kind] == 'fails' } &&
+          clauses.none? { |clause| clause[:kind] == 'ensures' }
+        target_obligations = obligations.select { |obligation| obligation[:id].to_s.start_with?("#{target}:") }
+        requested = {
+          type_safety: true,
+          runtime_safety: true,
+          normal_contract: !exception_only,
+          exception_contract: clauses.any? { |clause| %w[fails ensures_on].include?(clause[:kind]) },
+          termination: method[:mode] == 'total',
+          effects: clauses.any? { |clause| %w[pure reads writes needs fails nondeterministic].include?(clause[:kind]) },
+          no_raise: clauses.any? { |clause| clause[:kind] == 'no_raise' },
+          translation: File.extname(path) == '.rbv'
+        }
+        evidence = {
+          normal_contract: target_obligations.select { |obligation| obligation[:id].to_s.match?(/:ensures:\d+\z/) },
+          exception_contract: target_obligations.select { |obligation| obligation[:id].to_s.include?(':ensures_on:') },
+          termination: target_obligations.select { |obligation| obligation[:id].to_s.end_with?(':termination') },
+          no_raise: target_obligations.select { |obligation| obligation[:id].to_s.end_with?(':no_raise') }
+        }
+        translation = translation_checks.find { |item| item[:target] == target }
+        evidence[:translation] = [{ id: "#{target}:translation", status: translation[:status] }] if translation
+        classification = Verification::Guarantees.new.classify(requested: requested, evidence: evidence,
+                                                                 id_prefix: "#{target}:guarantee")
+        { target: target, obligations: classification[:obligations], not_requested: classification[:not_requested],
+          unsupported_requests: classification[:unsupported_requests] }
+      end
       if !state_result && !loop_result && input.methods.none? { |m| %w[verified total].include?(m[:mode]) }
         errors << error('NO_VERIFIED_TARGET', 'No verified or total method was found', nil, nil)
       end
@@ -316,7 +355,8 @@ module RubyVow
         'goals' => obligations.map { |o| { 'id' => o[:id], 'claim' => o[:claim] } }.sort_by { |o| o['id'].to_s }
       }
       report = {
-        schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}\0#{transaction_identity}")[0, 24],
+        schema: 3, run_id: Digest::SHA256.hexdigest("#{path}\0#{digest}\0#{identity}\0#{transaction_identity}\0#{backend}")[0, 24],
+        verification_backend: backend&.to_s,
         target: (state_class_source ? [] : input.methods.map { |m| m[:target] }) + (state_result&.dig(:target) || []) + (loop_result ? ['sum'] : []), policy_digest: digest,
         enum_declarations: (input.enums || {}).transform_values { |declaration| { variants: declaration.variants, digest: declaration.digest } },
         input_manifest: source_parts.map { |name, bytes| { path: name, digest: Digest::SHA256.hexdigest(bytes) } } + transaction_manifest,
@@ -324,6 +364,7 @@ module RubyVow
         goal_digest: Digest::SHA256.hexdigest(JSON.generate(goal_material)),
         proof_ref: obligations.map { |o| { obligation_id: o[:id], artifact_digest: o[:artifact_digest] } },
         obligations: obligations, status: status, errors: errors,
+        guarantee_classifications: guarantee_classifications,
         finite_collection_checks: finite_collection_checks,
         translation_checks: translation_checks,
         source_ownership_checks: source_ownership_checks,
@@ -340,7 +381,7 @@ module RubyVow
           source_ownership_checks.filter_map { |check| "RV17_OWNERSHIP_#{check[:status]}" if check[:status] != 'PROVED' }).uniq,
         environment_digest: environment_digest,
         checker_digest: checker_digest,
-        tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable', 'Lean kernel', 'CRuby parser correspondence'] +
+        tcb: ['Prism parser', 'RubyVow source lowering', 'Z3 executable'] + (backend == :smt ? [] : ['Lean kernel']) + ['CRuby parser correspondence'] +
           (input.records.nil? || input.records.empty? ? [] : ['CRuby Data.define ordered immutable record semantics']),
         replay_result: 'not_applicable'
       }
@@ -365,7 +406,7 @@ module RubyVow
     # RV14 fetch-domain evidence is deliberately kept beside, not inside, the
     # method-contract obligations. A local key-membership proof cannot prove
     # the method's return value, effects, exceptions, or surrounding control flow.
-    def source_fetch_domain_checks(methods, source, path, source_digest)
+    def source_fetch_domain_checks(methods, source, path, source_digest, backend: nil)
       return [] unless File.extname(path) == '.rbv'
       dialect = Frontend::Source.version_marker(source)&.dig(:version)
       return [] unless dialect && Frontend::Source::DIALECT_LEVEL.fetch(dialect, -1) >= Frontend::Source::DIALECT_LEVEL.fetch('1.1')
@@ -386,6 +427,13 @@ module RubyVow
         fetch_nodes.map do |node|
           expression_source = node.location.slice
           expression = Analysis::FiniteCollections::Expression.new(expression_source)
+          if backend == :smt
+            next({ target: method[:target], status: 'UNKNOWN', scope: 'source-derived literal Map key-domain membership',
+              complete: false, whole_contract_proved: false, promotion_eligible: false,
+              reason_codes: ['BACKEND_NOT_RUN'], source_digest: source_digest,
+              method_body_digest: Digest::SHA256.hexdigest(body.b), expression_digest: Digest::SHA256.hexdigest(expression_source.b),
+              location: { line: method[:body_line].to_i + node.location.start_line - 1, column: node.location.start_column } })
+          end
           evidence = expression.fetch_domain_report(lean_checker: checker)
           replay = expression.replay_fetch_domain_report(expression_source, evidence, lean_checker: checker)
           {

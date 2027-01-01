@@ -6,6 +6,48 @@ module RubyVow
     # caller precondition. This is a consistency gate only: a replay witness is
     # TESTED and never proves the external implementation or its guarantee.
     class Guarantees
+      DIMENSIONS = %w[type_safety runtime_safety normal_contract exception_contract termination effects no_raise translation].freeze
+
+      # Report requested guarantees independently. Evidence is deliberately
+      # passed in from the checker; this method never invents evidence or
+      # upgrades bounded witnesses to proofs. Unrequested dimensions are kept
+      # separate from the obligation list, as required by RV34.
+      def classify(requested:, evidence: {}, id_prefix: 'guarantee')
+        requested = requested.transform_keys(&:to_s)
+        evidence = evidence.transform_keys(&:to_s)
+        obligations = []
+        not_requested = []
+        DIMENSIONS.each do |dimension|
+          flag = requested.fetch(dimension, false)
+          unless flag == true
+            if flag != false
+              obligations << { id: "#{id_prefix}:#{dimension}", dimension: dimension,
+                claim: "#{dimension.tr('_', ' ')} guarantee", status: 'UNKNOWN', evidence_ids: [],
+                evidence_statuses: [], reason_codes: ['GUARANTEE_REQUEST_FLAG_MALFORMED'] }
+              next
+            end
+            not_requested << dimension
+            next
+          end
+
+          raw_items = Array(evidence[dimension]).compact
+          malformed = raw_items.any? do |item|
+            !item.is_a?(Hash) || !(item[:id] || item['id']) || !(item[:status] || item['status'])
+          end
+          items = malformed ? [] : raw_items
+          statuses = items.map { |item| item[:status] || item['status'] }
+          obligations << {
+            id: "#{id_prefix}:#{dimension}", dimension: dimension,
+            claim: "#{dimension.tr('_', ' ')} guarantee", status: malformed ? 'UNKNOWN' : classify_status(statuses),
+            evidence_ids: items.filter_map { |item| item[:id] || item['id'] if item.is_a?(Hash) },
+            evidence_statuses: statuses,
+            reason_codes: malformed ? ['GUARANTEE_EVIDENCE_MALFORMED'] : statuses.empty? ? ['GUARANTEE_EVIDENCE_MISSING'] : []
+          }
+        end
+        unsupported_requests = requested.keys - DIMENSIONS
+        { obligations: obligations, not_requested: not_requested, unsupported_requests: unsupported_requests }
+      end
+
       def external_exit_feasibility(preconditions:, exits:, variables:, id: 'external:exit_feasibility')
         return unknown(id, 'EXTERNAL_CONTRACT_NO_EXIT', 'External contract has no declared exits') if exits.empty?
         pre = conjunction(preconditions)
@@ -37,6 +79,19 @@ module RubyVow
       end
 
       private
+
+      def classify_status(statuses)
+        return 'UNKNOWN' if statuses.empty?
+        normalized = statuses.map { |status| status.to_s.upcase }
+        return 'REFUTED' if normalized.include?('REFUTED')
+        return 'ERROR' if normalized.include?('ERROR')
+        return 'UNKNOWN' if normalized.any? { |status| %w[UNKNOWN TESTED UNSUPPORTED].include?(status) }
+        return 'PROVED' if normalized.all? { |status| status == 'PROVED' }
+        return 'SMT_VALID' if normalized.all? { |status| status == 'SMT_VALID' }
+        return 'CONDITIONAL' if normalized.all? { |status| %w[CONDITIONAL SMT_VALID].include?(status) }
+
+        'UNKNOWN'
+      end
 
       def conjunction(conditions)
         IR::Expression.new(conditions.empty? ? 'true' : conditions.map { |condition| "(#{condition})" }.join(' && '))

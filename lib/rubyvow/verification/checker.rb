@@ -5,14 +5,26 @@ require_relative '../analysis/yield_counts'
 module RubyVow
   module Verification
     class Checker
-      def initialize(method, source_digest, path, transaction_model: nil, transaction_input: nil, source: nil)
+      def initialize(method, source_digest, path, transaction_model: nil, transaction_input: nil, source: nil, backend: nil)
         @method, @source_digest, @path = method, source_digest, path
         @transaction_model, @transaction_input = transaction_model, transaction_input
         @source = source
+        @backend = backend&.to_sym
       end
 
       def run
-        termination_obligations = @method[:mode] == 'total' ? Termination.new(@method, @source_digest).run : []
+        termination_obligations = if @method[:mode] == 'total' && @backend != :smt
+                                    Termination.new(@method, @source_digest).run
+                                  elsif @method[:mode] == 'total'
+                                    [{ id: "#{@method[:target]}:termination", claim: 'method terminates for every admitted input',
+                                       status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none',
+                                       assurance: 'unknown', basis: nil, axioms: [], assumptions: [],
+                                       trusted_components: [], dependency_ids: [], source_digest: @source_digest,
+                                       spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil,
+                                       reason_codes: ['BACKEND_NOT_RUN'] }]
+                                  else
+                                    []
+                                  end
         @termination_obligations = termination_obligations
         @transaction_obligations = TransactionContract.new(@method, @source_digest).run(
           database_model: @transaction_model, input: @transaction_input
@@ -114,28 +126,31 @@ module RubyVow
           candidate = find_counterexample(params, pre, post)
           [checked, candidate]
         end
-        lean_src = checked_posts.all? { |checked, candidate| checked[:status] == :unsat && candidate.nil? } ? lean_source(params, pre, posts, witness) : nil
-        lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: 'Lean skipped: SMT did not establish all obligations' }
+        all_smt_valid = checked_posts.all? { |checked, candidate| checked[:status] == :unsat && candidate.nil? }
+        lean_src = all_smt_valid && @backend != :smt ? lean_source(params, pre, posts, witness) : nil
+        lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: (@backend == :smt ? 'Lean was not requested' : 'Lean skipped: SMT did not establish all obligations') }
         obligations = posts.each_with_index.map do |post, ix|
           checked, candidate = checked_posts[ix]
           status = if candidate && checked[:status] == :unsat
                      'UNKNOWN'
                    elsif candidate
                      'REFUTED'
-                   elsif checked[:status] == :unsat && lean[:valid]
+                   elsif checked[:status] == :unsat && @backend == :smt
                      'SMT_VALID'
+                   elsif checked[:status] == :unsat && lean[:valid]
+                     @backend == :lean ? 'PROVED' : 'SMT_VALID'
                    else
                      'UNKNOWN'
                    end
           {
             id: "#{@method[:target]}:ensures:#{ix + 1}", claim: "requires -> #{post_claims[ix]}",
-            status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : checked[:status] == :unsat ? 'lean' : 'z3',
-            assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
-            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'],
+            status: status, scope: 'ir', requested_scope: 'ir', backend: @backend == :smt ? 'smt' : status == 'PROVED' || status == 'SMT_VALID' ? (@backend == :lean ? 'lean' : 'smt') : checked[:status] == :unsat ? 'lean' : 'z3',
+            assurance: status == 'PROVED' ? 'kernel_checked' : status == 'SMT_VALID' ? (@backend == :smt ? 'solver_validated' : 'solver_validated_with_lean_model_proof') : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+            basis: %w[PROVED SMT_VALID].include?(status) ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR'] + (@backend == :smt ? [] : ['Lean kernel']) + ['Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
             artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
-            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'SOLVER_OR_PROOF_UNKNOWN'] : []
+            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
           }
         end
         no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
@@ -207,28 +222,30 @@ module RubyVow
         obligations = posts.each_with_index.map do |post, index|
           checked = z3.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})\n(assert (not #{post.smt}))")
           candidate = find_exception_counterexample(params, pre, post)
-          lean_source = if checked[:status] == :unsat && candidate.nil?
+          lean_source = if @backend != :smt && checked[:status] == :unsat && candidate.nil?
                           lean_source(params, pre, posts, witness)
                         end
-          lean = lean_source ? Lean.new.check(lean_source) : { valid: false, output: 'Lean skipped because exception postcondition was not SMT-valid' }
+          lean = lean_source ? Lean.new.check(lean_source) : { valid: false, output: (@backend == :smt ? 'Lean was not requested' : 'Lean skipped because exception postcondition was not SMT-valid') }
           status = if candidate && checked[:status] == :unsat
                      'UNKNOWN'
                    elsif candidate
                      'REFUTED'
-                   elsif checked[:status] == :unsat && lean[:valid]
+                   elsif checked[:status] == :unsat && @backend == :smt
                      'SMT_VALID'
+                   elsif checked[:status] == :unsat && lean[:valid]
+                     @backend == :lean ? 'PROVED' : 'SMT_VALID'
                    else
                      'UNKNOWN'
                    end
           { id: "#{@method[:target]}:ensures_on:#{exception}:#{index + 1}", claim: "on #{exception}: #{clauses[index][:text]}",
-            status: status, scope: 'ir', requested_scope: 'ir', backend: status == 'SMT_VALID' ? 'smt' : 'z3',
-            assurance: status == 'SMT_VALID' ? 'solver_validated_with_lean_model_proof' : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
-            basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil, axioms: Lean::APPROVED_AXIOM_TYPES.keys, assumptions: [],
-            trusted_components: ['Prism', 'RubyVow integer IR', 'Lean kernel', 'Z3', 'CRuby'], dependency_ids: [],
+            status: status, scope: 'ir', requested_scope: 'ir', backend: @backend == :smt ? 'smt' : status == 'PROVED' || status == 'SMT_VALID' ? (@backend == :lean ? 'lean' : 'smt') : 'z3',
+            assurance: status == 'PROVED' ? 'kernel_checked' : status == 'SMT_VALID' ? (@backend == :smt ? 'solver_validated' : 'solver_validated_with_lean_model_proof') : status == 'REFUTED' ? 'independently_replayed_counterexample' : 'unknown',
+            basis: %w[PROVED SMT_VALID].include?(status) ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [],
+            trusted_components: ['Prism', 'RubyVow integer IR'] + (@backend == :smt ? [] : ['Lean kernel']) + ['Z3', 'CRuby'], dependency_ids: [],
             source_digest: @source_digest, spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
             artifact_digest: lean_source && Digest::SHA256.hexdigest(lean_source),
             evidence: { lean_source: lean_source, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
-            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : 'EXCEPTION_POST_UNKNOWN'] : [] }
+            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : unresolved_reason(lean_source, lean, 'EXCEPTION_POST_UNKNOWN')] : [] }
         end
         obligations
       rescue IR::ParseError => e
@@ -343,6 +360,12 @@ module RubyVow
 
       def unknown_result(code, message)
         with_yield_obligation({ obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] })
+      end
+
+      def unresolved_reason(proof_source, proof_result, fallback)
+        return fallback unless @backend == :lean && proof_source && !proof_result[:valid]
+        return 'LEAN_BACKEND_UNAVAILABLE' if proof_result[:failure_kind] == 'unavailable' || proof_result[:output].to_s.match?(/Lean unavailable/i)
+        'LEAN_PROOF_REJECTED'
       end
 
       def error_result(code, message)

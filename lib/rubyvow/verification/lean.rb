@@ -26,7 +26,7 @@ module RubyVow
           file.write(audit)
           file.flush
           exe = ENV['RUBYVOW_LEAN'] || File.join(ENV.fetch('USERPROFILE', ''), '.elan', 'toolchains', 'leanprover--lean4---v4.37.1', 'bin', 'lean.exe')
-          exe = 'lean' unless File.file?(exe)
+          exe = 'lean' unless ENV.key?('RUBYVOW_LEAN') || File.file?(exe)
           result = ProcessRunner.run([exe, file.path], timeout_seconds: timeout_seconds)
           output = [result[:out], result[:err], (result[:timeout] ? 'Lean timed out' : nil)].compact.reject(&:empty?).join("\n")
           audits = declarations.map do |name|
@@ -50,7 +50,7 @@ module RubyVow
           { valid: !!valid, output: output, failure_kind: failure_kind, used_axioms: used_axioms, approved_axiom_types: APPROVED_AXIOM_TYPES }
         end
       rescue Errno::ENOENT, Timeout::Error => e
-        { valid: false, output: "Lean unavailable: #{e.message}" }
+        { valid: false, output: "Lean unavailable: #{e.message}", failure_kind: 'unavailable' }
       end
 
       private
