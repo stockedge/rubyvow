@@ -31,13 +31,21 @@ class MutationCorpusSoundnessTest < Minitest::Test
   def test_f01_withdraw_addition_mutant_fires_and_matches_cruby_witness
     path = File.join(FIXTURES, "withdraw.rbv")
     report = RubyVow::Core.check(path)
-    actual = Class.new { def withdraw(balance, amount) = balance + amount }.new.withdraw(100, 30)
+    source = File.read(path)
+    implementation = source.lines.map(&:strip).find { |line| line.match?(/\Abalance [+-] amount\z/) }
+    refute_nil implementation, "withdraw mutant body was not reached in the fixture"
+    runtime = Object.new
+    runtime.define_singleton_method(:withdraw) { |balance, amount| eval(implementation, binding) }
+    actual = runtime.withdraw(100, 30)
     expected = 100 - 30
     assert_equal 130, actual
     assert_equal 70, expected
     assert_equal "REFUTED", report[:status], report.inspect
     item = report.fetch(:obligations).find { |obligation| obligation[:status] == "REFUTED" }
     assert item, "checker produced no concrete refutation"
+    counterexample = item.fetch(:counterexample)
+    assert_equal counterexample.fetch("result"), runtime.withdraw(counterexample.fetch("balance"), counterexample.fetch("amount"))
+    refute_equal counterexample.fetch("result"), counterexample.fetch("balance") - counterexample.fetch("amount")
     record("F01", observed: report[:status], rejected: item[:reason_codes],
       reason_codes: Array(item[:reason_codes]), statuses: [report[:status]],
       details: { "cruby_actual_100_30" => actual, "contract_expected_100_30" => expected,
@@ -97,6 +105,10 @@ class MutationCorpusSoundnessTest < Minitest::Test
   def test_f04_contract_and_theorem_substitution_is_rejected
     path = File.join(FIXTURES, "identity.rbv")
     base = string_keys(RubyVow::Core.check(path))
+    independently_checked_positive = RubyVow::EvidenceChecker.verify(path, base)
+    assert independently_checked_positive.fetch(:valid), independently_checked_positive.inspect
+    original_id = base.fetch("obligations").first.fetch("id")
+    assert_includes independently_checked_positive.fetch(:checked_keys), original_id
     changed_claim = Marshal.load(Marshal.dump(base))
     changed_claim.fetch("obligations").first["claim"] = "result == 0"
     claim_result = RubyVow::EvidenceChecker.verify(path, changed_claim)
@@ -110,7 +122,7 @@ class MutationCorpusSoundnessTest < Minitest::Test
     obligation = forged.fetch("obligations").first
     theorem_source = "import Std\ntheorem rubyvow_post_1 (n : Int) : True := by trivial\n"
     obligation["status"] = "PROVED"
-    obligation["evidence"] = { "lean_source" => theorem_source }
+    obligation.fetch("evidence")["lean_source"] = theorem_source
     obligation["artifact_digest"] = Digest::SHA256.hexdigest(theorem_source)
     theorem_sources = [theorem_source,
       "import Std\ntheorem rubyvow_post_1 (n : Int) : ∃ k : Int, k = n := ⟨n, rfl⟩\n"]
@@ -119,14 +131,17 @@ class MutationCorpusSoundnessTest < Minitest::Test
       item = item_report.fetch("obligations").first
       item.fetch("evidence")["lean_source"] = source
       item["artifact_digest"] = Digest::SHA256.hexdigest(source)
+      item_report["proof_ref"] = item_report.fetch("obligations").map do |proof_item|
+        { "obligation_id" => proof_item.fetch("id"), "artifact_digest" => proof_item.fetch("artifact_digest") }
+      end
       result = RubyVow::EvidenceChecker.verify(path, item_report)
-      assert result.fetch(:errors).any? { |error| error.start_with?("PROOF_CLAIM_MISMATCH:") }
+      assert_includes result.fetch(:errors), "PROOF_KERNEL_REPLAY_FAILED:#{item.fetch('id')}"
       result.fetch(:errors)
     end
     f04_codes = [claim_result.fetch(:errors), ignored_claim_result.fetch(:errors), theorem_errors].flatten.map { |item| item.split(":", 2).first }.uniq
     record("F04", observed: [claim_result.fetch(:errors), ignored_claim_result.fetch(:errors), theorem_errors],
       reason_codes: f04_codes,
-      rejected: %w[CLAIM_MISMATCH PROOF_CLAIM_MISMATCH],
+      rejected: %w[CLAIM_MISMATCH PROOF_KERNEL_REPLAY_FAILED],
       details: { "changed_contract_claim" => "result == 0", "replacement_theorem" => "rubyvow_post_1 : True" })
   end
 
@@ -196,6 +211,8 @@ class MutationCorpusSoundnessTest < Minitest::Test
     report = with_stub(RubyVow::Verification::Z3, :new, -> { false_solver }) { RubyVow::Core.check(path) }
     assert_equal "UNKNOWN", report[:status]
     assert_includes report.fetch(:reason_codes), "SMT_DOMAIN_CONTRADICTS_WITNESS"
+    false_unsat_exit = RubyVow::CLI.adjudicate(string_keys(report))
+    assert_equal 4, false_unsat_exit
 
     success = Open3.capture3(RbConfig.ruby, "-e", "exit 0").last
     empty = { out: "", err: "", status: success, timeout: false }
@@ -210,9 +227,11 @@ class MutationCorpusSoundnessTest < Minitest::Test
     record("F07", observed: [report[:status], report.fetch(:reason_codes), malformed_result, timed_out],
       reason_codes: report.fetch(:reason_codes), statuses: [report.fetch(:status), malformed_result.fetch(:status).to_s.upcase, timed_out.fetch(:status).to_s.upcase],
       controls: { "empty_output_unknown" => malformed_result.fetch(:status) == :unknown,
-        "timeout_unknown" => timed_out.fetch(:status) == :unknown },
+        "timeout_unknown" => timed_out.fetch(:status) == :unknown,
+        "false_unsat_exit4" => false_unsat_exit == 4 },
       rejected: "false UNSAT conflicts with concrete witness; malformed and timeout remain UNKNOWN",
-      details: { "false_unsat_report_status" => report[:status], "false_unsat_reason_codes" => report.fetch(:reason_codes), "empty_stdout" => malformed_result.fetch(:status).to_s,
+      details: { "false_unsat_report_status" => report[:status], "false_unsat_exit" => false_unsat_exit,
+        "false_unsat_reason_codes" => report.fetch(:reason_codes), "empty_stdout" => malformed_result.fetch(:status).to_s,
         "timeout" => timed_out.fetch(:status).to_s })
   end
 
@@ -488,19 +507,84 @@ class MutationCorpusSoundnessTest < Minitest::Test
     positive = RubyVow::Core.check(File.join(FIXTURES, "identity.rbv"))
     withdrawal_control = RubyVow::Core.check(File.join(FIXTURES, "withdraw_correct.rbv"))
     tenant_control = RubyVow::Core.check(File.join(ROOT, "test/fixtures/t12_rails_policy/specs/document_policy.rbv"))
+    absolute_control = check_source(<<~RBV)
+      # rubyvow: 1
+      class SoundnessAbsolute
+        verified def self.absolute(n: Integer) -> Integer
+          pure
+          ensures result >= 0
+          ensures result == (n < 0 ? -n : n)
+          n < 0 ? -n : n
+        end
+      end
+    RBV
+    short_circuit_control = check_source(<<~RBV)
+      # rubyvow: 1
+      class SoundnessShortCircuit
+        verified def self.both(gate: Bool, flag: Bool) -> Bool
+          pure
+          ensures result == (gate && flag)
+          gate && flag
+        end
+      end
+    RBV
+    exception_control = check_source(<<~RBV)
+      # rubyvow: 1
+      class SoundnessException
+        verified def self.fail_if_called(n: Integer) -> Integer
+          requires n >= 0
+          fails ArgumentError
+          ensures_on ArgumentError, n >= 0
+          raise ArgumentError
+        end
+      end
+    RBV
+    nil_control = check_source(<<~RBV)
+      # rubyvow: 1
+      class SoundnessNilGuard
+        verified def self.identity(value: Integer?) -> Integer
+          requires value != nil
+          ensures result == value
+          value
+        end
+      end
+    RBV
+    huge = 2**100
+    bigint_control = check_source(<<~RBV)
+      # rubyvow: 1
+      class SoundnessBigInteger
+        verified def self.add_huge(n: Integer) -> Integer
+          pure
+          ensures result == n + #{huge}
+          n + #{huge}
+        end
+      end
+    RBV
     negative = RubyVow::Core.check(File.join(FIXTURES, "withdraw.rbv"))
     assert_includes %w[SMT_VALID PROVED], positive[:status]
     assert_includes %w[SMT_VALID PROVED], withdrawal_control[:status]
     assert_includes %w[SMT_VALID PROVED], tenant_control[:status]
+    { absolute_control: absolute_control, short_circuit_control: short_circuit_control,
+      exception_control: exception_control, nil_control: nil_control, bigint_control: bigint_control }.each do |name, report|
+      assert_includes %w[SMT_VALID PROVED], report[:status], "#{name} was not accepted: #{report.inspect}"
+    end
     assert_equal "REFUTED", negative[:status]
     refute_empty positive.fetch(:obligations)
     assert negative.fetch(:obligations).any? { |item| item[:status] == "REFUTED" }
-    record("F12", observed: { "identity" => positive[:status], "withdraw_control" => withdrawal_control[:status],
-      "tenant_control" => tenant_control[:status], "withdraw_mutant" => negative[:status] },
-      statuses: [positive[:status], withdrawal_control[:status], tenant_control[:status], negative[:status]],
+    positive_reports = { "identity" => positive, "withdraw_control" => withdrawal_control,
+      "tenant_control" => tenant_control, "absolute_control" => absolute_control,
+      "short_circuit_control" => short_circuit_control, "exception_control" => exception_control,
+      "nil_control" => nil_control, "bigint_control" => bigint_control }
+    record("F12", observed: positive_reports.transform_values { |report| report[:status] }.merge("withdraw_mutant" => negative[:status]),
+      statuses: positive_reports.values.map { |report| report[:status] } + [negative[:status]],
       controls: { "identity_accepted" => %w[SMT_VALID PROVED].include?(positive[:status]),
         "withdraw_control_accepted" => %w[SMT_VALID PROVED].include?(withdrawal_control[:status]),
-        "tenant_control_accepted" => %w[SMT_VALID PROVED].include?(tenant_control[:status]) },
+        "tenant_control_accepted" => %w[SMT_VALID PROVED].include?(tenant_control[:status]),
+        "absolute_control_accepted" => %w[SMT_VALID PROVED].include?(absolute_control[:status]),
+        "short_circuit_control_accepted" => %w[SMT_VALID PROVED].include?(short_circuit_control[:status]),
+        "exception_control_accepted" => %w[SMT_VALID PROVED].include?(exception_control[:status]),
+        "nil_control_accepted" => %w[SMT_VALID PROVED].include?(nil_control[:status]),
+        "bigint_control_accepted" => %w[SMT_VALID PROVED].include?(bigint_control[:status]) },
       rejected: "positive accepted by bounded checker status; negative has concrete REFUTED obligation",
       details: { "protected_replay_claimed" => false, "positive_statuses" => [positive[:status], withdrawal_control[:status], tenant_control[:status]],
         "negative_status" => negative[:status] })
@@ -630,6 +714,10 @@ class MutationCorpusSoundnessTest < Minitest::Test
       File.write(path, source)
       yield path
     end
+  end
+
+  def check_source(source)
+    with_source(source) { |path| RubyVow::Core.check(path) }
   end
 
   def record(id, observed:, rejected:, reason_codes: [], statuses: [], controls: {}, details: {})

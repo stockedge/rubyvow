@@ -95,8 +95,9 @@ class RubyVowCliBackendTest < Minitest::Test
     assert(result.fetch("obligations").all? { |item|
       item.fetch("status") == "PROVED" && item.fetch("backend") == "lean" && item.fetch("assurance") == "kernel_checked"
     })
-    assert_equal false, result.fetch("independent_checker")
+    assert_equal true, result.fetch("independent_checker")
     assert_equal false, result.fetch("complete")
+    assert_equal "UNKNOWN", result.fetch("replay_result")
   end
 
   def test_explicit_missing_lean_does_not_fall_back_to_smt

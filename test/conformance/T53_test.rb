@@ -7,6 +7,8 @@ require "stringio"
 require "fileutils"
 require_relative "../../lib/rubyvow/acceptance"
 require_relative "../../lib/rubyvow/cli"
+require_relative "../../lib/rubyvow/consumers"
+require_relative "../../lib/rubyvow/evidence"
 
 class T53AtomicAcceptancePublicationTest < Minitest::Test
   def test_atomic_write_replaces_complete_output
@@ -17,6 +19,59 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
       assert_equal "new complete report\n", File.read(path)
       refute File.exist?(path + ".lock")
       assert_empty Dir.glob(File.join(dir, ".final.json.tmp-*"))
+    end
+  end
+
+  def test_schema3_consumer_rejects_source_mutated_during_isolated_replay
+    Dir.mktmpdir("rubyvow-t53-input-race") do |dir|
+      source = File.join(dir, "policy.rbv")
+      File.write(source, "# rubyvow: 1\nverified def run(value: Integer) -> Integer\nrequires true\nensures result == value\nvalue\nend\n")
+      report = schema3_unknown_report(source)
+      singleton = RubyVow::EvidenceChecker.singleton_class
+      original = singleton.instance_method(:verify_isolated)
+      singleton.define_method(:verify_isolated) do |_path, _report, **_options|
+        File.write(source, File.binread(source) + "# concurrent mutation\n")
+        { valid: true, decision: "UNKNOWN", errors: [], expected_targets: [], expected_obligations: [], checked_keys: [] }
+      end
+      result = RubyVow::Consumers.verify_source_report(source, report)
+      refute result.fetch("valid")
+      assert_equal "REJECTED", result.dig("report", "replay_result")
+      assert_includes result.fetch("errors"), "SCHEMA3_INPUT_CHANGED_DURING_REPLAY"
+    ensure
+      singleton.define_method(:verify_isolated, original) if singleton && original
+    end
+  end
+
+  def test_schema3_identity_rejects_same_count_proof_reference_swap
+    Dir.mktmpdir("rubyvow-t53-proof-refs") do |dir|
+      source = File.join(dir, "policy.rbv")
+      File.write(source, "# rubyvow: 1\n")
+      report = schema3_unknown_report(source)
+      report["obligations"] << { "id" => "T53Policy#run:ensures:2", "status" => "UNKNOWN", "artifact_digest" => "b" * 64 }
+      report["expected_keys"] << "T53Policy#run:ensures:2"
+      report["proof_ref"] << { "obligation_id" => "T53Policy#run:ensures:2", "artifact_digest" => "b" * 64 }
+      report["proof_ref"][0] = { "obligation_id" => "T53Policy#run:ensures:2", "artifact_digest" => "b" * 64 }
+      errors = RubyVow::Consumers.schema3_identity_errors(report)
+      assert_includes errors, "SCHEMA3_PROOF_REFS_MISMATCH"
+    end
+  end
+
+  def test_evidence_replay_rechecks_every_snapshotted_byte_before_success
+    Dir.mktmpdir("rubyvow-t53-replay-race") do |dir|
+      input = File.join(dir, "evidence.json")
+      source = File.join(dir, "policy.rbv")
+      report = File.join(dir, "checker.json")
+      File.write(input, "original evidence")
+      File.write(source, "original source")
+      File.write(report, "original report")
+      input_digest = Digest::SHA256.file(input).hexdigest
+      snapshots = [source, report].to_h { |path| [path, Digest::SHA256.file(path).hexdigest] }
+      assert RubyVow::Evidence.validate_replay_snapshots!(input, input_digest, snapshots)
+      File.write(report, "concurrent report replacement")
+      error = assert_raises(RuntimeError) do
+        RubyVow::Evidence.validate_replay_snapshots!(input, input_digest, snapshots)
+      end
+      assert_match(/changed during replay/, error.message)
     end
   end
 
@@ -237,6 +292,20 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
   end
 
   private
+
+  def schema3_unknown_report(source)
+    id = "T53Policy#run:ensures:1"
+    digest = Digest::SHA256.file(source).hexdigest
+    {
+      "schema" => 3, "run_id" => "a" * 24, "status" => "UNKNOWN", "target" => ["T53Policy#run"],
+      "policy_digest" => digest, "input_manifest" => [{ "path" => File.expand_path(source), "digest" => digest }],
+      "expected_keys" => [id], "checked_keys" => [], "goal_digest" => "c" * 64,
+      "environment_digest" => RubyVow::Core.environment_digest, "checker_digest" => RubyVow::Core.checker_digest,
+      "proof_ref" => [{ "obligation_id" => id, "artifact_digest" => nil }], "replay_result" => "not_applicable",
+      "tcb" => ["T53 test checker"], "reason_codes" => [], "complete" => false, "independent_checker" => false,
+      "obligations" => [{ "id" => id, "status" => "UNKNOWN", "artifact_digest" => nil }]
+    }
+  end
 
   def valid_closure
     { status: "VALID", valid: true, digest: "a" * 64, generated_artifacts: [] }

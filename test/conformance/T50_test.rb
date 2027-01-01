@@ -31,7 +31,9 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     @expected = expected[:obligations]
     @base = {
       "schema" => 3, "target" => ["T50Account.withdraw"], "policy_digest" => expected[:digest],
+      "goal_digest" => goal_digest(@expected),
       "expected_keys" => @expected.map { |item| item["id"] }, "checked_keys" => [],
+      "proof_ref" => @expected.map { |item| { "obligation_id" => item["id"], "artifact_digest" => nil } },
       "obligations" => @expected.map do |item|
         { "id" => item["id"], "claim" => "requires -> #{item['claim']}", "status" => "UNKNOWN",
           "source_digest" => expected[:digest], "scope" => "ir", "requested_scope" => "ir",
@@ -112,7 +114,9 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
 
       report = {
         "schema" => 3, "target" => ["Admin::Policy.allow"], "policy_digest" => expected.fetch(:digest),
+        "goal_digest" => goal_digest(expected.fetch(:obligations)),
         "expected_keys" => expected.fetch(:obligations).map { |item| item.fetch("id") }, "checked_keys" => [],
+        "proof_ref" => expected.fetch(:obligations).map { |item| { "obligation_id" => item.fetch("id"), "artifact_digest" => nil } },
         "obligations" => expected.fetch(:obligations).map do |item|
           { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}", "status" => "UNKNOWN",
             "source_digest" => expected.fetch(:digest), "scope" => "ir", "requested_scope" => "ir",
@@ -209,6 +213,7 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       obligation["evidence"]["lean_source"] = proof
       obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
     end
+    refresh_proof_refs!(forged_precondition)
     rejected = RubyVow::EvidenceChecker.verify(@path, forged_precondition)
     refute rejected[:valid]
     assert rejected[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
@@ -220,6 +225,7 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     proof = obligation.fetch("evidence").fetch("lean_source").sub("Int.sub", "Int.add")
     obligation["evidence"]["lean_source"] = proof
     obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    refresh_proof_refs!(report)
     rejected_body = RubyVow::EvidenceChecker.verify(@path, report)
     refute rejected_body[:valid]
     assert rejected_body[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
@@ -231,6 +237,7 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     refute_equal obligation.fetch("evidence").fetch("lean_source"), proof
     obligation["evidence"]["lean_source"] = proof
     obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    refresh_proof_refs!(report)
     rejected_type = RubyVow::EvidenceChecker.verify(@path, report)
     refute rejected_type[:valid]
     assert rejected_type[:errors].any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
@@ -254,6 +261,23 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       assert_includes check.fetch("expected_type"), "_root_.Bool.true"
       assert check.fetch("witness_valid")
     end
+  end
+
+  def test_three_preconditions_accept_right_associated_source_derived_type
+    report = proof_report
+    expected = RubyVow::EvidenceChecker.expected_from_source(@path)
+    model = expected.fetch(:proof_models).fetch("T50Account.withdraw")
+    right_type = RubyVow::EvidenceChecker.independent_proof_check_source("", model, 1,
+      expected.fetch(:source), witness: { "balance" => 2, "amount" => 1 },
+      precondition_association: :right).fetch("expected_type")
+    proof = "import Std\nset_option autoImplicit false\n" \
+      "theorem rubyvow_post_1 : #{right_type} := by\n  intro balance amount hpre\n  rfl\n"
+    obligation = report.fetch("obligations").first
+    obligation.fetch("evidence")["lean_source"] = proof
+    obligation["artifact_digest"] = Digest::SHA256.hexdigest(proof)
+    refresh_proof_refs!(report)
+    result = RubyVow::EvidenceChecker.verify(@path, report)
+    assert result.fetch(:valid), result.fetch(:errors).inspect
   end
 
   def test_real_core_artifact_rejects_forged_precondition_after_digest_refresh
@@ -313,7 +337,24 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
       obligation["axioms"] = checked.fetch(:used_axioms)
       obligation["evidence"] = { "lean_source" => proof, "witness" => { "balance" => 2, "amount" => 1 } }
     end
+    refresh_proof_refs!(report)
     report["checked_keys"] = report.fetch("expected_keys").dup
     report
+  end
+
+  def goal_digest(obligations)
+    material = {
+      "targets" => obligations.map do |item|
+        item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
+      end.uniq.sort,
+      "goals" => obligations.map { |item| { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}" } }.sort_by { |item| item.fetch("id") }
+    }
+    Digest::SHA256.hexdigest(JSON.generate(material))
+  end
+
+  def refresh_proof_refs!(report)
+    report["proof_ref"] = report.fetch("obligations").map do |item|
+      { "obligation_id" => item.fetch("id"), "artifact_digest" => item["artifact_digest"] }
+    end
   end
 end

@@ -30,6 +30,9 @@ module RubyVow
 
       report_state = report_state(doc)
       return report_state if report_state
+      dependency_policy = validate_transitive_axiom_permissions(doc['obligations'], lock)
+      return dependency_policy if dependency_policy
+      permissions_digest = dependency_axiom_permissions_digest(doc['obligations'], lock)
       return unknown('TRUSTED_CHECKER_APPROVAL_MISSING', 'verified build requires a checker digest supplied by protected build configuration') unless trusted_checker_digest.to_s.match?(DIGEST)
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'report checker digest differs from protected build approval') unless doc['checker_digest'] == trusted_checker_digest
 
@@ -37,7 +40,8 @@ module RubyVow
         checker_digest: trusted_checker_digest, approval_file: trusted_checker_approval_file,
         approval_sha256: trusted_checker_approval_sha256,
         public_key_file: trusted_checker_approval_public_key_file,
-        public_key_sha256: trusted_checker_approval_public_key_sha256)
+        public_key_sha256: trusted_checker_approval_public_key_sha256,
+        dependency_axiom_permissions_digest: permissions_digest)
       return approval if approval.is_a?(Hash) && approval[:status] != 'VALID'
 
       translation = validate_translation(doc, lock)
@@ -72,6 +76,8 @@ module RubyVow
       return graph if graph[:status] == 'REJECTED'
       axiom_error = validate_axiom_policy(obligations, lock)
       return axiom_error if axiom_error
+      dependency_axiom_error = validate_transitive_axiom_permissions(obligations, lock)
+      return dependency_axiom_error if dependency_axiom_error
       { status: 'VALID', valid: true, dependency_closure: graph[:closure],
         errors: [], promotion_eligible: true,
         generated_artifacts: normalized_generated_artifacts(doc),
@@ -81,6 +87,8 @@ module RubyVow
           run_id: doc['run_id'], target: doc['target'], goals: ids.sort,
           checker_digest: doc['checker_digest'], environment_digest: doc['environment_digest'],
           source_manifest: doc['input_manifest'], closure: graph[:closure],
+          allowed_axiom_types: lock['allowed_axiom_types'],
+          dependency_axiom_permissions: lock['dependency_axiom_permissions'],
           checker_approval_digest: approval.dig(:approval, :approval_file_sha256),
           checker_manifest_digest: approval.dig(:approval, :checker_manifest_digest)
         })) }
@@ -132,6 +140,8 @@ module RubyVow
 
       graph = dependency_graph(doc.fetch('obligations'))
       return graph if graph[:status] == 'REJECTED'
+      dependency_axiom_error = validate_transitive_axiom_permissions(doc.fetch('obligations'), lock)
+      return dependency_axiom_error if dependency_axiom_error
       axiom_error = validate_candidate_axiom_audit(doc.fetch('obligations'), lock)
       return axiom_error if axiom_error
       evidence_error = replay_evidence(doc.fetch('obligations'), lock)
@@ -158,11 +168,14 @@ module RubyVow
     end
 
     def dependency_graph(obligations)
+      return rejected('DEPENDENCY_ID_INVALID', 'obligations must be an array of objects') unless
+        obligations.is_a?(Array) && obligations.all? { |item| item.is_a?(Hash) }
       by_id = obligations.to_h { |item| [item['id'], item] }
-      return rejected('DEPENDENCY_ID_INVALID', 'each obligation needs a unique nonempty id') if by_id.key?(nil) || by_id.keys.any?(&:empty?) || by_id.length != obligations.length
+      return rejected('DEPENDENCY_ID_INVALID', 'each obligation needs a unique nonempty id') unless
+        by_id.keys.all? { |id| id.is_a?(String) && !id.empty? } && by_id.length == obligations.length
       obligations.each do |item|
         refs = item.fetch('dependency_ids', [])
-        return rejected('DEPENDENCY_ID_INVALID', "#{item['id']} dependency_ids must be an array") unless refs.is_a?(Array)
+        return rejected('DEPENDENCY_ID_INVALID', "#{item['id']} dependency_ids must be unique nonempty strings") unless string_set?(refs)
         missing = refs.reject { |ref| by_id.key?(ref) }
         return rejected('DEPENDENCY_MISSING', "#{item['id']} references missing dependencies: #{missing.join(', ')}") unless missing.empty?
       end
@@ -185,6 +198,66 @@ module RubyVow
         return rejected('DEPENDENCY_CYCLE', "dependency cycle reaches #{id}") unless visit.call(id)
       end
       { status: 'VALID', closure: ordered.uniq }
+    end
+
+    # Every consumer must independently permit every axiom used anywhere in
+    # its transitive proof dependency closure. A dependency's own approval is
+    # not inherited by its callers.
+    def validate_transitive_axiom_permissions(obligations, manifest)
+      permissions = manifest['dependency_axiom_permissions']
+      by_id = obligations.to_h { |item| [item['id'], item] }
+      needed = obligations.select { |item| !Array(item['dependency_ids']).empty? }.map { |item| item['id'] }
+      return nil if needed.empty? && permissions.nil?
+      return unknown('DEPENDENCY_AXIOM_POLICY_MISSING', 'manifest omits per-consumer transitive axiom permissions') if
+        !needed.empty? && permissions.nil?
+      return rejected('DEPENDENCY_AXIOM_POLICY_INVALID', 'dependency_axiom_permissions must map consumer ids to typed axiom allowlists') unless
+        permissions.is_a?(Hash) && permissions.all? do |consumer, allowed|
+          by_id.key?(consumer) && allowed.is_a?(Hash) && allowed.all? do |name, type|
+            name.is_a?(String) && !name.empty? && type.is_a?(String) && !type.empty?
+          end
+        end
+      extra = permissions.keys - needed
+      return rejected('DEPENDENCY_AXIOM_POLICY_INVALID', "permissions name consumers without dependencies: #{extra.join(', ')}") unless extra.empty?
+
+      graph = dependency_graph(obligations)
+      return graph if graph[:status] == 'REJECTED'
+      needed.each do |consumer_id|
+        unless permissions.key?(consumer_id)
+          return unknown('DEPENDENCY_AXIOM_POLICY_MISSING', "#{consumer_id} does not declare its own transitive dependency axiom permissions")
+        end
+        permitted = permissions.fetch(consumer_id)
+        pending = Array(by_id.fetch(consumer_id)['dependency_ids']).dup
+        ancestors = []
+        until pending.empty?
+          dependency_id = pending.shift
+          next if ancestors.include?(dependency_id)
+          ancestors << dependency_id
+          pending.concat(Array(by_id.fetch(dependency_id)['dependency_ids']))
+        end
+        ancestors.each do |dependency_id|
+          dependency = by_id.fetch(dependency_id)
+          used = dependency['axioms']
+          types = dependency.dig('evidence', 'approved_axiom_types')
+          return unknown('DEPENDENCY_AXIOM_AUDIT_MISSING', "#{dependency_id} has no complete axiom name/type audit") unless
+            used.is_a?(Array) && types.is_a?(Hash)
+          used.each do |name|
+            return rejected('DEPENDENCY_AXIOM_UNAPPROVED', "#{consumer_id} does not independently permit #{name} from #{dependency_id}") unless
+              permitted.key?(name)
+            return rejected('DEPENDENCY_AXIOM_TYPE_MISMATCH', "#{consumer_id} permits a different type for #{name} from #{dependency_id}") unless
+              permitted[name] == types[name]
+          end
+        end
+      end
+      nil
+    end
+
+    def dependency_axiom_permissions_digest(obligations, manifest)
+      return nil unless obligations.any? { |item| !Array(item['dependency_ids']).empty? }
+      permissions = manifest['dependency_axiom_permissions']
+      allowed = manifest['allowed_axiom_types']
+      return nil unless permissions.is_a?(Hash) && allowed.is_a?(Hash)
+      material = { 'allowed_axiom_types' => allowed, 'dependency_axiom_permissions' => permissions }
+      Digest::SHA256.hexdigest(canonical_json(material))
     end
 
     # Return the affected proof ids when one or more dependencies change.
@@ -532,7 +605,14 @@ module RubyVow
       ids = obligations.map { |item| item['id'] }
       return rejected('OBLIGATION_ID_INVALID', 'every obligation id must be a nonempty string and unique') unless string_set?(ids) && !ids.empty?
       return rejected('OBLIGATION_COVERAGE_MISMATCH', 'expected_keys must exactly cover the obligation ids') unless doc['expected_keys'].sort == ids.sort
-      return rejected('OBLIGATION_COVERAGE_MISMATCH', 'checked_keys must exactly cover the obligation ids') unless doc['checked_keys'].sort == ids.sort
+      return rejected('OBLIGATION_COVERAGE_MISMATCH', 'checked_keys must be a subset of the obligation ids') unless
+        (doc['checked_keys'] - ids).empty?
+      checked_by_status = obligations.reject { |item| item['status'] == 'UNKNOWN' }.map { |item| item['id'] }
+      return rejected('OBLIGATION_COVERAGE_MISMATCH', 'checked_keys must exactly identify obligations with non-UNKNOWN results') unless
+        doc['checked_keys'].sort == checked_by_status.sort
+      if doc['status'] == 'PROVED' || doc.key?('full_k_proof')
+        return rejected('OBLIGATION_COVERAGE_MISMATCH', 'a proved report must mark every obligation checked') unless doc['checked_keys'].sort == ids.sort
+      end
       obligations.each do |item|
         required_metadata = %w[scope requested_scope basis axioms dependency_ids trusted_components backend assurance source_digest spec_digest]
         return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} lacks schema-3 proof metadata") unless required_metadata.all? { |key| item.key?(key) }
@@ -546,6 +626,8 @@ module RubyVow
         return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} dependencies and assumptions must be string arrays") unless string_set?(item['dependency_ids']) && string_set?(item['assumptions'])
         return rejected('OBLIGATION_FIELDS_INVALID', "#{item['id']} evidence must be an object") unless item['evidence'].is_a?(Hash)
         return rejected('PROOF_ARTIFACT_MISSING', "#{item['id']} has no valid proof artifact digest") unless item['artifact_digest'].is_a?(String) && item['artifact_digest'].match?(DIGEST)
+        return stale('OBLIGATION_EVIDENCE_STALE', "#{item['id']} source digest differs from the report input manifest") unless
+          item['source_digest'] == report_source_digest(doc['input_manifest'])
       end
       refs = doc['proof_ref']
       expected_refs = obligations.map { |item| { 'obligation_id' => item['id'], 'artifact_digest' => item['artifact_digest'] } }.sort_by { |item| item['obligation_id'] }
@@ -586,7 +668,8 @@ module RubyVow
       nil
     end
 
-    def external_checker_approval(report:, repository_root:, checker_digest:, approval_file:, approval_sha256:, public_key_file:, public_key_sha256:)
+    def external_checker_approval(report:, repository_root:, checker_digest:, approval_file:, approval_sha256:, public_key_file:, public_key_sha256:,
+                                  dependency_axiom_permissions_digest: nil)
       return unknown('TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', 'protected approval file, file digest, signing key, and key digest are required') unless
         approval_file.is_a?(String) && !approval_file.empty? && approval_sha256.to_s.match?(DIGEST) &&
         public_key_file.is_a?(String) && !public_key_file.empty? && public_key_sha256.to_s.match?(DIGEST)
@@ -603,7 +686,14 @@ module RubyVow
       approval = JSON.parse(File.read(real_file), allow_duplicate_key: false)
       return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval document must be an object') unless approval.is_a?(Hash)
       approval = stringify(approval)
+      dependency_policy_required = Array(report['obligations']).any? do |item|
+        item.is_a?(Hash) && !Array(item['dependency_ids']).empty?
+      end
+      if dependency_policy_required && !dependency_axiom_permissions_digest.to_s.match?(DIGEST)
+        return unknown('DEPENDENCY_AXIOM_POLICY_BINDING_MISSING', 'protected release approval must bind the exact per-consumer dependency axiom policy')
+      end
       required = %w[schema status approval_id issuer issued_at scope checker_digest checker_manifest_digest environment_digest targets policy_digest goal_digest expected_keys source_manifest signature]
+      required << 'dependency_axiom_permissions_digest' if dependency_policy_required
       missing = required.reject { |key| approval.key?(key) }
       return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', "approval fields missing: #{missing.join(', ')}") unless missing.empty?
       return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval schema, status, and scope must authorize release_source') unless approval['schema'] == 1 && approval['status'] == 'APPROVED' && approval['scope'] == 'release_source'
@@ -616,6 +706,8 @@ module RubyVow
         approval['targets'].is_a?(Array) && approval['targets'].sort == report['target'].sort &&
         approval['policy_digest'] == report['policy_digest'] && approval['goal_digest'] == report['goal_digest'] &&
         string_set?(approval['expected_keys']) && approval['expected_keys'].sort == report['expected_keys'].sort
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval dependency axiom policy differs from the normalized build manifest') if
+        dependency_policy_required && approval['dependency_axiom_permissions_digest'] != dependency_axiom_permissions_digest
 
       checker_manifest_digest = checker_manifest_digest_for(root)
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval does not bind the current checker manifest') unless approval['checker_manifest_digest'] == checker_manifest_digest
@@ -636,7 +728,8 @@ module RubyVow
         scope: approval['scope'], checker_digest: checker_digest,
         environment_digest: approval['environment_digest'],
         checker_manifest_digest: checker_manifest_digest, approval_file_sha256: actual_file_digest,
-        approval_key_sha256: actual_key_digest
+        approval_key_sha256: actual_key_digest,
+        dependency_axiom_permissions_digest: dependency_policy_required ? dependency_axiom_permissions_digest : nil
       } }
     rescue Errno::ENOENT, JSON::ParserError, ArgumentError, OpenSSL::PKey::PKeyError => error
       rejected('TRUSTED_CHECKER_APPROVAL_INVALID', error.message)
@@ -828,6 +921,13 @@ module RubyVow
       Digest::SHA256.hexdigest(JSON.generate(goal_material))
     end
 
+    def report_source_digest(input_manifest)
+      return nil unless manifest_records?(input_manifest)
+      return input_manifest.first['digest'] if input_manifest.length == 1
+      material = input_manifest.map { |item| "#{item['path']}\0#{item['digest']}" }.join("\n")
+      Digest::SHA256.hexdigest(material)
+    end
+
     def stringify(value)
       case value
       when Hash then value.to_h { |key, item| [key.to_s, stringify(item)] }
@@ -843,6 +943,11 @@ module RubyVow
 
     def unknown(code, message)
       { status: 'UNKNOWN', valid: false, promotion_eligible: false,
+        dependency_closure: [], errors: [{ code: code, message: message }] }
+    end
+
+    def stale(code, message)
+      { status: 'STALE', valid: false, promotion_eligible: false,
         dependency_closure: [], errors: [{ code: code, message: message }] }
     end
   end

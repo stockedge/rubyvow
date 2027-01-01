@@ -204,7 +204,8 @@ class T54FaultControlsTest < Minitest::Test
       end
       failed_replay = RubyVow::EvidenceChecker.verify_isolated(source, corrupted_report)
       refute failed_replay.fetch(:valid)
-      assert_includes failed_replay.fetch(:errors), "PROOF_CLAIM_MISMATCH:#{corrupted_obligation.fetch('id')}"
+      kernel_replay_error = "PROOF_KERNEL_REPLAY_FAILED:#{corrupted_obligation.fetch('id')}"
+      assert_includes failed_replay.fetch(:errors), kernel_replay_error
       invalidated = { "run_id" => report.fetch(:run_id), "stale_keys" => affected.sort,
         "cause" => "checker rejected a substituted theorem after artifact digest recomputation" }
       assert_equal keys.sort, invalidated.fetch("stale_keys")
@@ -242,7 +243,7 @@ class T54FaultControlsTest < Minitest::Test
         plan: plan, old_witnesses: [corrupted_report],
         replay_old: lambda do |witness|
           old_replay = RubyVow::EvidenceChecker.verify_isolated(source, witness)
-          !old_replay.fetch(:valid) && old_replay.fetch(:errors).include?("PROOF_CLAIM_MISMATCH:#{corrupted_obligation.fetch('id')}")
+          !old_replay.fetch(:valid) && old_replay.fetch(:errors).include?(kernel_replay_error)
         end,
         replay_new: ->(_item) { candidate.fetch(:status) == "CANDIDATE_REPLAYED" && candidate.fetch(:valid) == true })
       assert_equal "RECOVERY_REPLAYED", restoration.fetch(:status), restoration.inspect

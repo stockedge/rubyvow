@@ -5,6 +5,7 @@ require "tmpdir"
 require "digest"
 require_relative "../../lib/rubyvow/verification/lean"
 require_relative "../../lib/rubyvow/evidence_checker"
+require_relative "../../lib/rubyvow/core"
 
 class T19LeanEvidenceTest < Minitest::Test
   def setup
@@ -31,10 +32,14 @@ class T19LeanEvidenceTest < Minitest::Test
   end
 
   def test_valid_proof_of_another_proposition_cannot_satisfy_source_claim
-    report, path = source_report("theorem rubyvow_post_1 : True := by trivial\n")
+    report, path = source_report(nil)
+    obligation = report.fetch("obligations").fetch(0)
+    wrong_theorem = "import Std\ntheorem rubyvow_post_1 (x : Int) (hpre : True) : True := by trivial\n"
+    obligation.fetch("evidence")["lean_source"] = wrong_theorem
+    obligation["artifact_digest"] = Digest::SHA256.hexdigest(wrong_theorem)
     result = RubyVow::EvidenceChecker.verify(path, report)
     refute result[:valid]
-    assert_includes result[:errors], "PROOF_CLAIM_MISMATCH:Policy.value:ensures:1"
+    assert_includes result[:errors], "PROOF_KERNEL_REPLAY_FAILED:Policy.value:ensures:1"
   ensure
     File.delete(path) if path && File.file?(path)
   end
@@ -44,7 +49,7 @@ class T19LeanEvidenceTest < Minitest::Test
     missing = RubyVow::EvidenceChecker.verify(path, report)
     assert_includes missing[:errors], "PROOF_ARTIFACT_MISSING_OR_TAMPERED:Policy.value:ensures:1"
     source = "import Std\ntheorem rubyvow_post_1 : (7 = 7) := by\n  sorry\n"
-    report["obligations"][0]["evidence"] = { "lean_source" => source }
+    report["obligations"][0].fetch("evidence")["lean_source"] = source
     report["obligations"][0]["artifact_digest"] = Digest::SHA256.hexdigest(source)
     sorry = RubyVow::EvidenceChecker.verify(path, report)
     refute sorry[:valid]
@@ -76,7 +81,8 @@ class T19LeanEvidenceTest < Minitest::Test
       end
     RUBY
     source = RubyVow::EvidenceChecker.expected_from_source(path)
-    evidence = proof && { "lean_source" => proof }
+    evidence = { "witness" => { "x" => 0 } }
+    evidence["lean_source"] = proof if proof
     obligation = { "id" => "Policy.value:ensures:1", "claim" => "requires -> result == 7", "status" => "PROVED",
       "scope" => "ir", "backend" => "lean", "assurance" => "kernel_checked", "basis" => "relative_to_tcb",
       "source_digest" => source[:digest], "spec_digest" => "spec", "artifact_digest" => proof && Digest::SHA256.hexdigest(proof), "evidence" => evidence }

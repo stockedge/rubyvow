@@ -32,6 +32,8 @@ module RubyVow
       raise "--input is required" unless input && File.file?(input)
       doc = JSON.parse(File.read(input), object_class: UniqueJsonObject, allow_duplicate_key: false)
       raise "evidence must be a JSON object" unless doc.is_a?(Hash)
+      replay_input_digest = Digest::SHA256.file(input).hexdigest
+      replay_artifact_snapshots = {}
 
       # Validate the full inventory before launching any test process. A malformed
       # report must never cause replay to execute a suite (including this suite).
@@ -151,13 +153,20 @@ module RubyVow
         report_path = File.expand_path(entry["report_path"], File.dirname(File.expand_path(input)))
         raise "source file missing" unless File.file?(source_path)
         raise "checker report missing" unless File.file?(report_path)
-        raise "source digest mismatch" unless Digest::SHA256.file(source_path).hexdigest == entry["source_digest"]
-        raise "checker report digest mismatch" unless Digest::SHA256.file(report_path).hexdigest == entry["report_digest"]
-        checker_report = stringify(JSON.parse(File.read(report_path), object_class: UniqueJsonObject, allow_duplicate_key: false))
+        source_bytes = File.binread(source_path)
+        report_bytes = File.binread(report_path)
+        raise "source digest mismatch" unless Digest::SHA256.hexdigest(source_bytes) == entry["source_digest"]
+        raise "checker report digest mismatch" unless Digest::SHA256.hexdigest(report_bytes) == entry["report_digest"]
+        replay_artifact_snapshots[source_path] = Digest::SHA256.hexdigest(source_bytes)
+        replay_artifact_snapshots[report_path] = Digest::SHA256.hexdigest(report_bytes)
+        checker_report = stringify(JSON.parse(report_bytes, object_class: UniqueJsonObject, allow_duplicate_key: false))
         validate_v41_report!(checker_report, source_path)
         independent = RubyVow::Consumers.verify_source_report(source_path, checker_report)
         raise "independent source coverage rejected: #{Array(independent['errors']).join(', ')}" unless independent["valid"]
-        replayed = stringify(RubyVow::Core.check(source_path))
+        candidate = stringify(RubyVow::Core.check(source_path))
+        fresh = RubyVow::Consumers.verify_source_report(source_path, candidate)
+        raise "fresh isolated checker rejected source" unless fresh["valid"]
+        replayed = fresh.fetch("report")
         raise "fresh checker run is not independently PROVED" unless replayed["status"] == "PROVED" && replayed["independent_checker"] == true && replayed["complete"] == true
         critical = %w[target policy_digest expected_keys checked_keys status independent_checker complete
           checker_digest environment_digest input_manifest goal_digest proof_ref replay_result tcb reason_codes]
@@ -171,6 +180,7 @@ module RubyVow
         end
         raise "saved obligation evidence differs from fresh checker result" unless summary.call(checker_report) == summary.call(replayed)
       end
+      validate_replay_snapshots!(input, replay_input_digest, replay_artifact_snapshots)
       puts(JSON.generate({ schema: 1, status: "REPLAY_VALID", input_digest: Digest::SHA256.file(input).hexdigest,
         run_id: doc["run_id"], clean: clean, replayed_suites: replayed_suites }))
       0
@@ -250,21 +260,40 @@ module RubyVow
     end
 
     def self.validate_v41_report!(report, source_path)
-      fields = %w[run_id policy_digest input_manifest expected_keys checked_keys goal_digest environment_digest checker_digest proof_ref replay_result tcb reason_codes]
+      fields = %w[run_id target status complete independent_checker policy_digest input_manifest expected_keys checked_keys goal_digest environment_digest checker_digest proof_ref replay_result tcb reason_codes obligations]
       missing = fields.reject { |field| report.key?(field) }
       raise "V41 checker report fields missing: #{missing.join(', ')}" unless missing.empty?
-      raise "V41 checker run_id is invalid" unless report["run_id"].is_a?(String) && !report["run_id"].empty?
+      raise "V41 checker run_id is invalid" unless report["run_id"].to_s.match?(/\A[0-9a-f]{24}\z/)
+      raise "V41 checker report status is invalid" unless report["status"] == "PROVED" && report["complete"] == true && report["independent_checker"] == true
       raise "V41 goal digest is invalid" unless report["goal_digest"].to_s.match?(/\A[0-9a-f]{64}\z/)
       expected = RubyVow::EvidenceChecker.expected_from_source(source_path)
-      goal_material = { "targets" => expected[:obligations].map { |item| item["target"] }.uniq.sort,
-        "goals" => expected[:obligations].map { |item| { "id" => item["id"], "claim" => item["claim"] } }.sort_by { |item| item["id"] } }
+      goal_material = { "targets" => expected[:obligations].map do |item|
+          item["id"].sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
+        end.uniq.sort,
+        "goals" => expected[:obligations].map { |item| { "id" => item["id"], "claim" => "requires -> #{item['claim']}" } }.sort_by { |item| item["id"] } }
       expected_goal_digest = Digest::SHA256.hexdigest(JSON.generate(goal_material))
       raise "V41 goal digest mismatch" unless report["goal_digest"] == expected_goal_digest
       raise "V41 replay result is not PROVED" unless report["replay_result"] == "PROVED"
-      raise "V41 TCB is missing" unless report["tcb"].is_a?(Array) && !report["tcb"].empty?
-      raise "V41 reason codes are malformed" unless report["reason_codes"].is_a?(Array)
+      raise "V41 TCB is malformed" unless report["tcb"].is_a?(Array) && !report["tcb"].empty? && report["tcb"].all? { |item| item.is_a?(String) && !item.empty? } && report["tcb"].uniq.length == report["tcb"].length
+      raise "V41 reason codes are malformed" unless report["reason_codes"].is_a?(Array) && report["reason_codes"].all? { |item| item.is_a?(String) && !item.empty? } && report["reason_codes"].uniq.length == report["reason_codes"].length
+      raise "V41 checker/environment/policy digest mismatch" unless ["checker_digest", "environment_digest", "policy_digest"].all? { |key| report[key].to_s.match?(/\A[0-9a-f]{64}\z/) }
+      raise "V41 checker digest is stale" unless report["checker_digest"] == RubyVow::Core.checker_digest
+      raise "V41 environment digest is stale" unless report["environment_digest"] == RubyVow::Core.environment_digest
+      raise "V41 policy digest is stale" unless report["policy_digest"] == expected[:digest]
+      manifest = report["input_manifest"]
+      raise "V41 input manifest is malformed" unless RubyVow::Consumers.valid_input_manifest?(manifest)
+      repository_root = File.expand_path("../..", __dir__)
+      main_inputs = manifest.select do |item|
+        File.expand_path(item["path"], repository_root) == File.expand_path(source_path) && item["digest"] == expected[:digest]
+      end
+      raise "V41 input manifest does not identify source" unless main_inputs.length == 1
+      manifest.each do |item|
+        absolute = File.expand_path(item["path"], repository_root)
+        raise "V41 input manifest digest mismatch" unless File.file?(absolute) && Digest::SHA256.file(absolute).hexdigest == item["digest"]
+      end
       keys = report["expected_keys"]
       raise "V41 expected/checked key coverage mismatch" unless keys.is_a?(Array) && keys.uniq.length == keys.length && report["checked_keys"] == keys
+      raise "V41 source obligation inventory mismatch" unless keys == expected[:obligations].map { |item| item["id"] }
       refs = report["proof_ref"]
       unless refs.is_a?(Array) && refs.map { |item| item.is_a?(Hash) ? item["obligation_id"] : nil }.sort == keys.sort
         raise "V41 proof references do not cover expected keys"
@@ -273,8 +302,17 @@ module RubyVow
       raise "V41 obligations are missing" unless obligations.is_a?(Array) && obligations.map { |item| item["id"] }.sort == keys.sort
       obligations.each do |item|
         raise "V41 obligation metadata is incomplete: #{item['id']}" unless %w[reason_codes assumptions trusted_components dependency_ids].all? { |field| item[field].is_a?(Array) }
+        raise "V41 obligation is not independently proved: #{item['id']}" unless item["status"] == "PROVED" && item["backend"] == "lean" && item["assurance"] == "kernel_checked" && item["basis"] == "independent_checker" && item["assumptions"].empty?
         ref = refs.find { |entry| entry["obligation_id"] == item["id"] }
         raise "V41 proof reference digest mismatch: #{item['id']}" unless ref && ref["artifact_digest"] == item["artifact_digest"] && ref["artifact_digest"].to_s.match?(/\A[0-9a-f]{64}\z/)
+      end
+      true
+    end
+
+    def self.validate_replay_snapshots!(input, input_digest, artifacts)
+      raise "evidence input changed during replay" unless File.file?(input) && Digest::SHA256.file(input).hexdigest == input_digest
+      artifacts.each do |path, digest|
+        raise "source or checker report changed during replay" unless File.file?(path) && Digest::SHA256.file(path).hexdigest == digest
       end
       true
     end

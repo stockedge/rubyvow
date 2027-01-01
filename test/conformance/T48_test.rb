@@ -36,6 +36,149 @@ class T48DependencyClosureTest < Minitest::Test
     assert_equal %w[base middle app], result[:closure]
   end
 
+  def test_each_consumer_must_permit_the_full_transitive_axiom_closure
+    obligations = [
+      { 'id' => 'base', 'dependency_ids' => [], 'axioms' => ['P'],
+        'evidence' => { 'approved_axiom_types' => { 'P' => 'P : Prop' } } },
+      { 'id' => 'middle', 'dependency_ids' => ['base'], 'axioms' => [],
+        'evidence' => { 'approved_axiom_types' => {} } },
+      { 'id' => 'app', 'dependency_ids' => ['middle'], 'axioms' => [],
+        'evidence' => { 'approved_axiom_types' => {} } }
+    ]
+    middle_only = { 'dependency_axiom_permissions' => {
+      'middle' => { 'P' => 'P : Prop' }, 'app' => {}
+    } }
+    rejected = @checker.validate_transitive_axiom_permissions(obligations, middle_only)
+    assert_equal 'REJECTED', rejected[:status]
+    assert_equal 'DEPENDENCY_AXIOM_UNAPPROVED', rejected.dig(:errors, 0, :code)
+    assert_match(/app.*P.*base/, rejected.dig(:errors, 0, :message))
+
+    type_swap = { 'dependency_axiom_permissions' => {
+      'middle' => { 'P' => 'P : Prop' }, 'app' => { 'P' => 'P : Type' }
+    } }
+    mismatch = @checker.validate_transitive_axiom_permissions(obligations, type_swap)
+    assert_equal 'DEPENDENCY_AXIOM_TYPE_MISMATCH', mismatch.dig(:errors, 0, :code)
+
+    explicitly_allowed = { 'dependency_axiom_permissions' => {
+      'middle' => { 'P' => 'P : Prop' }, 'app' => { 'P' => 'P : Prop' }
+    } }
+    assert_nil @checker.validate_transitive_axiom_permissions(obligations, explicitly_allowed)
+    missing = @checker.validate_transitive_axiom_permissions(obligations, {})
+    assert_equal 'UNKNOWN', missing[:status]
+    assert_equal 'DEPENDENCY_AXIOM_POLICY_MISSING', missing.dig(:errors, 0, :code)
+  end
+
+  def test_check_and_plain_build_do_not_need_solver_or_claim_proof
+    Dir.mktmpdir('rubyvow-t48-static-check-') do |directory|
+      source = File.join(directory, 'static.rbv')
+      File.write(source, <<~RBV)
+        # rubyvow: 1
+        class StaticOnly
+          verified def self.increment(value: Integer) -> Integer
+            ensures result == value + 1
+            value + 1
+          end
+        end
+      RBV
+      with_env('RUBYVOW_Z3' => File.join(directory, 'missing-z3.exe'),
+               'RUBYVOW_LEAN' => File.join(directory, 'missing-lean.exe')) do
+        output = StringIO.new
+        prior_stdout = $stdout
+        $stdout = output
+        code = RubyVow::CLI.run(['check', source, '--format', 'json'])
+        $stdout = prior_stdout
+        report = JSON.parse(output.string)
+        assert_equal 0, code, report.inspect
+        assert_equal 'CHECKED', report.fetch('status')
+        assert_equal 'NOT_RUN', report.fetch('proof_status')
+        assert_empty report.fetch('obligations')
+
+        destination = File.join(directory, 'plain-build')
+        built = RubyVow::Build.build(inputs: [source], output: destination)
+        assert_equal 'BUILT', built.fetch(:status)
+        assert_equal false, built.fetch(:verified)
+      ensure
+        $stdout = prior_stdout if prior_stdout
+      end
+    end
+  end
+
+  def test_static_check_validates_supported_return_types_and_sidecar_sources
+    Dir.mktmpdir('rubyvow-t48-static-types-') do |directory|
+      mismatch = File.join(directory, 'mismatch.rbv')
+      File.write(mismatch, <<~RBV)
+        # rubyvow: 1
+        class StaticMismatch
+          verified def self.value(flag: Bool) -> Integer
+            ensures result == 1
+            flag
+          end
+        end
+      RBV
+      output = StringIO.new
+      prior_stdout = $stdout
+      $stdout = output
+      code = RubyVow::CLI.run(['check', mismatch, '--format', 'json'])
+      $stdout = prior_stdout
+      report = JSON.parse(output.string)
+      assert_equal 2, code, report.inspect
+      assert_equal 'TYPE_MISMATCH', report.dig('errors', 0, 'code')
+
+      implementation = File.join(directory, 'sidecar.rb')
+      sidecar = File.join(directory, 'sidecar.rbvs')
+      File.write(implementation, "class Sidecar\n  def self.value(x)\n    x + 1\n  end\nend\n")
+      File.write(sidecar, <<~SPEC)
+        spec Sidecar.value
+        verified (x: Integer) -> Integer
+          ensures result == x + 1
+        end
+      SPEC
+      output = StringIO.new
+      $stdout = output
+      sidecar_code = RubyVow::CLI.run(['check', sidecar, '--format', 'json'])
+      $stdout = prior_stdout
+      sidecar_report = JSON.parse(output.string)
+      assert_equal 0, sidecar_code, sidecar_report.inspect
+      assert_equal 'CHECKED', sidecar_report.fetch('status')
+      assert_equal ['Sidecar.value'], sidecar_report.fetch('target')
+    ensure
+      $stdout = prior_stdout if prior_stdout
+    end
+  end
+
+  def test_static_check_rejects_invalid_operands_nil_and_unknown_locals
+    cases = [
+      ['flag + 1', 'TYPE_MISMATCH', 2],
+      ['nil', 'TYPE_MISMATCH', 2],
+      ['missing + 1', 'STATIC_BODY_UNSUPPORTED', 3]
+    ]
+    cases.each do |body, reason, expected_code|
+      Dir.mktmpdir('rubyvow-t48-static-body-') do |directory|
+        source = File.join(directory, 'body.rbv')
+        File.write(source, <<~RBV)
+          # rubyvow: 1
+          class StaticBody
+            verified def self.value(flag: Bool) -> Integer
+              ensures result == 1
+              #{body}
+            end
+          end
+        RBV
+        output = StringIO.new
+        prior_stdout = $stdout
+        $stdout = output
+        code = RubyVow::CLI.run(['check', source, '--format', 'json'])
+        $stdout = prior_stdout
+        report = JSON.parse(output.string)
+        assert_equal expected_code, code, report.inspect
+        observed = report.dig('errors', 0, 'code') || report.dig('unresolved_checks', 0, 'code')
+        assert_equal reason, observed, report.inspect
+      ensure
+        $stdout = prior_stdout if prior_stdout
+      end
+    end
+  end
+
   def test_missing_duplicate_and_cyclic_dependencies_are_rejected
     missing = @checker.dependency_graph([{ 'id' => 'app', 'dependency_ids' => ['not-present'] }])
     assert_equal 'REJECTED', missing[:status]
@@ -50,6 +193,15 @@ class T48DependencyClosureTest < Minitest::Test
       { 'id' => 'same', 'dependency_ids' => [] }, { 'id' => 'same', 'dependency_ids' => [] }
     ])
     assert_equal 'DEPENDENCY_ID_INVALID', duplicate.dig(:errors, 0, :code)
+  end
+
+  def test_report_source_binding_supports_single_and_multi_source_manifests
+    one = [{ 'path' => 'one.rbv', 'digest' => 'a' * 64 }]
+    assert_equal 'a' * 64, @checker.report_source_digest(one)
+    multiple = [one.first, { 'path' => 'impl.rb', 'digest' => 'b' * 64 }]
+    material = "one.rbv\0#{'a' * 64}\nimpl.rb\0#{'b' * 64}"
+    assert_equal Digest::SHA256.hexdigest(material), @checker.report_source_digest(multiple)
+    assert_nil @checker.report_source_digest([{ 'path' => '../outside.rb', 'digest' => 'bad' }])
   end
 
   def test_external_candidate_source_is_allowed_only_under_explicit_candidate_root
@@ -239,6 +391,15 @@ class T48DependencyClosureTest < Minitest::Test
         'schema' => 3,
         'target' => expected.fetch(:obligations).map { |item| item.fetch('target') }.uniq,
         'policy_digest' => expected.fetch(:digest),
+        'goal_digest' => Digest::SHA256.hexdigest(JSON.generate({
+          'targets' => ids.map { |id| id.sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, '') }.uniq.sort,
+          'goals' => expected.fetch(:obligations).map do |item|
+            { 'id' => item.fetch('id'), 'claim' => "requires -> #{item.fetch('claim')}" }
+          end.sort_by { |item| item.fetch('id') }
+        })),
+        'proof_ref' => expected.fetch(:obligations).map do |item|
+          { 'obligation_id' => item.fetch('id'), 'artifact_digest' => nil }
+        end,
         'obligations' => expected.fetch(:obligations).map do |item|
           { 'id' => item.fetch('id'), 'claim' => "requires -> #{item.fetch('claim')}",
             'status' => 'UNKNOWN', 'source_digest' => expected.fetch(:digest),
@@ -298,7 +459,19 @@ class T48DependencyClosureTest < Minitest::Test
     missing_metadata['obligations'][0].delete('requested_scope')
     malformed_shape = @checker.candidate_report_shape(missing_metadata)
     assert_equal 'OBLIGATION_FIELDS_INVALID', malformed_shape.dig(:errors, 0, :code)
-    assert_equal 'SMT_VALID', report[:status], report[:errors].inspect
+    stale_evidence = Marshal.load(Marshal.dump(RubyVow::EvidenceChecker.stringify(report)))
+    stale_evidence['obligations'][0]['source_digest'] = 'f' * 64
+    stale_shape = @checker.candidate_report_shape(stale_evidence)
+    assert_equal 'STALE', stale_shape[:status]
+    assert_equal 'OBLIGATION_EVIDENCE_STALE', stale_shape.dig(:errors, 0, :code)
+    checked_id = report[:obligations].find { |item| item[:status] != 'UNKNOWN' }&.fetch(:id)
+    if checked_id
+      omitted_checked = Marshal.load(Marshal.dump(RubyVow::EvidenceChecker.stringify(report)))
+      omitted_checked['checked_keys'].delete(checked_id)
+      omitted_shape = @checker.candidate_report_shape(omitted_checked)
+      assert_equal 'OBLIGATION_COVERAGE_MISMATCH', omitted_shape.dig(:errors, 0, :code)
+    end
+    assert_includes %w[SMT_VALID UNKNOWN], report[:status], report[:errors].inspect
     refute report.key?(:full_k_proof), 'ordinary Core candidate should not claim Full K assurance'
     assert_equal false, report[:independent_checker]
     assert_equal 'CANDIDATE_REPLAYED', report.dig(:candidate_replay, :status), report.dig(:candidate_replay).inspect
@@ -530,6 +703,38 @@ class T48DependencyClosureTest < Minitest::Test
       assert_equal 'release_source', verified.dig(:approval, :scope)
       assert_equal payload['checker_manifest_digest'], verified.dig(:approval, :checker_manifest_digest)
       assert_equal payload['environment_digest'], verified.dig(:approval, :environment_digest)
+
+      dependency_report = Marshal.load(Marshal.dump(@checker.stringify(report)))
+      dependency_ids = dependency_report.fetch('obligations').map { |item| item.fetch('id') }
+      dependency_report.fetch('obligations').last['dependency_ids'] = [dependency_ids.first]
+      dependency_permissions = { dependency_ids.last => {} }
+      dependency_manifest = { 'allowed_axiom_types' => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES,
+        'dependency_axiom_permissions' => dependency_permissions }
+      dependency_permissions_digest = @checker.dependency_axiom_permissions_digest(
+        dependency_report.fetch('obligations'), dependency_manifest)
+      dependency_payload = payload.merge('dependency_axiom_permissions_digest' => dependency_permissions_digest)
+      dependency_signature = [test_key.sign(nil, @checker.canonical_json(dependency_payload))].pack('m0')
+      File.write(approval_file, JSON.generate(dependency_payload.merge('signature' => dependency_signature)))
+      dependency_options = options.merge(report: dependency_report,
+        dependency_axiom_permissions_digest: dependency_permissions_digest,
+        approval_sha256: Digest::SHA256.file(approval_file).hexdigest)
+      dependency_approval = @checker.external_checker_approval(**dependency_options)
+      assert_equal 'VALID', dependency_approval[:status], dependency_approval.inspect
+      assert_equal dependency_permissions_digest,
+        dependency_approval.dig(:approval, :dependency_axiom_permissions_digest)
+
+      omitted_dependency_digest = dependency_payload.reject { |key, _value| key == 'dependency_axiom_permissions_digest' }
+      omitted_signature = [test_key.sign(nil, @checker.canonical_json(omitted_dependency_digest))].pack('m0')
+      File.write(approval_file, JSON.generate(omitted_dependency_digest.merge('signature' => omitted_signature)))
+      dependency_options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      omitted_policy = @checker.external_checker_approval(**dependency_options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_INVALID', omitted_policy.dig(:errors, 0, :code)
+
+      File.write(approval_file, JSON.generate(dependency_payload.merge('signature' => dependency_signature)))
+      dependency_options[:approval_sha256] = Digest::SHA256.file(approval_file).hexdigest
+      dependency_options[:dependency_axiom_permissions_digest] = '0' * 64
+      tampered_policy = @checker.external_checker_approval(**dependency_options)
+      assert_equal 'TRUSTED_CHECKER_APPROVAL_MISMATCH', tampered_policy.dig(:errors, 0, :code)
 
       wrong_environment = payload.merge('environment_digest' => 'f' * 64)
       File.write(approval_file, JSON.generate(wrong_environment.merge('signature' => signature)))

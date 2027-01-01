@@ -53,7 +53,8 @@ module RubyVow
       return isolated_failure("independent checker exited unsuccessfully", **budget) unless result[:status]&.success?
       parsed = JSON.parse(result[:out])
       { valid: parsed["valid"] == true, expected_targets: parsed["expected_targets"],
-        expected_obligations: parsed["expected_obligations"], errors: Array(parsed["errors"]), **budget }
+        expected_obligations: parsed["expected_obligations"], decision: parsed["decision"],
+        checked_keys: parsed["checked_keys"], errors: Array(parsed["errors"]), **budget }
     rescue JSON::ParserError
       isolated_failure("independent checker returned invalid JSON", **(budget || {}))
     rescue StandardError => error
@@ -396,7 +397,7 @@ module RubyVow
         "reason_codes" => missing.empty? && extra.empty? ? [] : ["EXIT_INVENTORY_MISMATCH"] }
     end
 
-    def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil)
+    def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil, precondition_association: :left)
       return nil unless proof_source.is_a?(String) && model.is_a?(Hash) && ordinal.positive?
       parameters = model.fetch("parameters")
       names = parameters.map { |item| item.fetch("name") }
@@ -412,7 +413,13 @@ module RubyVow
         independent_lean_term(node, source, names, result_term: body, bool_names: bool_names)
       end
       return nil if preconditions.any?(&:nil?) || postconditions.any?(&:nil?) || ordinal > postconditions.length
-      precondition = preconditions.empty? ? "_root_.True" : preconditions.reduce { |left, right| "(_root_.And #{left} #{right})" }
+      precondition = if preconditions.empty?
+                       "_root_.True"
+                     elsif precondition_association == :right
+                       preconditions.reverse.reduce { |right, left| "(_root_.And #{left} #{right})" }
+                     else
+                       preconditions.reduce { |left, right| "(_root_.And #{left} #{right})" }
+                     end
       binders = parameters.map { |item| "(#{item.fetch('name')} : #{types.fetch(item.fetch('name'))})" }
       binders << "(hpre : #{precondition})"
       expected_type = "(#{binders.join(' → ')} → #{postconditions.fetch(ordinal - 1)})"
@@ -568,6 +575,22 @@ module RubyVow
       end
       expected_ids = expected[:obligations].map { |o| o["id"] }
       expected_targets = expected.fetch(:coverage_inventory).fetch('rows').select { |row| row['kind'] == 'method' }.map { |row| row['target'] }.uniq
+      if report["schema"] == 3
+        goal_material = {
+          "targets" => expected[:obligations].map do |item|
+            item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
+          end.uniq.sort,
+          "goals" => expected[:obligations].map do |item|
+            { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}" }
+          end.sort_by { |item| item.fetch("id") }
+        }
+        expected_goal_digest = Digest::SHA256.hexdigest(JSON.generate(goal_material))
+        errors << "GOAL_DIGEST_MISMATCH" unless report["goal_digest"] == expected_goal_digest
+        expected_refs = Array(report["obligations"]).map do |item|
+          item.is_a?(Hash) ? { "obligation_id" => item["id"], "artifact_digest" => item["artifact_digest"] } : nil
+        end
+        errors << "PROOF_REFERENCE_MISMATCH" unless report["proof_ref"] == expected_refs
+      end
       targets = Array(report["target"]).map(&:to_s)
       errors << "TARGET_SET_MISMATCH" unless targets.sort == expected_targets.sort
       errors << "SOURCE_DIGEST_MISMATCH" unless report["policy_digest"] == expected[:digest]
@@ -576,8 +599,13 @@ module RubyVow
       if report.key?("input_manifest")
         manifest = report["input_manifest"]
         expected_path = File.expand_path(path)
-        good = manifest.is_a?(Array) && manifest.length == 1 && manifest.first.is_a?(Hash) &&
-          File.expand_path(manifest.first["path"].to_s) == expected_path && manifest.first["digest"] == expected[:digest]
+        main_inputs = Array(manifest).select do |item|
+          item.is_a?(Hash) && File.expand_path(item["path"].to_s) == expected_path && item["digest"] == expected[:digest]
+        end
+        good = manifest.is_a?(Array) && main_inputs.length == 1 && manifest.all? do |item|
+          item.is_a?(Hash) && item["path"].is_a?(String) && item["digest"].to_s.match?(/\A[0-9a-f]{64}\z/) &&
+            File.file?(File.expand_path(item["path"])) && Digest::SHA256.file(File.expand_path(item["path"])).hexdigest == item["digest"]
+        end
         errors << "INPUT_MANIFEST_MISMATCH" unless good
       end
       obligations = report["obligations"]
@@ -627,18 +655,25 @@ module RubyVow
           ordinal = want["id"].split(":ensures:", 2).last.to_i
           begin
             proof_model = expected.fetch(:proof_models)[want["target"]]
-            independent = independent_proof_check_source(evidence["lean_source"], proof_model, ordinal,
-              expected.fetch(:source), witness: evidence["witness"])
-            unless independent
+            independent_sources = %i[left right].map do |association|
+              independent_proof_check_source(evidence["lean_source"], proof_model, ordinal,
+                expected.fetch(:source), witness: evidence["witness"], precondition_association: association)
+            end.compact.uniq { |candidate| candidate.fetch("expected_type") }
+            if independent_sources.empty?
               errors << "PROOF_EXPECTED_TYPE_UNSUPPORTED:#{want['id']}"
               next
             end
-            unless independent.fetch("witness_valid")
+            independent = independent_sources.find { |candidate| candidate.fetch("witness_valid") }
+            unless independent
               errors << "PROOF_ADMISSIBILITY_WITNESS_INVALID:#{want['id']}"
               next
             end
-            proof_check = Verification::Lean.new.check(independent.fetch("source"), timeout_seconds: lean_timeout || 90)
-            errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless proof_check[:valid]
+            proof_checks = independent_sources.map do |candidate|
+              [candidate, Verification::Lean.new.check(candidate.fetch("source"), timeout_seconds: lean_timeout || 90)]
+            end
+            successful_check = proof_checks.find { |_candidate, checked| checked[:valid] }
+            proof_check = successful_check ? successful_check.last : proof_checks.first.last
+            errors << "PROOF_KERNEL_REPLAY_FAILED:#{want['id']}" unless successful_check
             errors << "OBLIGATION_AXIOMS_MISMATCH:#{want['id']}" if strict_schema3 && o["axioms"] != proof_check[:used_axioms]
           rescue StandardError
             errors << "PROOF_MODEL_UNSUPPORTED:#{want['id']}"
@@ -653,7 +688,15 @@ module RubyVow
       statuses = obligations.to_h { |o| [o["id"].to_s, o["status"].to_s] }
       derived_checked = statuses.select { |_id, state| state != "UNKNOWN" }.keys.sort
       errors << "CHECKED_KEYS_MISMATCH" unless checked_keys.is_a?(Array) && checked_keys.map(&:to_s).sort == derived_checked
-      { valid: errors.empty?, expected_targets: expected_targets, expected_obligations: expected[:obligations], errors: errors }
+      valid = errors.empty?
+      proven = valid && report["status"] == "PROVED" && obligations.length == expected_ids.length &&
+        obligations.all? do |item|
+          item.is_a?(Hash) && item["status"] == "PROVED" && item["backend"] == "lean" &&
+            item["assurance"] == "kernel_checked" && item["assumptions"] == []
+        end
+      { valid: valid, decision: valid ? (proven ? "PROVED" : "UNKNOWN") : "REJECTED",
+        checked_keys: derived_checked, expected_targets: expected_targets,
+        expected_obligations: expected[:obligations], errors: errors }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
     end
