@@ -22,7 +22,8 @@ class T29OwnershipLoanIRTest < Minitest::Test
     assert_equal "TESTED", shared.fetch("status")
 
     exceptional = A.analyze("events" => [
-      { "op" => "construct", "name" => "document", "value" => { "profile" => { "score" => 3 } } },
+      { "op" => "readonly_parameter", "name" => "document", "mode" => "readonly",
+        "value" => { "profile" => { "score" => 3 } }, "opaque_shape" => false },
       { "op" => "borrow_scope", "from" => "document", "mode" => "shared", "loan" => "read", "as" => "view",
         "events" => [{ "op" => "read", "name" => "view" }, { "op" => "raise" }] },
       { "op" => "borrow_scope", "from" => "document", "mode" => "shared", "loan" => "read-again", "as" => "again",
@@ -31,6 +32,7 @@ class T29OwnershipLoanIRTest < Minitest::Test
     ])
     assert_equal "TESTED", exceptional.fetch("status")
     assert exceptional.fetch("obligations").any? { |item| item["id"] == "exception:read" }
+    refute exceptional.fetch("obligations").any? { |item| item["id"] == "borrow:read-again" }
   end
 
   def test_move_invalidates_source_and_deep_copy_owns_disjoint_nested_graph
@@ -157,18 +159,193 @@ class T29SourceOwnershipTest < Minitest::Test
   end
 
   def test_exceptional_borrow_ends_loan_before_later_borrow
-    result = analyze_body(<<~BODY)
-      root = { child: { score: 1 } }
-      borrow root do |first|
-        raise "stop"
+    source = <<~RBV
+      # rubyvow: 1.2
+      verified def inspect(root: readonly Hash[String, Integer]) -> Integer
+        ensures result == 1
+        borrow root do |first|
+          raise "stop"
+        end
+        borrow root do |second|
+          second[:score]
+        end
+        1
       end
-      borrow root do |second|
-        second[:child]
+    RBV
+    result = analyze_source(source, target: '#inspect')
+
+    assert_equal 'TESTED', result.fetch('status')
+    assert result.fetch('obligations').any? { |item| item.fetch('id').start_with?('exception:') }
+    assert_equal 1, result.fetch('obligations').count { |item| item.fetch('id').start_with?('borrow:') }
+  end
+
+  def test_mismatched_rescue_propagates_to_outer_matching_handler
+    source = <<~RBV
+      # rubyvow: 1.2
+      verified def inspect() -> Integer
+        ensures result == 1
+        root = { "score" => 1 }
+        begin
+          begin
+            raise ArgumentError, "inner"
+          rescue TypeError
+            drop(root)
+          end
+        rescue ArgumentError
+          root["score"] = 2
+        end
+        drop(root)
+        1
+      end
+    RBV
+    result = analyze_source(source, target: '#inspect')
+    assert_equal 'TESTED', result.fetch('status'), result.fetch('errors').inspect
+    assert_equal 1, result.fetch('obligations').count { |item| item.fetch('id') == 'write:root' }
+    assert_equal 1, result.fetch('obligations').count { |item| item.fetch('id') == 'drop:root' }
+  end
+
+  def test_dynamic_raise_is_rejected_and_ensure_runs_before_loan_cleanup
+    dynamic = <<~RBV
+      # rubyvow: 1.2
+      verified def inspect(error: String) -> Integer
+        ensures result == 1
+        root = { "score" => 1 }
+        raise error
+        1
+      end
+    RBV
+    result = analyze_source(dynamic, target: '#inspect')
+    assert_equal 'UNKNOWN', result.fetch('status')
+    assert_includes result.fetch('errors').map { |item| item.fetch('code') }, 'OWNERSHIP_UNSUPPORTED_SOURCE'
+
+    checked = RubyVow::Analysis::Ownership.analyze('events' => [
+      { 'op' => 'construct', 'name' => 'root', 'value' => { 'score' => 1 } },
+      { 'op' => 'borrow', 'from' => 'root', 'mode' => 'shared', 'loan' => 'outer', 'as' => 'view' },
+      { 'op' => 'rescue_scope', 'events' => [{ 'op' => 'raise', 'exception' => 'ArgumentError' }],
+        'rescue_classes' => ['TypeError'], 'rescue_events' => [{ 'op' => 'drop', 'name' => 'root' }],
+        'ensure_events' => [{ 'op' => 'read', 'name' => 'view' }, { 'op' => 'drop', 'name' => 'root' }] }
+    ])
+    assert_equal 'REFUTED', checked.fetch('status')
+    assert_includes checked.fetch('obligations').map { |item| item.fetch('id') }, 'read:view'
+    assert_includes checked.fetch('errors').map { |item| item.fetch('code') }, 'DROP_WITH_ACTIVE_LOAN'
+  end
+
+  def test_rescue_reborrow_after_exceptional_borrow_scope
+    source = <<~RBV
+      # rubyvow: 1.2
+      verified def inspect() -> Integer
+        ensures result == 1
+        root = { score: 1 }
+        begin
+          borrow root do |first|
+            raise "stop"
+          end
+        rescue
+          root["score"] = 2
+        end
+        borrow root do |second|
+          second["score"]
+        end
+        drop(root)
+        1
+      end
+    RBV
+    result = analyze_source(source, target: '#inspect')
+
+    assert_equal 'TESTED', result.fetch('status')
+    assert result.fetch('obligations').any? { |item| item.fetch('id').start_with?('exception:') }
+    assert_equal 2, result.fetch('obligations').count { |item| item.fetch('id').start_with?('borrow:') }
+  end
+
+  def test_return_from_nested_borrow_runs_ensure_before_terminal_exit
+    result = analyze_body(<<~BODY)
+      root = { score: 1 }
+      begin
+        borrow mut root do |writer|
+          return 1
+        end
+      ensure
+        borrow mut root do |writer|
+          writer[:score] = 2
+        end
+        drop(root)
       end
       drop(root)
     BODY
+
     assert_equal 'TESTED', result.fetch('status')
-    assert result.fetch('obligations').any? { |item| item.fetch('id').start_with?('exception:') }
+    assert_equal 2, result.fetch('obligations').count { |item| item.fetch('id').start_with?('borrow:') }
+    assert_equal 1, result.fetch('obligations').count { |item| item.fetch('id') == 'drop:root' }
+  end
+
+  def test_terminal_raise_in_one_branch_does_not_run_shared_suffix
+    result = analyze_body(<<~BODY)
+      root = { score: 1 }
+      if flag
+        drop(root)
+        raise "stop"
+      else
+        root[:score] = 2
+      end
+      drop(root)
+    BODY
+
+    assert_equal 'TESTED', result.fetch('status')
+    assert_equal 2, result.fetch('path_count')
+    assert_empty result.fetch('errors')
+  end
+
+  def test_terminal_return_stops_only_its_branch_and_checks_the_other_branch
+    result = analyze_body(<<~BODY)
+      root = { score: 1 }
+      if flag
+        moved = root
+        drop(moved)
+        return 1
+      else
+        root[:score] = 2
+      end
+      drop(root)
+      root[:score] = 3
+    BODY
+
+    assert_equal 'REFUTED', result.fetch('status')
+    assert_includes result.fetch('errors').map { |item| item.fetch('code') }, 'USE_AFTER_MOVE_OR_SCOPE'
+  end
+
+  def test_terminal_raise_in_one_branch_does_not_run_the_shared_suffix
+    result = analyze_body(<<~BODY)
+      root = { score: 1 }
+      if flag
+        drop(root)
+        raise "stop"
+      else
+        root[:score] = 2
+      end
+      drop(root)
+    BODY
+
+    assert_equal 'TESTED', result.fetch('status')
+    assert_equal 2, result.fetch('path_count')
+    assert_empty result.fetch('errors')
+  end
+
+  def test_terminal_return_stops_only_its_branch_and_keeps_other_branch_checked
+    result = analyze_body(<<~BODY)
+      root = { score: 1 }
+      if flag
+        moved = root
+        drop(moved)
+        return 1
+      else
+        root[:score] = 2
+      end
+      drop(root)
+      root[:score] = 3
+    BODY
+
+    assert_equal 'REFUTED', result.fetch('status')
+    assert_includes result.fetch('errors').map { |item| item.fetch('code') }, 'USE_AFTER_MOVE_OR_SCOPE'
   end
 
   def test_nested_alias_and_shared_mutation_are_refuted
@@ -221,7 +398,7 @@ class T29SourceOwnershipTest < Minitest::Test
   def test_frontend_preserves_owned_and_readonly_type_modifiers
     source = <<~RBV
       # rubyvow: 1.2
-      verified def transfer(value: owned Array[Hash[Symbol, Integer]], view: readonly Array[Integer]) -> Integer
+      verified def transfer(value: owned Array[Hash[String, Integer]], view: readonly Array[Integer]) -> Integer
         ensures result == 1
         1
       end
@@ -229,7 +406,7 @@ class T29SourceOwnershipTest < Minitest::Test
     parsed = RubyVow::Frontend::Source.new('ownership_types.rbv', source).parse
     assert_empty parsed.errors
     assert_equal [
-      { name: 'value', type: 'Array[Hash[Symbol, Integer]]', ownership: 'owned' },
+      { name: 'value', type: 'Array[Hash[String, Integer]]', ownership: 'owned' },
       { name: 'view', type: 'Array[Integer]', ownership: 'readonly' }
     ], parsed.methods.fetch(0).fetch(:params)
   end
@@ -237,7 +414,7 @@ class T29SourceOwnershipTest < Minitest::Test
   def test_owned_readonly_and_immutable_parameters_bind_source_authority
     owned = <<~RBV
       # rubyvow: 1.2
-      verified def release(value: owned Array[Hash[Symbol, Integer]]) -> Integer
+      verified def release(value: owned Array[Hash[String, Integer]]) -> Integer
         ensures result == 1
         drop(value)
         1
@@ -250,9 +427,9 @@ class T29SourceOwnershipTest < Minitest::Test
 
     readonly = <<~RBV
       # rubyvow: 1.2
-      verified def inspect(value: readonly Hash[Symbol, Integer]) -> Integer
+      verified def inspect(value: readonly Hash[String, Integer]) -> Integer
         ensures result == 1
-        value[:score] = 2
+        value["score"] = 2
         1
       end
     RBV

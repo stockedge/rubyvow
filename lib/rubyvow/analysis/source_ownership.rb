@@ -14,6 +14,8 @@ module RubyVow
     module SourceOwnership
       module_function
       UnsupportedSource = Class.new(StandardError)
+      KNOWN_EXCEPTION_CLASSES = %w[Exception StandardError RuntimeError ArgumentError TypeError
+                                   IndexError KeyError NameError NoMethodError ZeroDivisionError].freeze
 
       def analyze(method:, source:, path:)
         unless File.extname(path) == '.rbv' && source.is_a?(String) && method.is_a?(Hash)
@@ -154,6 +156,12 @@ module RubyVow
           end
         when Prism::CallNode
           lower_call(node, tracked_names, classes, owned_callees)
+        when Prism::ReturnNode
+          args = node.arguments&.arguments || []
+          return unsupported('ownership return accepts at most one value') if args.length > 1
+          alternatives = args.empty? ? [[]] : lower_node(args.first, tracked_names, classes, owned_callees)
+          return nil unless alternatives
+          alternatives.map { |events| events + [{ 'op' => 'return' }] }
         when Prism::LocalVariableReadNode
           tracked_names.include?(node.name.to_s) ? [[{ 'op' => 'read', 'name' => node.name.to_s }]] : [[]]
         when Prism::IfNode, Prism::UnlessNode
@@ -173,10 +181,23 @@ module RubyVow
           body = lower_sequence(node.statements&.body || [], tracked_names, classes, owned_callees)
           return nil unless body
           rescue_clause = node.rescue_clause
-          return body unless rescue_clause
-          rescued = lower_sequence(rescue_clause.statements&.body || [], tracked_names, classes, owned_callees)
-          return nil unless rescued
-          body + rescued
+          ensure_clause = node.ensure_clause
+          return body unless rescue_clause || ensure_clause
+          return unsupported('ownership rescue else and multiple rescue clauses are not supported') if
+            node.else_clause || (rescue_clause && rescue_clause.subsequent)
+          rescue_classes = rescue_clause ? lower_rescue_classes(rescue_clause) : nil
+          return nil if rescue_clause && !rescue_classes
+          rescue_paths = rescue_clause ? lower_sequence(rescue_clause.statements&.body || [], tracked_names, classes, owned_callees) : nil
+          ensure_paths = ensure_clause ? lower_sequence(ensure_clause.statements&.body || [], tracked_names, classes, owned_callees) : nil
+          return nil if rescue_clause && !rescue_paths
+          return nil if ensure_clause && !ensure_paths
+          return unsupported('ownership rescue and ensure bodies must each have one path') if
+            (rescue_paths && rescue_paths.length != 1) || (ensure_paths && ensure_paths.length != 1)
+          body.map do |events|
+            [{ 'op' => 'rescue_scope', 'events' => events,
+               'rescue_classes' => rescue_classes, 'rescue_events' => rescue_paths&.first,
+               'ensure_events' => ensure_paths&.first }]
+          end
         when Prism::IntegerNode, Prism::StringNode, Prism::SymbolNode, Prism::TrueNode,
              Prism::FalseNode, Prism::NilNode
           [[]]
@@ -200,7 +221,9 @@ module RubyVow
           return [[{ 'op' => 'drop', 'name' => args.first.name.to_s }]]
         end
         if node.receiver.nil? && node.name == :raise
-          return [[{ 'op' => 'raise' }]]
+          exception = raised_exception(args)
+          return unsupported('raise class is dynamic or unsupported by the ownership subset') unless exception
+          return [[{ 'op' => 'raise', 'exception' => exception }]]
         end
         if node.name == :[]= && node.receiver.is_a?(Prism::LocalVariableReadNode)
           return unsupported('write target is not established as owned or borrowed by this source subset') unless tracked_names.include?(node.receiver.name.to_s)
@@ -212,6 +235,32 @@ module RubyVow
           return [[{ 'op' => 'read', 'name' => node.receiver.name.to_s }]]
         end
         unsupported("unrecognized call #{node.name}")
+      end
+
+      def raised_exception(args)
+        return nil if args.empty?
+        first = args.first
+        return 'RuntimeError' if first.is_a?(Prism::StringNode)
+        name = exception_constant(first)
+        return name if name
+        if first.is_a?(Prism::CallNode) && first.name == :new && first.receiver.is_a?(Prism::ConstantReadNode)
+          return exception_constant(first.receiver)
+        end
+        nil
+      end
+
+      def lower_rescue_classes(clause)
+        exceptions = clause.exceptions || []
+        return ['StandardError'] if exceptions.empty?
+        names = exceptions.map { |item| exception_constant(item) }
+        return nil if names.empty? || names.any?(&:nil?)
+        names
+      end
+
+      def exception_constant(node)
+        return nil unless node.is_a?(Prism::ConstantReadNode)
+        name = node.name.to_s
+        KNOWN_EXCEPTION_CLASSES.include?(name) ? name : nil
       end
 
       def lower_borrow(node, tracked_names, classes, owned_callees)
@@ -368,10 +417,12 @@ module RubyVow
       def escapes_view?(node, view)
         nested_block_capture = node.is_a?(Prism::CallNode) && node.block &&
           contains_local?(node.block, view)
+        returned_view = node.is_a?(Prism::ReturnNode) && contains_local?(node, view)
         stored_view = node.class.name.end_with?('WriteNode') &&
           node.respond_to?(:value) && contains_local?(node.value, view) &&
           !node.is_a?(Prism::LocalVariableWriteNode)
-        nested_block_capture || stored_view || node.child_nodes.compact.any? { |child| escapes_view?(child, view) }
+        nested_block_capture || returned_view || stored_view ||
+          node.child_nodes.compact.any? { |child| escapes_view?(child, view) }
       end
 
       def contains_local?(node, name)

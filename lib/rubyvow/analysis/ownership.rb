@@ -50,9 +50,13 @@ module RubyVow
           @obligations = []
           @errors = []
           @next_id = 0
+          @pending_exit = nil
+          @borrow_scope_depth = 0
+          @rescue_scope_depth = 0
         end
 
         def apply(event, path)
+          return if @pending_exit
           unless event.is_a?(Hash) && event["op"].is_a?(String)
             issue("OWNERSHIP_EVENT_SHAPE", "malformed ownership event", "UNKNOWN", path)
             return
@@ -73,6 +77,9 @@ module RubyVow
           when "capture" then capture(event, path)
           when "external_alias" then external_alias(event, path)
           when "drop" then drop(event, path)
+          when "raise" then terminate(path, exceptional: true, exception: event["exception"] || "RuntimeError")
+          when "return" then terminate(path)
+          when "rescue_scope" then rescue_scope(event, path)
           else issue("OWNERSHIP_EVENT_UNKNOWN", "unsupported ownership event #{event['op']}", "UNKNOWN", path)
           end
         end
@@ -206,16 +213,88 @@ module RubyVow
           loan_id = event["loan"]
           borrow({ "op" => "borrow", "from" => event["from"], "mode" => event["mode"], "loan" => loan_id, "as" => event["as"] }, path)
           return unless @loans.key?(loan_id)
+          @borrow_scope_depth += 1
           begin
             Array(event["events"]).each_with_index do |nested, index|
+              break if @pending_exit
               if nested.is_a?(Hash) && nested["op"] == "raise"
                 @obligations << obligation("exception:#{loan_id}", "exceptional exit unwinds the active loan", "TESTED", path + [index])
+                @pending_exit = { kind: :raise, exception: nested["exception"] || "RuntimeError" }
                 break
               end
               apply(nested, path + [index])
             end
           ensure
             end_borrow({ "loan" => loan_id }, path + ["ensure"])
+            @borrow_scope_depth -= 1
+          end
+        end
+
+        def terminate(path, exceptional: false, exception: "RuntimeError")
+          if @borrow_scope_depth.zero? && @rescue_scope_depth.zero?
+            @loans.keys.each do |loan_id|
+              if exceptional
+                @obligations << obligation("exception:#{loan_id}", "exceptional exit unwinds the active loan", "TESTED", path)
+              end
+              end_borrow({ "loan" => loan_id }, path + ["exit"])
+            end
+          end
+          @pending_exit = exceptional ? { kind: :raise, exception: exception } : :return
+        end
+
+        def rescue_scope(event, path)
+          @rescue_scope_depth += 1
+          begin
+            apply_sequence(event["events"], path + ["body"])
+            exit_kind = @pending_exit
+            if exit_kind.is_a?(Hash) && exit_kind[:kind] == :raise && event["rescue_events"].is_a?(Array)
+              rescue_classes = Array(event["rescue_classes"] || ["StandardError"])
+              if rescue_classes.any? { |klass| exception_matches?(exit_kind[:exception], klass) }
+                @pending_exit = nil
+                apply_sequence(event["rescue_events"], path + ["rescue"])
+                exit_kind = @pending_exit
+              end
+            end
+            ensure_events = event["ensure_events"]
+            if ensure_events.is_a?(Array)
+              @pending_exit = nil
+              apply_sequence(ensure_events, path + ["ensure"])
+              exit_kind = @pending_exit || exit_kind
+            end
+            @pending_exit = exit_kind
+          ensure
+            @rescue_scope_depth -= 1
+            if @rescue_scope_depth.zero? && @borrow_scope_depth.zero? && @pending_exit
+              exceptional = @pending_exit.is_a?(Hash) && @pending_exit[:kind] == :raise
+              @loans.keys.each do |loan_id|
+                @obligations << obligation("exception:#{loan_id}", "exceptional exit unwinds the active loan", "TESTED", path) if exceptional
+                end_borrow({ "loan" => loan_id }, path + ["exit"])
+              end
+            end
+          end
+        end
+
+        def exception_matches?(raised, rescued)
+          return false unless raised.is_a?(String) && rescued.is_a?(String)
+          parents = {
+            "RuntimeError" => "StandardError", "ArgumentError" => "StandardError",
+            "TypeError" => "StandardError", "IndexError" => "StandardError",
+            "KeyError" => "IndexError", "NameError" => "StandardError",
+            "NoMethodError" => "NameError", "ZeroDivisionError" => "StandardError",
+            "StandardError" => "Exception", "Exception" => "Object"
+          }
+          klass = raised
+          while klass
+            return true if klass == rescued
+            klass = parents[klass]
+          end
+          false
+        end
+
+        def apply_sequence(events, path)
+          Array(events).each_with_index do |nested, index|
+            break if @pending_exit
+            apply(nested, path + [index])
           end
         end
 
