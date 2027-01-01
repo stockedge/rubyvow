@@ -272,17 +272,27 @@ class T20EvidenceFormatTest < Minitest::Test
       RBV
       expected = RubyVow::EvidenceChecker.expected_from_source(path)
       ids = expected[:obligations].map { |item| item["id"] }
-      goal_material = { "targets" => expected[:obligations].map { |item| item["target"] }.uniq.sort,
-        "goals" => expected[:obligations].map { |item| { "id" => item["id"], "claim" => item["claim"] } }.sort_by { |item| item["id"] } }
+      goal_material = { "targets" => expected[:obligations].map do |item|
+          item["id"].sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
+        end.uniq.sort,
+        "goals" => expected[:obligations].map { |item| { "id" => item["id"], "claim" => "requires -> #{item['claim']}" } }.sort_by { |item| item["id"] } }
       artifact = "c" * 64
-      report = { "run_id" => "v41-test-run", "policy_digest" => expected[:digest], "input_manifest" => [],
+      report = { "run_id" => "a" * 24,
+        "target" => expected[:obligations].map { |item| item["target"] }.uniq,
+        "status" => "PROVED", "complete" => true, "independent_checker" => true,
+        "verification_backend" => "lean", "policy_digest" => expected[:digest],
+        "input_manifest" => [{ "path" => path, "digest" => expected[:digest] }],
         "expected_keys" => ids, "checked_keys" => ids,
         "goal_digest" => Digest::SHA256.hexdigest(JSON.generate(goal_material)),
-        "environment_digest" => "a" * 64, "checker_digest" => "b" * 64,
+        "environment_digest" => RubyVow::Core.environment_digest, "checker_digest" => RubyVow::Core.checker_digest,
         "proof_ref" => ids.map { |id| { "obligation_id" => id, "artifact_digest" => artifact } },
-        "replay_result" => "PROVED", "tcb" => ["Lean kernel"], "reason_codes" => [],
+        "replay_result" => "PROVED", "tcb" => ["Prism parser", "RubyVow source lowering", "Z3 executable",
+          "CRuby parser correspondence", "Lean kernel"], "reason_codes" => [],
         "obligations" => ids.map { |id| { "id" => id, "artifact_digest" => artifact,
-          "reason_codes" => [], "assumptions" => [], "trusted_components" => ["Lean kernel"], "dependency_ids" => [] } } }
+          "target" => expected[:obligations].find { |item| item["id"] == id }.fetch("target"),
+          "status" => "PROVED", "backend" => "lean", "assurance" => "kernel_checked",
+          "basis" => "independent_checker", "reason_codes" => [], "assumptions" => [],
+          "trusted_components" => ["Lean kernel"], "dependency_ids" => [] } } }
       assert RubyVow::Evidence.validate_v41_report!(report, path)
       report["checked_keys"] = []
       error = assert_raises(RuntimeError) { RubyVow::Evidence.validate_v41_report!(report, path) }
