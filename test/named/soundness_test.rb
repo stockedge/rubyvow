@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "rubyvow/consumers"
 require_relative "suite_support"
+require_relative "../soundness/differential_pbt_test"
 
 class NamedSoundnessTest < Minitest::Test
   include NamedSuiteSupport
