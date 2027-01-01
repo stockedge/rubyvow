@@ -29,6 +29,16 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     end
   end
 
+  def test_rescue_and_ensure_are_reported_as_unmodeled_control_flow
+    ["begin\n n\nrescue RuntimeError\n 0\nend", "begin\n n\nensure\n n\nend"].each do |body|
+      report = check(body)
+      codes = report[:errors].map { |error| error[:code] } + report[:obligations].flat_map { |obligation| obligation[:reason_codes] }
+      assert_includes codes, 'UNSUPPORTED_BODY', report.inspect
+      refute_includes codes, 'UNSUPPORTED_EXPRESSION', report.inspect
+      refute_equal 'SMT_VALID', report[:status], report.inspect
+    end
+  end
+
   def test_supported_boolean_short_circuit_matches_cruby_without_evaluating_right_side
     ['false && missing', 'true || missing', 'false', 'true'].each do |expression|
       ir = RubyVow::IR::Expression.new(expression)

@@ -57,6 +57,9 @@ module RubyVow
         if @method[:unsupported_body] && body_text == @method[:body]
           return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset')
         end
+        if unmodeled_control_body?(@method[:body])
+          return unknown_result('UNSUPPORTED_BODY', 'Rescue and ensure control flow are outside the supported expression subset')
+        end
         if body_text == @method[:body] && @method[:body].to_s.lines.any? { |line| line.strip.start_with?('if ') }
           return unknown_result('UNSUPPORTED_BODY', 'Conditional body shape is outside the supported single if/else subset')
         end
@@ -396,6 +399,21 @@ module RubyVow
         "if #{condition} then #{yes} else #{no} end"
       rescue StandardError
         nil
+      end
+
+      # A begin/rescue or begin/ensure is a single Prism statement, but it is
+      # not an expression in the integer IR. Refuse it at the body boundary so
+      # callers get the control-flow diagnosis instead of a parser fallback.
+      def unmodeled_control_body?(body)
+        parsed = Prism.parse(body.to_s)
+        return false unless parsed.success?
+        root = parsed.value
+        statements = root.statements.body
+        return false unless statements.length == 1
+        node = statements.first
+        node.is_a?(Prism::BeginNode) && (node.rescue_clause || node.ensure_clause)
+      rescue StandardError
+        false
       end
 
       def nullable_guard_names
