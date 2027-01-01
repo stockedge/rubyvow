@@ -462,10 +462,12 @@ module RubyVow
         unless File.file?(implementation_path)
           return Result.new([], [{ code: 'SOURCE_NOT_FOUND', message: "No implementation Ruby source found at #{implementation_path}", line: 1, column: 0 }])
         end
-        impl = File.read(implementation_path, encoding: 'UTF-8')
+        impl = File.binread(implementation_path).force_encoding(Encoding::UTF_8)
         parsed = Prism.parse(impl)
         unless parsed.success?
-          return Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message, line: e.location.start_line, column: e.location.start_column } })
+          result = Result.new([], parsed.errors.map { |e| { code: 'RUBY_SYNTAX', message: e.message, line: e.location.start_line, column: e.location.start_column } })
+          result.implementation_source = impl
+          return result
         end
         defs = []
         walk_defs(parsed.value, nil, defs)
@@ -523,14 +525,16 @@ module RubyVow
           methods << { mode: mode, target: target, name: definition[:name], class_name: definition[:class_name], singleton: definition[:singleton],
                        params: params, return_type: parsed_return[:type], return_ownership: parsed_return[:ownership], types: known_types,
                        clauses: clauses, body: body.strip,
-                       body_line: definition[:line] + 1, header_line: j + 1 }
+                       body_line: definition[:line] + 1, header_line: j + 1, sidecar: true }
         end
         duplicates = methods.group_by { |m| m[:target] }.select { |_target, defs| defs.length > 1 }.keys
         duplicates.each do |target|
           line_no = methods.select { |m| m[:target] == target }.last[:header_line]
           errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
         end
-        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+        result = Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors)
+        result.implementation_source = impl
+        result
       end
 
       def parse_comment_contracts(errors)
@@ -893,6 +897,8 @@ module RubyVow
       end
     end
 
-    Result = Struct.new(:methods, :errors, :enums, :records, :exceptions)
+    Result = Struct.new(:methods, :errors, :enums, :records, :exceptions) do
+      attr_accessor :implementation_source
+    end
   end
 end

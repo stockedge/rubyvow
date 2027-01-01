@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../ir/expression'
+require 'prism'
 
 module RubyVow
   module Analysis
@@ -47,38 +48,175 @@ module RubyVow
 
         base_clauses = Array(base_method[:clauses])
         override_clauses = Array(override_method[:clauses])
-        base_requires = clause_texts(base_clauses, 'requires')
-        override_requires = clause_texts(override_clauses, 'requires')
-        errors << 'OVERRIDE_PRECONDITION_STRENGTHENED' unless (override_requires - base_requires).empty?
-        base_ensures = clause_texts(base_clauses, 'ensures')
-        override_ensures = clause_texts(override_clauses, 'ensures')
-        errors << 'OVERRIDE_POSTCONDITION_WEAKENED' unless (base_ensures - override_ensures).empty?
-
         base_pure = base_clauses.any? { |clause| clause[:kind] == 'pure' }
         override_pure = override_clauses.any? { |clause| clause[:kind] == 'pure' }
-        if base_pure && !override_pure
-          errors << 'OVERRIDE_EFFECT_EXPANSION'
-        elsif !base_pure
-          # The current effect language has no closed effect row for an
-          # impure method, so substitutability cannot be established.
-          errors << 'OVERRIDE_EFFECTS_UNVERIFIABLE'
+        errors << 'OVERRIDE_EFFECT_EXPANSION' if base_pure && !override_pure
+        # Canonicalize both methods to tagged positional bindings. A free
+        # identifier in the child can otherwise collide with a parent name.
+        base_bindings = positional_bindings(base_params)
+        override_bindings = positional_bindings(override_params)
+        if base_bindings.nil? || override_bindings.nil?
+          errors << 'OVERRIDE_PARAMETER_BINDING_UNVERIFIABLE'
         end
+        base_requires = clause_texts(base_clauses, 'requires', base_bindings || {})
+        override_requires = clause_texts(override_clauses, 'requires', override_bindings || {})
+        errors << 'OVERRIDE_PRECONDITION_STRENGTHENED' unless (override_requires - base_requires).empty?
+        base_ensures = clause_texts(base_clauses, 'ensures', base_bindings || {})
+        override_ensures = clause_texts(override_clauses, 'ensures', override_bindings || {})
+        errors << 'OVERRIDE_POSTCONDITION_WEAKENED' unless (base_ensures - override_ensures).empty?
 
-        base_fails = clause_texts(base_clauses, 'fails').flat_map { |text| text.split(',').map(&:strip) }.uniq
-        override_fails = clause_texts(override_clauses, 'fails').flat_map { |text| text.split(',').map(&:strip) }.uniq
+        # Effect declarations are upper bounds. An omitted row is empty per
+        # the language contract; pure is the shorthand for empty effects.
+        %w[needs reads writes].each do |kind|
+          base_effects = effect_names(base_clauses, kind)
+          override_effects = effect_names(override_clauses, kind)
+          errors << 'OVERRIDE_EFFECT_EXPANSION' unless (override_effects - base_effects).empty?
+        end
+        unless base_pure
+          unless effect_evidence_valid?(base_method, base_clauses) &&
+              effect_evidence_valid?(override_method, override_clauses)
+            errors << 'OVERRIDE_EFFECTS_UNVERIFIABLE'
+          end
+        end
+        base_fails = effect_names(base_clauses, 'fails')
+        override_fails = effect_names(override_clauses, 'fails')
         errors << 'OVERRIDE_EXCEPTION_SET_EXPANDED' unless (override_fails - base_fails).empty?
         base_no_raise = base_clauses.any? { |clause| clause[:kind] == 'no_raise' }
         override_no_raise = override_clauses.any? { |clause| clause[:kind] == 'no_raise' }
         errors << 'OVERRIDE_NO_RAISE_WEAKENED' if base_no_raise && !override_no_raise
-        base_exception_posts = clause_texts(base_clauses, 'ensures_on').sort
-        override_exception_posts = clause_texts(override_clauses, 'ensures_on').sort
+        base_exception_posts = clause_texts(base_clauses, 'ensures_on', base_bindings || {}).sort
+        override_exception_posts = clause_texts(override_clauses, 'ensures_on', override_bindings || {}).sort
         errors << 'OVERRIDE_EXCEPTION_POSTCONDITION_WEAKENED' unless (base_exception_posts - override_exception_posts).empty?
         errors.uniq
       end
 
-      def clause_texts(clauses, kind)
+      def clause_texts(clauses, kind, bindings = {})
         clauses.select { |clause| clause[:kind] == kind }.map do |clause|
-          [clause[:exception], clause[:text]].compact.join(' ').gsub(/\s+/, ' ').strip
+          exception = clause[:exception].to_s
+          text = canonical_contract_text(clause[:text].to_s, bindings)
+          [exception, text].reject(&:empty?).join(' ')
+        end
+      end
+
+      # Normalize insignificant whitespace only outside quoted literals. This
+      # deliberately keeps literal contents byte-for-byte significant.
+      def canonical_contract_text(text, bindings = {})
+        protected_ranges = literal_ranges(text)
+        out = +''
+        token = +''
+        quote = nil
+        escaped = false
+        flush = lambda do
+          unless token.empty?
+            out << token
+            token.clear
+          end
+        end
+        byte_offset = 0
+        text.each_char do |char|
+          offset = byte_offset
+          if protected_ranges.any? { |start, finish| offset >= start && offset < finish }
+            flush.call unless quote
+            out << char
+            byte_offset += char.bytesize
+            next
+          end
+          if quote
+            out << char
+            if escaped
+              escaped = false
+            elsif char == '\\'
+              escaped = true
+            elsif char == quote
+              quote = nil
+            end
+          elsif char == "'" || char == '"'
+            flush.call
+            quote = char
+            out << char
+          elsif char.match?(/[A-Za-z0-9_]/)
+            token << char
+          elsif char.match?(/\s/)
+            flush.call
+            out << ' ' unless out.empty? || out.end_with?(' ')
+          else
+            flush.call
+            out << char
+          end
+          byte_offset += char.bytesize
+        end
+        flush.call
+        bind_contract_identifiers(out.strip, bindings)
+      end
+
+      # Prism's scoped AST distinguishes parameter reads from selectors,
+      # symbols, and bare calls. Parse failures carry the binding map into the
+      # comparison key so uncertain renames cannot compare equal by accident.
+      def bind_contract_identifiers(text, bindings)
+        return text if bindings.empty?
+        parsed = Prism.parse(text, scopes: [bindings.keys.map(&:to_sym)])
+        unless parsed.errors.empty?
+          return "\0unparsed-binding:#{bindings.sort.to_a.inspect}\0#{text}"
+        end
+        replacements = []
+        visit = lambda do |node|
+          if node.is_a?(Prism::LocalVariableReadNode) && node.depth.zero? && bindings.key?(node.name.to_s)
+            location = node.location
+            replacements << [location.start_offset, location.length, bindings.fetch(node.name.to_s)]
+          end
+          node.compact_child_nodes.each { |child| visit.call(child) }
+        end
+        visit.call(parsed.value)
+        return text if replacements.empty?
+        source = text.b
+        replacements.reverse_each do |offset, length, replacement|
+          source = source.byteslice(0, offset) + replacement.b + source.byteslice(offset + length, source.bytesize - offset - length).to_s.b
+        end
+        source.force_encoding(text.encoding)
+      rescue StandardError
+        text
+      end
+
+      def literal_ranges(text)
+        Prism.lex(text).value.filter_map do |token, _state|
+          next unless token.type == :STRING_CONTENT
+          [token.location.start_offset, token.location.end_offset]
+        end
+      rescue StandardError
+        []
+      end
+
+      def effect_names(clauses, kind)
+        clauses.select { |clause| clause[:kind] == kind }
+          .flat_map do |clause|
+            text = clause[:text].to_s.strip
+            text == 'none' ? [] : text.split(',').map(&:strip)
+          end
+          .reject(&:empty?).uniq
+      end
+
+      def positional_bindings(params)
+        names = params.map { |param| param[:name].to_s }
+        return nil if names.any?(&:empty?) || names.uniq.length != names.length
+
+        names.each_with_index.to_h { |name, index| [name, "\0rubyvow-param:#{index}\0"] }
+      end
+
+      # A non-pure row can be compared when the body analysis supplied a
+      # complete, closed effect summary and it fits within the declared upper
+      # bound. Missing or unknown analysis stays unverifiable.
+      def effect_evidence_valid?(method, clauses)
+        effects = method[:effects]
+        return false unless effects.is_a?(Hash)
+        return false if effects[:unknown] || effects['unknown']
+        return false unless effects.key?(:unknown) || effects.key?('unknown')
+        nondeterminism = effects.key?(:nondeterminism) ? effects[:nondeterminism] : effects['nondeterminism']
+        return false unless nondeterminism == false
+
+        %w[needs reads writes fails].all? do |kind|
+          actual = effects[kind.to_sym] || effects[kind]
+          next false unless actual.is_a?(Array)
+          (actual.map(&:to_s) - effect_names(clauses, kind)).empty?
         end
       end
 

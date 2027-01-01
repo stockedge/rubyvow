@@ -157,7 +157,7 @@ module RubyVow
       source_parts = [[File.expand_path(path), source]]
       if File.extname(path) == '.rbvs'
         implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
-        source_parts << [File.expand_path(implementation), File.binread(implementation)] if File.file?(implementation)
+        source_parts << [File.expand_path(implementation), input.implementation_source] if input.implementation_source
       end
       digest = if source_parts.length == 1
                  Digest::SHA256.hexdigest(source_parts.first.last)
@@ -182,9 +182,15 @@ module RubyVow
                         input.errors
                       end
       errors = source_errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
-      override_errors = Analysis::OverrideChecker.check(source, input.methods)
+      override_source = input.implementation_source || source
+      override_errors = Analysis::OverrideChecker.check(override_source, input.methods)
+      override_error_file = if File.extname(path) == '.rbvs'
+                              File.expand_path(source_path || path.sub(/\.rbvs\z/, '.rb'))
+                            else
+                              File.expand_path(path)
+                            end
       errors.concat(override_errors.map do |item|
-        error(item[:code], item[:message], item[:line], item[:column]).merge(file: File.expand_path(path))
+        error(item[:code], item[:message], item[:line], item[:column]).merge(file: override_error_file)
       end)
       state_result = if state_class_source
                        Verification::StateChecker.new.check(source)

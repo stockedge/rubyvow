@@ -91,6 +91,127 @@ class RubyVowTypesTest < Minitest::Test
       'OVERRIDE_EFFECT_EXPANSION'
   end
 
+  def test_override_contract_comparison_binds_parameters_by_position_and_preserves_literals
+    base = method_signature(['Integer', 'Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'left == 1 && right == 2' },
+      { kind: 'ensures', text: 'result == left' }
+    ])
+    base[:params][0][:name] = 'left'
+    base[:params][1][:name] = 'right'
+    renamed = method_signature(['Integer', 'Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'first == 1 && second == 2' },
+      { kind: 'ensures', text: 'result == first' }
+    ])
+    renamed[:params][0][:name] = 'first'
+    renamed[:params][1][:name] = 'second'
+    assert_empty RubyVow::Analysis::Types.override_errors(base, renamed, TYPES)
+
+    swapped = Marshal.load(Marshal.dump(renamed))
+    swapped[:clauses][1][:text] = 'second == 1 && first == 2'
+    errors = RubyVow::Analysis::Types.override_errors(base, swapped, TYPES)
+    assert_includes errors, 'OVERRIDE_PRECONDITION_STRENGTHENED'
+
+    literal_base = method_signature(['String'], 'String', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'value == "a  b"' },
+      { kind: 'ensures', text: 'result == value' }
+    ])
+    literal_base[:params][0][:name] = 'value'
+    literal_child = method_signature(['String'], 'String', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'item == "a b"' },
+      { kind: 'ensures', text: 'result == item' }
+    ])
+    literal_child[:params][0][:name] = 'item'
+    assert_includes RubyVow::Analysis::Types.override_errors(literal_base, literal_child, TYPES),
+      'OVERRIDE_PRECONDITION_STRENGTHENED'
+
+    # A child-side free call named like the base parameter must not be
+    # mistaken for a renamed reference to the child parameter.
+    free_call_base = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'x > 0' },
+      { kind: 'ensures', text: 'result == x' }
+    ])
+    free_call_child = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'x > 0' },
+      { kind: 'ensures', text: 'result == x' }
+    ])
+    free_call_child[:params][0][:name] = 'y'
+    assert_includes RubyVow::Analysis::Types.override_errors(free_call_base, free_call_child, TYPES),
+      'OVERRIDE_POSTCONDITION_WEAKENED'
+
+    unicode_base = method_signature(['String', 'Integer'], 'String', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'x == "雪" && second > 0' },
+      { kind: 'ensures', text: 'result == x' }
+    ])
+    unicode_base[:params][1][:name] = 'second'
+    unicode_child = method_signature(['String', 'Integer'], 'String', [
+      { kind: 'pure', text: '' }, { kind: 'requires', text: 'first == "雪" && rhs > 0' },
+      { kind: 'ensures', text: 'result == first' }
+    ])
+    unicode_child[:params][0][:name] = 'first'
+    unicode_child[:params][1][:name] = 'rhs'
+    assert_empty RubyVow::Analysis::Types.override_errors(unicode_base, unicode_child, TYPES)
+
+    malformed_base = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == x && (' }
+    ])
+    malformed_child = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == x && (' }
+    ])
+    malformed_child[:params][0][:name] = 'y'
+    assert_includes RubyVow::Analysis::Types.override_errors(malformed_base, malformed_child, TYPES),
+      'OVERRIDE_POSTCONDITION_WEAKENED'
+
+    opaque = 'record.item == :item && /item  value/.match?(input)'
+    assert_equal RubyVow::Analysis::Types.canonical_contract_text(opaque),
+      RubyVow::Analysis::Types.canonical_contract_text(opaque, 'item' => 'renamed')
+    assert_includes RubyVow::Analysis::Types.override_errors(
+      method_signature(['String'], 'Bool', [{ kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == /a  b/' }]),
+      method_signature(['String'], 'Bool', [{ kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == /a b/' }]), TYPES),
+      'OVERRIDE_POSTCONDITION_WEAKENED'
+    assert_includes RubyVow::Analysis::Types.override_errors(
+      method_signature(['String'], 'Bool', [{ kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == %q{a  b}' }]),
+      method_signature(['String'], 'Bool', [{ kind: 'pure', text: '' }, { kind: 'ensures', text: 'result == %q{a b}' }]), TYPES),
+      'OVERRIDE_POSTCONDITION_WEAKENED'
+  end
+
+  def test_override_effect_rows_and_exception_contracts_cannot_expand
+    base = method_signature(['Integer'], 'Integer', [
+      { kind: 'pure', text: '' }, { kind: 'reads', text: 'cache' },
+      { kind: 'writes', text: 'counter' }, { kind: 'fails', text: 'Missing' },
+      { kind: 'ensures', text: 'result == value' }
+    ])
+    child = method_signature(['Integer'], 'Integer', [
+      { kind: 'reads', text: 'cache, clock' }, { kind: 'writes', text: 'counter, log' },
+      { kind: 'fails', text: 'Missing, Invalid' }, { kind: 'ensures', text: 'result == value' }
+    ])
+    errors = RubyVow::Analysis::Types.override_errors(base, child, TYPES)
+    assert_includes errors, 'OVERRIDE_EFFECT_EXPANSION'
+    assert_includes errors, 'OVERRIDE_EXCEPTION_SET_EXPANDED'
+  end
+
+  def test_nonpure_override_effect_rows_require_complete_body_evidence
+    base = method_signature(['Integer'], 'Integer', [
+      { kind: 'reads', text: 'cache, config' }, { kind: 'writes', text: 'counter' },
+      { kind: 'fails', text: 'Missing' }, { kind: 'ensures', text: 'result == value' }
+    ])
+    child = method_signature(['Integer'], 'Integer', [
+      { kind: 'reads', text: 'cache' }, { kind: 'fails', text: 'Missing' },
+      { kind: 'ensures', text: 'result == value' }
+    ])
+    base[:effects] = { needs: [], reads: ['cache'], writes: [], fails: [], unknown: false, nondeterminism: false }
+    child[:effects] = { needs: [], reads: ['cache'], writes: [], fails: [], unknown: false, nondeterminism: false }
+    refute_includes RubyVow::Analysis::Types.override_errors(base, child, TYPES),
+      'OVERRIDE_EFFECTS_UNVERIFIABLE'
+
+    child[:effects][:unknown] = true
+    assert_includes RubyVow::Analysis::Types.override_errors(base, child, TYPES),
+      'OVERRIDE_EFFECTS_UNVERIFIABLE'
+    child[:effects][:unknown] = false
+    child[:effects][:nondeterminism] = true
+    assert_includes RubyVow::Analysis::Types.override_errors(base, child, TYPES),
+      'OVERRIDE_EFFECTS_UNVERIFIABLE'
+  end
+
   def test_boundary_revalidates_refinement_and_mutable_collection_after_call
     positive = RubyVow::Runtime::BoundaryMonitor.new(name: 'positive',
       parameters: { value: 'Positive' }, requires: [], ensures: [], return_type: 'Positive', types: TYPES)
