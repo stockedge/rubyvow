@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "rubyvow/analysis/trace_properties"
+require "rubyvow/runtime/scheduler_replay"
 
 class T45TracePropertiesTest < Minitest::Test
   A = RubyVow::Analysis::TraceProperties
@@ -56,6 +57,75 @@ class T45TracePropertiesTest < Minitest::Test
     assert_equal "REFUTED", extra.fetch("status")
   end
 
+  def test_conformance_records_real_and_virtual_scheduler_provenance_separately
+    real_bytes = "real-fixture"
+    real = RubyVow::Runtime::SchedulerReplay.capture(program_bytes: real_bytes, limit: 1) { |_scope| :ok }
+    assert_equal "TESTED", real.fetch("status")
+    real_input = { "property" => "conformance", "model_trace" => real.fetch("events"),
+                   "observed_trace" => real.fetch("events"), "observed_receipt" => real,
+                   "observed_program_bytes" => real_bytes }
+    real_report = A.analyze(real_input)
+    assert_equal "TESTED", real_report.fetch("status")
+    assert_equal "claimed_real_scheduler:CRuby_threads", real_report.dig("provenance", "observed")
+    assert_equal "program_digest_bound_unverified_receipt", real_report.fetch("provenance_basis")
+    assert_equal "UNKNOWN", A.analyze(real_input.merge("observed_program_bytes" => "changed-program")).fetch("status")
+
+    virtual_bytes = "virtual-fixture"
+    virtual_schedule = [{ "time" => 0, "kind" => "tick", "payload" => { "n" => 1 } }]
+    virtual_scheduler = RubyVow::Runtime::VirtualScheduler.new(
+      program_digest: Digest::SHA256.hexdigest(virtual_bytes), seed: 4
+    )
+    virtual_schedule.each do |event|
+      virtual_scheduler.schedule(time: event.fetch("time"), kind: event.fetch("kind"), payload: event.fetch("payload"))
+    end
+    virtual_scheduler.run
+    virtual = virtual_scheduler.snapshot
+    virtual_input = { "property" => "conformance", "model_trace" => virtual.fetch("trace"),
+                      "observed_trace" => virtual.fetch("trace"), "observed_receipt" => virtual,
+                      "observed_program_bytes" => virtual_bytes,
+                      "observed_virtual_schedule" => virtual_schedule,
+                      "observed_virtual_choices" => [], "observed_virtual_max_events" => 100 }
+    virtual_report = A.analyze(virtual_input)
+    assert_equal "TESTED", virtual_report.fetch("status")
+    assert_equal "virtual_scheduler", virtual_report.dig("provenance", "observed")
+    assert_equal "independently_replayed_virtual_schedule", virtual_report.fetch("provenance_basis")
+    refute_equal real_report.dig("provenance", "observed"), virtual_report.dig("provenance", "observed")
+
+    tie_schedule = [{ "time" => 1, "kind" => "left" }, { "time" => 1, "kind" => "right" }]
+    tie_scheduler = RubyVow::Runtime::VirtualScheduler.new(
+      program_digest: Digest::SHA256.hexdigest(virtual_bytes), seed: 8, choices: [1]
+    )
+    tie_schedule.each { |event| tie_scheduler.schedule(time: event.fetch("time"), kind: event.fetch("kind")) }
+    tie_scheduler.run
+    tie_receipt = tie_scheduler.snapshot
+    tie_input = { "property" => "conformance", "model_trace" => tie_receipt.fetch("trace"),
+                  "observed_trace" => tie_receipt.fetch("trace"), "observed_receipt" => tie_receipt,
+                  "observed_program_bytes" => virtual_bytes, "observed_virtual_schedule" => tie_schedule,
+                  "observed_virtual_choices" => [1], "observed_virtual_max_events" => 100 }
+    assert_equal "TESTED", A.analyze(tie_input).fetch("status")
+    altered_tie = tie_receipt.merge("trace" => tie_receipt.fetch("trace").reverse)
+    altered_input = tie_input.merge("model_trace" => altered_tie.fetch("trace"),
+                                   "observed_trace" => altered_tie.fetch("trace"),
+                                   "observed_receipt" => altered_tie)
+    assert_equal "UNKNOWN", A.analyze(altered_input).fetch("status")
+
+    missing_policy = A.analyze(virtual_input.reject { |key, _value| key == "observed_virtual_choices" })
+    assert_equal "TESTED", missing_policy.fetch("status")
+    assert_equal "claimed_virtual_scheduler", missing_policy.dig("provenance", "observed")
+    assert_equal "receipt_self_consistency_only", missing_policy.fetch("provenance_basis")
+    missing_receipt_field = virtual.merge("choices" => nil)
+    assert_equal "UNKNOWN", A.analyze(virtual_input.merge("observed_receipt" => missing_receipt_field)).fetch("status")
+
+    forged_kind = real.merge("kind" => "rubyvow_virtual_schedule")
+    assert_equal "UNKNOWN", A.analyze(real_input.merge("observed_receipt" => forged_kind)).fetch("status")
+
+    altered_tail = real.merge("events" => real.fetch("events") + [{ "sequence" => real.fetch("events").length,
+                                                                       "kind" => "unreported_tail" }])
+    mismatch = A.analyze(real_input.merge("observed_receipt" => altered_tail))
+    assert_equal "REFUTED", mismatch.fetch("status")
+    assert_equal "CONFORMANCE_RECEIPT_MISMATCH", mismatch.fetch("errors").first.fetch("code")
+  end
+
   def test_linearizability_keeps_incomplete_and_truncated_histories_unknown
     linear = [{ "op" => "increment", "invoke" => 0, "complete" => 3, "result" => 1 },
               { "op" => "increment", "invoke" => 1, "complete" => 2, "result" => 2 }]
@@ -75,6 +145,12 @@ class T45TracePropertiesTest < Minitest::Test
     assert_equal "UNKNOWN", incomplete.fetch("status")
     truncated = A.analyze("property" => "linearizability", "history" => lost_update, "max_orders" => 1)
     assert_equal "UNKNOWN", truncated.fetch("status")
+    impossible_interval = A.analyze(
+      "property" => "linearizability",
+      "history" => [{ "op" => "increment", "invoke" => 3, "complete" => 2, "result" => 1 }]
+    )
+    assert_equal "UNKNOWN", impossible_interval.fetch("status")
+    assert_equal "LINEAR_INVALID_INTERVAL", impossible_interval.fetch("errors").first.fetch("code")
   end
 
   def test_replay_rejects_mutated_input_and_appended_trailing_event

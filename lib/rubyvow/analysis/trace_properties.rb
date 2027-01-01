@@ -2,6 +2,7 @@
 
 require "digest"
 require "json"
+require_relative "../runtime/tasks"
 
 module RubyVow
   module Analysis
@@ -129,9 +130,27 @@ module RubyVow
         model = input["model_trace"]
         observed = input["observed_trace"]
         return result("UNKNOWN", [], [{ "code" => "CONFORMANCE_SHAPE", "message" => "both trace arrays are required" }]) unless model.is_a?(Array) && observed.is_a?(Array)
+        provenance = { "model" => "submitted_model_trace", "observed" => "submitted_event_array" }
+        provenance_basis = "submitted_finite_event_arrays"
+        if input.key?("observed_receipt")
+          receipt = input["observed_receipt"]
+          source, receipt_events, verification = scheduler_receipt_events(receipt, input)
+          unless source
+            return result("UNKNOWN", [], [{ "code" => "CONFORMANCE_RECEIPT_INVALID",
+                                            "message" => "receipt, program bytes, or exact virtual replay did not validate" }])
+          end
+          unless observed == receipt_events
+            return result("REFUTED", [obligation("conformance", "the supplied observed trace is the scheduler receipt trace", "REFUTED")],
+                          [{ "code" => "CONFORMANCE_RECEIPT_MISMATCH", "message" => "observed trace differs from its scheduler receipt" }],
+                          "provenance" => { "observed" => source })
+          end
+          provenance["observed"] = source
+          provenance_basis = verification
+        end
         if model == observed
           result("TESTED", [obligation("conformance", "observed trace and model trace correspond in both directions", "TESTED")], [],
                  "model_events" => model.length, "observed_events" => observed.length,
+                 "provenance" => provenance, "provenance_basis" => provenance_basis,
                  "search" => { "domain" => "submitted_finite_event_lists", "randomized" => false,
                                "pruning" => [] })
         else
@@ -140,11 +159,60 @@ module RubyVow
                  [{ "code" => "CONFORMANCE_COUNTEREXAMPLE", "index" => mismatch,
                     "model_event" => model[mismatch], "observed_event" => observed[mismatch] }],
                  "model_events" => model.length, "observed_events" => observed.length,
+                 "provenance" => provenance, "provenance_basis" => provenance_basis,
                  "search" => { "domain" => "submitted_finite_event_lists", "randomized" => false,
                                "pruning" => [] })
         end
       end
       private_class_method :conformance
+
+      def scheduler_receipt_events(receipt, input)
+        program_bytes = input["observed_program_bytes"]
+        return [nil, nil] unless receipt.is_a?(Hash) && receipt["status"] == "TESTED" &&
+          receipt["program_digest"].is_a?(String) && !receipt["program_digest"].empty? &&
+          program_bytes.is_a?(String) && Digest::SHA256.hexdigest(program_bytes) == receipt["program_digest"]
+        case receipt["kind"]
+        when "rubyvow_real_scheduler_run"
+          return [nil, nil] unless receipt["scheduler"] == "CRuby_threads" && receipt["all_tasks_joined"] == true && receipt["events"].is_a?(Array)
+          ["claimed_real_scheduler:CRuby_threads", receipt["events"], "program_digest_bound_unverified_receipt"]
+        when "rubyvow_virtual_schedule"
+          return [nil, nil] unless receipt["trace"].is_a?(Array)
+          if input.key?("observed_virtual_schedule") && input.key?("observed_virtual_choices") &&
+             input.key?("observed_virtual_max_events")
+            return [nil, nil] unless virtual_receipt_replays?(receipt,
+              schedule: input["observed_virtual_schedule"], choices: input["observed_virtual_choices"],
+              max_events: input["observed_virtual_max_events"])
+            ["virtual_scheduler", receipt["trace"], "independently_replayed_virtual_schedule"]
+          else
+            ["claimed_virtual_scheduler", receipt["trace"], "receipt_self_consistency_only"]
+          end
+        else
+          [nil, nil]
+        end
+      end
+      private_class_method :scheduler_receipt_events
+
+      def virtual_receipt_replays?(receipt, schedule:, choices:, max_events:)
+        trace = receipt["trace"]
+        return false unless trace.is_a?(Array) && schedule.is_a?(Array) &&
+          schedule.all? { |event| event.is_a?(Hash) && event["time"].is_a?(Integer) && event["kind"].is_a?(String) } &&
+          choices.is_a?(Array) && choices.all? { |choice| choice.is_a?(Integer) } &&
+          max_events.is_a?(Integer) && max_events.positive? && receipt.fetch("randomized", false) == false &&
+          receipt["seed"].is_a?(Integer) && receipt["max_events"].is_a?(Integer) &&
+          receipt["max_events"] == max_events && receipt["choices"] == choices &&
+          trace.all? { |event| event.is_a?(Hash) && event["time"].is_a?(Integer) && event["kind"].is_a?(String) }
+        scheduler = RubyVow::Runtime::VirtualScheduler.new(
+          program_digest: receipt.fetch("program_digest"), seed: receipt.fetch("seed"),
+          max_events: max_events, choices: choices
+        )
+        schedule.each do |event|
+          scheduler.schedule(time: event.fetch("time"), kind: event.fetch("kind"), payload: event["payload"])
+        end
+        scheduler.replay(receipt).fetch("status") == "TESTED"
+      rescue StandardError
+        false
+      end
+      private_class_method :virtual_receipt_replays?
 
       def linearizability(input)
         history = input["history"]
@@ -163,6 +231,10 @@ module RubyVow
         unless history.all? { |call| call["complete"].is_a?(Integer) }
           return result("UNKNOWN", [obligation("linearizability", "every operation has a completion and result", "UNKNOWN")],
                         [{ "code" => "LINEAR_INCOMPLETE_CALL", "message" => "incomplete calls are retained as unknown" }])
+        end
+        if history.any? { |call| call.fetch("complete") < call.fetch("invoke") }
+          return result("UNKNOWN", [obligation("linearizability", "each call completes no earlier than invocation", "UNKNOWN")],
+                        [{ "code" => "LINEAR_INVALID_INTERVAL", "message" => "a call completion precedes its invocation" }])
         end
         precedence = history.each_index.flat_map do |left|
           history.each_index.filter_map do |right|
