@@ -60,6 +60,7 @@ module RubyVow
       test/build_effect_rows_test.rb
       test/analysis/types_test.rb
       test/analysis/contract_synthesis_test.rb
+      test/analysis/property_cli_test.rb
       test/analysis/contract_repair_test.rb
       test/frontend_lexical_preservation_test.rb
       test/frontend_effect_rows_test.rb

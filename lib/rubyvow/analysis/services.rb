@@ -209,8 +209,8 @@ module RubyVow
           release = provider["release"]
           if !!acquire != !!release
             errors << issue("RESOURCE_PAIR", "#{name} must declare acquire and release together", "REFUTED")
-          elsif acquire && provider["wrapper"]
-            if !provider["wrapper_for"] || !needs.include?(provider["wrapper_for"])
+          elsif acquire
+            if provider["wrapper"] && (!provider["wrapper_for"] || !needs.include?(provider["wrapper_for"]))
               errors << issue("RESOURCE_WRAPPER", "#{name} wrapper must acquire its declared wrapped service", "REFUTED")
             end
             if normalize_effects(provider["acquire_effects"]).nil? || normalize_effects(provider["release_effects"]).nil?
@@ -274,10 +274,16 @@ module RubyVow
         bound_names = bindings.filter_map { |binding| binding["service"] if binding.is_a?(Hash) }
         bindings.each do |binding|
           next unless binding.is_a?(Hash) && (provider = providers[binding["service"]])
-          if allowed.nil? || !provider["root"].is_a?(String)
-            errors << issue("PROVIDE_ROOT_UNKNOWN", "scope #{index} or provider #{provider['name']} lacks a declared authority root", "UNKNOWN")
-          elsif !allowed.include?(provider["root"])
-            errors << issue("PROVIDE_ROOT", "#{provider['name']} is not allowed to introduce effects at this root", "REFUTED")
+          reachable = provider_closure(provider, providers)
+          reachable.each do |dependency|
+            declared_effects = authority_effects(dependency)
+            next unless declared_effects
+            next unless %w[reads writes fails].any? { |key| !declared_effects.fetch(key).empty? }
+            if allowed.nil? || !dependency["root"].is_a?(String)
+              errors << issue("PROVIDE_ROOT_UNKNOWN", "scope #{index} or provider #{dependency['name']} lacks a declared authority root", "UNKNOWN")
+            elsif !allowed.include?(dependency["root"])
+              errors << issue("PROVIDE_ROOT", "#{dependency['name']} is not allowed to introduce effects at this root", "REFUTED")
+            end
           end
           provider_effects = effective_provider_effects(provider, providers, [])
           if provider_effects.nil?
@@ -502,6 +508,38 @@ module RubyVow
         effects
       end
       private_class_method :effective_provider_effects
+
+      def provider_closure(provider, providers, seen = {})
+        return [] if seen[provider.fetch("name")]
+        seen[provider.fetch("name")] = true
+        [provider] + Array(provider["needs"]).flat_map do |name|
+          dependency = providers[name]
+          dependency ? provider_closure(dependency, providers, seen) : []
+        end
+      end
+      private_class_method :provider_closure
+
+      def authority_effects(provider)
+        effects = normalize_effects(provider["effects"] || empty_effects)
+        return nil unless effects
+        if provider["acquire"] || provider["release"]
+          acquire = normalize_effects(provider["acquire_effects"])
+          release = normalize_effects(provider["release_effects"])
+          return nil unless acquire && release
+          merge_effects!(effects, acquire)
+          merge_effects!(effects, release)
+        end
+        operations = provider["operations"] || {}
+        return nil unless operations.is_a?(Hash)
+        operations.each_value do |operation|
+          return nil unless operation.is_a?(Hash)
+          operation_effects = normalize_effects(operation["effects"] || empty_effects)
+          return nil unless operation_effects
+          merge_effects!(effects, operation_effects)
+        end
+        effects
+      end
+      private_class_method :authority_effects
 
       def empty_effects
         { "needs" => [], "reads" => [], "writes" => [], "fails" => [],

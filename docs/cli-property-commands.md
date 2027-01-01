@@ -4,7 +4,7 @@ These commands accept UTF-8 JSON files and emit JSON with `--format json`. They 
 
 ## Seeded property testing
 
-`pbt` samples integer and Boolean generators with a fixed seed. It records the seed, run limit, number generated, rejected count, original failing input, and a smaller failing input when it can find one.
+`pbt` samples integer and Boolean generators with a fixed seed. It records the generator definitions, seed, run limit, generated and discarded counts, original failing input, shrunken input, shrink-step count, and concrete replay results for both inputs. The current generator forms have no discard predicate, so the discarded count is zero. Replaying a counterexample validates generator domains and property digest, checks that both inputs fail, then recomputes the deterministic shrink and checks its result and step count.
 
 ```json
 {
@@ -17,11 +17,11 @@ These commands accept UTF-8 JSON files and emit JSON with `--format json`. They 
 
 The seed can be supplied on the command line with `--seed`; `--runs` overrides the manifest limit. Integer bounds are inclusive. Boolean generators use both `true` and `false`. A generated counterexample returns `REFUTED` and exit 1. A run with no counterexample returns `TESTED` and exit 0. Neither status is a proof.
 
-`counterexample REPORT.json` checks the report's property digest and re-evaluates its recorded shrunk input. It returns `REFUTED` only when that same expression fails on the recorded input. It does not certify that the input is globally minimal.
+`counterexample REPORT.json` validates the report's property digest and generator domains, reruns its fixed-seed sample, checks that original and shrunk inputs fail, and recomputes the deterministic shrink. It returns `REFUTED` only when the recorded evidence matches. It does not certify global minimality.
 
 ## Finite model checking
 
-`model-check` enumerates every state in the declared integer ranges, up to 100,000 combinations. A clean enumeration returns `BOUNDED` and exit 3. A failing state returns `REFUTED` and exit 1. The result includes the number of states examined and remains incomplete with respect to inputs outside those ranges. `verify` does not read or consume a model-check result.
+`model-check` enumerates states in the declared integer ranges, up to 100,000 combinations, and stops at the first failing state. A clean enumeration returns `BOUNDED` and exit 3 only when `explored == search_limit` and `enumeration_complete` is true. A failing state returns `REFUTED` and exit 1 with the exact states examined through that counterexample. Finite model reports can be replayed with `counterexample`; replay recomputes the bounded enumeration and rejects altered state counts or counterexamples. The result remains incomplete with respect to inputs outside those ranges. `verify` does not read or consume a model-check result.
 
 ## Offline synthesis
 

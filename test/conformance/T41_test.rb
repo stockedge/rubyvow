@@ -221,6 +221,50 @@ class T41ServiceLayersTest < Minitest::Test
     assert_equal "REFUTED", Analysis.analyze(manifest).fetch("status"), "weaker implementation guarantee is rejected"
   end
 
+  def test_transitive_authority_is_checked_and_every_acquired_provider_declares_lifecycle_effects
+    manifest = {
+      services: [{ name: "App::Store", operations: {
+        "put" => { requires: "key != nil", ensures: "result == true", effects: {} }
+      } }],
+      providers: [
+        { name: "App::Store", needs: ["App::Database"], root: "rails_boot", effects: {},
+          acquire: true, release: true,
+          acquire_effects: {}, release_effects: {},
+          operations: { "put" => { requires: "key != nil", ensures: "result == true", effects: {} } } },
+        { name: "App::Database", needs: [], root: "rails_boot", effects: { writes: ["records"] },
+          acquire: true, release: true, operations: {} }
+      ],
+      scopes: [{ bindings: [{ service: "App::Store" }], allowed_roots: ["rails_boot"],
+                 declared_effects: { writes: ["records"] } }]
+    }
+    result = Analysis.analyze(manifest)
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_includes result.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_EFFECT_UNKNOWN"
+
+    manifest[:providers][1][:acquire_effects] = {}
+    manifest[:providers][1][:release_effects] = {}
+    result = Analysis.analyze(manifest)
+    assert_equal "TESTED", result.fetch("status")
+
+    manifest[:providers][1][:root] = "raw_socket"
+    result = Analysis.analyze(manifest)
+    assert_equal "REFUTED", result.fetch("status")
+    assert_includes result.fetch("errors").map { |error| error.fetch("code") }, "PROVIDE_ROOT"
+
+    manifest[:providers][1][:effects] = {}
+    manifest[:providers][1][:acquire_effects] = { writes: ["records"] }
+    result = Analysis.analyze(manifest)
+    assert_equal "REFUTED", result.fetch("status")
+    assert_includes result.fetch("errors").map { |error| error.fetch("code") }, "PROVIDE_ROOT",
+      "lifecycle-only IO effects still require an allowed authority root"
+
+    manifest[:providers][1][:root] = nil
+    manifest[:providers][1][:effects] = {}
+    manifest[:providers][1][:acquire_effects] = {}
+    manifest[:scopes][0][:declared_effects] = {}
+    assert_equal "TESTED", Analysis.analyze(manifest).fetch("status"), "pure dependencies do not require authority roots"
+  end
+
   def test_real_rails_database_runs_through_three_services_and_two_wrappers
     ruby = ENV["RUBYVOW_RUBY"]
     assert ruby && File.file?(ruby), "T41 requires RUBYVOW_RUBY for its real Rails service fixture"
