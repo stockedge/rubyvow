@@ -11,6 +11,8 @@ class T43ResultOptionTest < Minitest::Test
   INTEGRATION = "test/integration/rv31_result_rails_integration_test.rb"
 
   def test_ok_some_none_and_err_keep_nil_false_and_error_distinct
+    assert_nil R.unwrap!(R.attempt { nil })
+    assert_equal false, R.unwrap!(R.attempt { false })
     assert_nil R.unwrap!(R::Ok.new(nil))
     assert_equal false, R.unwrap!(R::Ok.new(false))
     assert_instance_of R::Some, R::Some.new(nil)
@@ -29,7 +31,12 @@ class T43ResultOptionTest < Minitest::Test
     raised = assert_raises(child) { R.unwrap!(captured) }
     assert_same captured.error, raised
     assert_raises(RuntimeError) { R.attempt(ArgumentError) { raise "not selected" } }
+    assert_raises(Interrupt) { R.attempt(StandardError) { raise Interrupt, "outside StandardError" } }
+    assert_raises(ArgumentError) { R.attempt }
+    assert_raises(ArgumentError) { R.attempt(ArgumentError) }
     assert_raises(ArgumentError) { R.unwrap!(R::Some.new(false)) }
+    invalid_error = assert_raises(ArgumentError) { R.unwrap!(R::Err.new(:not_an_exception)) }
+    assert_match(/cannot be unwrapped/, invalid_error.message)
     assert_raises(ArgumentError) { R.attempt(Exception) { raise "invalid catcher" } }
   end
 
@@ -41,6 +48,18 @@ class T43ResultOptionTest < Minitest::Test
     assert_equal :handled, R.or_else(R::Err.new(:bad)) { |error| count += 1; error == :bad ? :handled : :wrong }
     assert_equal :missing, R.or_else(R::None.instance) { count += 1; :missing }
     assert_equal 2, count
+    assert_raises(ArgumentError) { R.or_else(R::Err.new(:bad)) }
+    assert_raises(ArgumentError) { R.or_else(R::None.instance) }
+    fallback_error = RuntimeError.new("fallback failed")
+    raised = assert_raises(RuntimeError) { R.or_else(R::Err.new(:bad)) { raise fallback_error } }
+    assert_same fallback_error, raised
+  end
+
+  def test_discard_error_requires_a_useful_reason
+    result = R::Err.new(:expected_error_value)
+    assert_equal "handled by caller", R.discard_error(result, reason: "handled by caller")
+    assert_raises(ArgumentError) { R.discard_error(result, reason: "  \t\n") }
+    assert_raises(ArgumentError) { R.discard_error(R::Ok.new(1), reason: "ignored") }
   end
 
   def test_err_is_a_normal_transaction_result_but_unwrap_exception_rolls_back

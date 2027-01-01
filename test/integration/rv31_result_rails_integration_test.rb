@@ -20,21 +20,35 @@ class RV31ResultRailsIntegrationTest < Minitest::Test
     end
     class ResultCheck < ActiveRecord::Base; end
 
-    failed = RubyVow::Runtime::Result.attempt(ArgumentError) { raise ArgumentError, "expected" }
-    ResultCheck.transaction { ResultCheck.create!(name: "err-as-value") }
-    abort "Err changed transaction outcome" unless failed.is_a?(RubyVow::Runtime::Result::Err) && ResultCheck.exists?(name: "err-as-value")
+    captured = ResultCheck.transaction do
+      ResultCheck.create!(name: "err-as-value")
+      RubyVow::Runtime::Result.attempt(ArgumentError) { raise ArgumentError, "expected" }
+    end
+    abort "attempt did not return Err" unless captured.is_a?(RubyVow::Runtime::Result::Err)
+    abort "Err value incorrectly rolled back transaction" unless ResultCheck.exists?(name: "err-as-value")
 
     begin
       ResultCheck.transaction do
         ResultCheck.create!(name: "unwrap-exception")
-        RubyVow::Runtime::Result.unwrap!(failed)
+        RubyVow::Runtime::Result.unwrap!(captured)
       end
       abort "unwrap! did not rethrow Err"
     rescue ArgumentError => error
       abort "wrong unwrap! error" unless error.message == "expected"
     end
     abort "unwrap! exception did not rollback" if ResultCheck.exists?(name: "unwrap-exception")
-    puts "ERR_COMMITS=1 UNWRAP_ROLLS_BACK=1 FALLBACK=ONCE"
+
+    begin
+      ResultCheck.transaction do
+        ResultCheck.create!(name: "unselected-exception")
+        RubyVow::Runtime::Result.attempt(ArgumentError) { raise "not selected" }
+      end
+      abort "unselected exception did not propagate"
+    rescue RuntimeError => error
+      abort "wrong unselected exception" unless error.message == "not selected"
+    end
+    abort "unselected exception did not rollback" if ResultCheck.exists?(name: "unselected-exception")
+    puts "ERR_COMMITS=1 UNWRAP_ROLLS_BACK=1 UNSELECTED_ROLLS_BACK=1"
   RUBY
 
   def test_err_value_commits_but_unwrap_exception_rolls_back_in_real_rails
@@ -44,7 +58,7 @@ class RV31ResultRailsIntegrationTest < Minitest::Test
       FileUtils.cp_r(FIXTURE, app)
       out, err, status = Open3.capture3(ruby, "-I", ROOT.join("lib").to_s, "-e", HARNESS, app)
       assert status.success?, "real Rails result harness failed:\n#{err}\n#{out}"
-      assert_match(/ERR_COMMITS=1 UNWRAP_ROLLS_BACK=1 FALLBACK=ONCE/, out)
+      assert_match(/ERR_COMMITS=1 UNWRAP_ROLLS_BACK=1 UNSELECTED_ROLLS_BACK=1/, out)
     end
   end
 end

@@ -26,10 +26,11 @@ module RubyVow
 
       module_function
 
-      def attempt(error_class = StandardError)
+      def attempt(error_class = StandardError, &block)
         validate_error_class!(error_class)
+        raise ArgumentError, "attempt requires a block" unless block
         begin
-          Ok.new(yield)
+          Ok.new(block.call)
         rescue error_class => error
           Err.new(error)
         end
@@ -37,20 +38,29 @@ module RubyVow
 
       def unwrap!(result)
         return result.value if result.is_a?(Ok)
-        raise result.error if result.is_a?(Err)
+        if result.is_a?(Err)
+          raise result.error if result.error.is_a?(Exception)
+          raise ArgumentError, "Err value is not an Exception and cannot be unwrapped"
+        end
         raise ArgumentError, "expected Result::Ok or Result::Err"
       end
 
       def or_else(result)
         return result.value if result.is_a?(Ok)
         return result.value if result.is_a?(Some)
-        return yield(result.error) if result.is_a?(Err)
-        return yield if result.is_a?(None)
+        if result.is_a?(Err)
+          raise ArgumentError, "or_else requires a fallback block for Err" unless block_given?
+          return yield(result.error)
+        end
+        if result.is_a?(None)
+          raise ArgumentError, "or_else requires a fallback block for None" unless block_given?
+          return yield
+        end
         raise ArgumentError, "expected Result/Option value"
       end
 
       def discard_error(result, reason:)
-        raise ArgumentError, "reason must be a non-empty String" unless reason.is_a?(String) && !reason.empty?
+        raise ArgumentError, "reason must be a non-empty String" unless reason.is_a?(String) && !reason.strip.empty?
         raise ArgumentError, "expected Result::Err" unless result.is_a?(Err)
         reason
       end
