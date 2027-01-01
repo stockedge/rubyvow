@@ -2,7 +2,9 @@
 
 require "minitest/autorun"
 require "json"
+require "stringio"
 require "tmpdir"
+require_relative "../../lib/rubyvow/lsp"
 require_relative "../support/installed_rubyvow"
 
 class NamedInstalledLspProtocolTest < Minitest::Test
@@ -35,6 +37,52 @@ class NamedInstalledLspProtocolTest < Minitest::Test
       malformed = "Content-Length: #{body.bytesize + 1}\r\n\r\n#{body}"
       _malformed_out, _malformed_err, malformed_process = invoke.call("lsp", stdin: malformed)
       assert_equal 4, malformed_process.exitstatus
+    end
+  end
+
+  def test_multibyte_frame_uses_utf8_byte_length
+    output = StringIO.new(encoding: Encoding::BINARY)
+    RubyVow::LSP.write_frame(output, Mutex.new, { "jsonrpc" => "2.0", "id" => 8, "result" => "日本語" })
+    frame = output.string
+    header, body = frame.split("\r\n\r\n", 2)
+    assert_equal 1, header.scan(/Content-Length:/).length
+    length = Integer(header[/Content-Length: (\d+)/, 1])
+    assert_equal length, body.bytesize
+    assert_equal "日本語", JSON.parse(body).fetch("result")
+  end
+
+  def test_invalid_params_returns_error_and_duplicate_length_is_rejected
+    with_installed_rubyvow do |invoke, _gem_root|
+      stdout, stderr, process = invoke.call("lsp", stdin: stream([
+        { "jsonrpc" => "2.0", "id" => 5, "method" => "initialize", "params" => [] },
+        { "jsonrpc" => "2.0", "id" => 6, "method" => "shutdown", "params" => {} },
+        { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+      ]))
+      assert process.success?, stderr
+      messages = parse_frames(stdout)
+      assert_equal(-32602, messages.find { |message| message["id"] == 5 }.dig("error", "code"))
+      assert_nil messages.find { |message| message["id"] == 6 }.fetch("result")
+
+      body = JSON.generate("jsonrpc" => "2.0", "id" => 7, "method" => "shutdown")
+      malformed = "Content-Length: #{body.bytesize}\r\nContent-Length: #{body.bytesize}\r\n\r\n#{body}"
+      _out, _err, malformed_process = invoke.call("lsp", stdin: malformed)
+      assert_equal 4, malformed_process.exitstatus
+    end
+  end
+
+  def test_null_lifecycle_params_and_legacy_utf8_charset_are_accepted
+    with_installed_rubyvow do |invoke, _gem_root|
+      messages = [
+        { "jsonrpc" => "2.0", "id" => 10, "method" => "shutdown", "params" => nil },
+        { "jsonrpc" => "2.0", "method" => "exit", "params" => nil }
+      ]
+      input = messages.map do |message|
+        body = JSON.generate(message)
+        "Content-Length: #{body.bytesize}\r\nContent-Type: application/vscode-jsonrpc; charset=utf8\r\n\r\n#{body}"
+      end.join
+      stdout, stderr, process = invoke.call("lsp", stdin: input)
+      assert process.success?, stderr
+      assert_equal [10], parse_frames(stdout).map { |message| message["id"] }
     end
   end
 

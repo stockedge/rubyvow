@@ -77,7 +77,8 @@ module RubyVow
     ].freeze
     NAMED_SUITE_ADDITIONAL_TESTS = {
       "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb test/runtime/ractor_ownership_test.rb],
-      "ownership" => %w[test/conformance/T29_exception_unwinding_regression_test.rb]
+      "ownership" => %w[test/conformance/T29_exception_unwinding_regression_test.rb],
+      "lsp" => %w[test/lsp_adjudication_test.rb]
     }.freeze
     NAMED_SUITE_NESTED_TESTS = {
       "concurrency" => %w[test/conformance/T34_test.rb test/integration/rv22_concurrency_integration_test.rb],

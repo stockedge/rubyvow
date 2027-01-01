@@ -5,6 +5,7 @@ require "minitest/autorun"
 require "stringio"
 require "tmpdir"
 require "uri"
+require "timeout"
 require_relative "../../lib/rubyvow"
 require_relative "../../lib/rubyvow/acceptance"
 require_relative "../support/installed_rubyvow"
@@ -184,6 +185,61 @@ class T38LspConsumerTest < Minitest::Test
     assert_nil old.value
   end
 
+  def test_close_reopen_same_version_invalidates_pre_close_analysis
+    entered = Queue.new
+    release = Queue.new
+    analyzer = lambda do |_path, text|
+      if text == 'old'
+        entered << true
+        release.pop
+      end
+      { 'schema' => 2, 'status' => 'ERROR', 'errors' => [{ 'code' => text.upcase, 'line' => 1, 'byte_column' => 0 }] }
+    end
+    server = RubyVow::LSP::Server.new(analyzer: analyzer)
+    uri = 'file:///tmp/reopen.rbv'
+    old = Thread.new { server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => uri, 'version' => 1, 'text' => 'old' }) }
+    entered.pop
+    server.handle('textDocument/didClose', 'textDocument' => { 'uri' => uri })
+    current = server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => uri, 'version' => 1, 'text' => 'new' })
+    assert_equal 'NEW', current.dig('params', 'diagnostics', 0, 'code')
+    release << true
+    assert_nil old.value
+    assert_equal 'new', server.send(:current_document, uri).fetch(:text)
+  end
+
+  def test_ranged_content_changes_apply_sequentially_in_utf16_and_reject_invalid_ranges
+    server = RubyVow::LSP::Server.new(analyzer: ->(_path, text) { { 'schema' => 2, 'status' => 'ERROR', 'errors' => [{ 'code' => text, 'line' => 1, 'byte_column' => 0 }] } })
+    uri = 'file:///tmp/ranged.rbv'
+    server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => uri, 'version' => 1, 'text' => "a😀bc\ndef\n" })
+    changed = server.handle('textDocument/didChange', { 'textDocument' => { 'uri' => uri, 'version' => 2 },
+      'contentChanges' => [
+        { 'range' => { 'start' => { 'line' => 0, 'character' => 1 }, 'end' => { 'line' => 0, 'character' => 3 } }, 'text' => 'X' },
+        { 'range' => { 'start' => { 'line' => 1, 'character' => 0 }, 'end' => { 'line' => 1, 'character' => 3 } }, 'text' => 'ghi' }
+      ] })
+    assert_equal "aXbc\nghi\n", server.send(:current_document, uri).fetch(:text)
+    assert_equal "aXbc\nghi\n", changed.dig('params', 'diagnostics', 0, 'code')
+    invalid = server.handle('textDocument/didChange', { 'textDocument' => { 'uri' => uri, 'version' => 3 },
+      'contentChanges' => [{ 'range' => { 'start' => { 'line' => 0, 'character' => 9 }, 'end' => { 'line' => 0, 'character' => 10 } }, 'text' => 'bad' }] })
+    assert_nil invalid
+    assert_equal 2, server.send(:current_document, uri).fetch(:version)
+    assert_equal "aXbc\nghi\n", server.send(:current_document, uri).fetch(:text)
+  end
+
+  def test_unsaved_linked_source_marks_sidecar_analysis_stale
+    Dir.mktmpdir('rubyvow-lsp-linked') do |root|
+      source_path = File.join(root, 'source.rb')
+      sidecar_path = File.join(root, 'source.rbvs')
+      File.write(source_path, "def allowed?; true; end\n")
+      File.write(sidecar_path, "spec Source#allowed?\n")
+      server = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { { 'schema' => 2, 'status' => 'PROVED', 'errors' => [] } })
+      server.handle('initialize', 'rootUri' => file_uri(root))
+      server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => file_uri(source_path), 'version' => 1, 'text' => "def allowed?; false; end\n" })
+      result = server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => file_uri(sidecar_path), 'version' => 1, 'text' => File.read(sidecar_path) })
+      assert_equal 'STALE', result.dig('params', 'diagnostics', 0, 'code')
+      assert_includes result.dig('params', 'diagnostics', 0, 'message'), 'unsaved editor changes'
+    end
+  end
+
   def test_stdio_drops_stale_async_diagnostics_after_newer_buffer_version
     release_old = Queue.new
     analyzer = lambda do |_path, text|
@@ -211,6 +267,44 @@ class T38LspConsumerTest < Minitest::Test
     assert_equal 0, RubyVow::LSP.run(input: input, output: output, server: server)
     assert_includes output.string, "CURRENT_BUFFER"
     refute_includes output.string, "STALE_BUFFER"
+  end
+
+  def test_stdio_immediate_close_suppresses_inflight_diagnostics_and_finishes
+    entered = Queue.new
+    release = Queue.new
+    analyzer = lambda do |_path, text|
+      entered << text
+      release.pop
+      { "schema" => 2, "status" => "ERROR", "errors" => [{ "code" => "AFTER_CLOSE", "line" => 1, "byte_column" => 0 }] }
+    end
+    server = RubyVow::LSP::Server.new(analyzer: analyzer)
+    uri = "file:///tmp/close-race.rbv"
+    requests = [
+      { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => uri, "version" => 1, "text" => "blocked" } } },
+      { "jsonrpc" => "2.0", "method" => "textDocument/didClose", "params" => { "textDocument" => { "uri" => uri } } },
+      { "jsonrpc" => "2.0", "id" => 1, "method" => "shutdown", "params" => {} },
+      { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
+    ]
+    input = StringIO.new(requests.map do |request|
+      body = JSON.generate(request)
+      "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
+    end.join)
+    output = StringIO.new
+    run = Thread.new { RubyVow::LSP.run(input: input, output: output, server: server) }
+    assert_equal "blocked", entered.pop
+    Timeout.timeout(5) do
+      until server.instance_variable_get(:@lock).synchronize { server.instance_variable_get(:@epochs)[uri] > 1 }
+        Thread.pass
+      end
+    end
+    release << true
+    assert_equal 0, run.value
+    messages = parse_lsp_frames(output.string)
+    diagnostics = messages.select { |message| message["method"] == "textDocument/publishDiagnostics" }
+    assert_equal 1, diagnostics.length
+    assert_equal uri, diagnostics.first.dig("params", "uri")
+    assert_empty diagnostics.first.dig("params", "diagnostics")
+    assert messages.any? { |message| message["id"] == 1 }
   end
 
   def test_json_rpc_stdio_frames_and_shared_consumer_status
@@ -295,10 +389,12 @@ class T38LspConsumerTest < Minitest::Test
           { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => unicode_uri, "version" => 1, "text" => unicode_source } } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => source_uri, "version" => 2 }, "contentChanges" => [{ "text" => source + "# current\n" }] } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => source_uri, "version" => 1 }, "contentChanges" => [{ "text" => "stale text\n" }] } },
+          { "jsonrpc" => "2.0", "id" => 8, "method" => "textDocument/hover", "params" => { "textDocument" => { "uri" => source_uri }, "position" => { "line" => 1, "character" => 15 } } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didClose", "params" => { "textDocument" => { "uri" => source_uri } } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didOpen", "params" => { "textDocument" => { "uri" => repair_uri, "version" => 1, "text" => broken_source } } },
           { "jsonrpc" => "2.0", "id" => 7, "method" => "textDocument/codeAction", "params" => { "textDocument" => { "uri" => repair_uri }, "range" => { "start" => { "line" => 1, "character" => 11 }, "end" => { "line" => 1, "character" => 12 } }, "context" => { "diagnostics" => [] } } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didChange", "params" => { "textDocument" => { "uri" => repair_uri, "version" => 2 }, "contentChanges" => [{ "text" => repaired_source }] } },
+          { "jsonrpc" => "2.0", "id" => 9, "method" => "textDocument/hover", "params" => { "textDocument" => { "uri" => repair_uri }, "position" => { "line" => 1, "character" => 5 } } },
           { "jsonrpc" => "2.0", "method" => "textDocument/didClose", "params" => { "textDocument" => { "uri" => repair_uri } } },
           { "jsonrpc" => "2.0", "id" => 6, "method" => "shutdown", "params" => {} },
           { "jsonrpc" => "2.0", "method" => "exit", "params" => {} }
@@ -327,6 +423,8 @@ class T38LspConsumerTest < Minitest::Test
         refute actions.first.key?("edit"), "this build opens evidence review; it does not generate a source edit"
         inspection = messages.find { |message| message["id"] == 5 }.dig("result", "contents", "value")
         assert_includes inspection, "status"
+        assert_includes messages.find { |message| message["id"] == 8 }.dig("result", "contents", "value"), "RubyVow status:"
+        assert_includes messages.find { |message| message["id"] == 9 }.dig("result", "contents", "value"), "RubyVow status:"
         unicode_diagnostics = messages.find do |message|
           message["method"] == "textDocument/publishDiagnostics" && message.dig("params", "uri") == unicode_uri
         end.dig("params", "diagnostics")

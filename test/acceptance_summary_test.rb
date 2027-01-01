@@ -381,12 +381,14 @@ class AcceptanceSummaryTest < Minitest::Test
     expected = {
       "concurrency" => %w[test/named/concurrency_test.rb test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb test/runtime/ractor_ownership_test.rb],
       "linear" => %w[test/named/linear_test.rb],
-      "ownership" => %w[test/named/ownership_test.rb test/conformance/T29_exception_unwinding_regression_test.rb]
+      "ownership" => %w[test/named/ownership_test.rb test/conformance/T29_exception_unwinding_regression_test.rb],
+      "lsp" => %w[test/named/lsp_test.rb test/lsp_adjudication_test.rb]
     }
     nested = {
       "concurrency" => %w[test/conformance/T34_test.rb test/integration/rv22_concurrency_integration_test.rb],
       "linear" => %w[test/conformance/T42_test.rb],
-      "ownership" => %w[test/conformance/T29_test.rb]
+      "ownership" => %w[test/conformance/T29_test.rb],
+      "lsp" => []
     }
     %w[lib/rubyvow/build.rb lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb lib/rubyvow/runtime/ractor_ownership.rb
        lib/rubyvow/runtime/linear_resources.rb lib/rubyvow/analysis/linear_resources.rb].each do |path|

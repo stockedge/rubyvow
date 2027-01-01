@@ -115,6 +115,60 @@ class LspAdjudicationTest < Minitest::Test
     end
   end
 
+  def test_definition_uses_open_unsaved_sidecar_and_utf16_punctuation_position
+    Dir.mktmpdir('rubyvow-lsp-definition') do |root|
+      server = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { { 'status' => 'PROVED', 'errors' => [] } })
+      initialize_server(server, root)
+      caller_uri = file_uri(File.join(root, 'caller.rb'))
+      sidecar_uri = file_uri(File.join(root, 'contract.rbvs'))
+      server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => caller_uri, 'version' => 1,
+        'text' => "# 😀\nWidget.allowed?(x)\n" })
+      server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => sidecar_uri, 'version' => 1,
+        'text' => "spec Widget#allowed?\n" })
+      result = server.handle('textDocument/definition', 'textDocument' => { 'uri' => caller_uri },
+        'position' => { 'line' => 1, 'character' => 9 })
+      assert_equal sidecar_uri, result.first.fetch('uri')
+      assert_equal 12, result.first.dig('range', 'start', 'character')
+    end
+  end
+
+  def test_definition_ignores_comment_and_prefers_open_buffer_over_disk
+    Dir.mktmpdir('rubyvow-lsp-definition-comments') do |root|
+      disk = File.join(root, 'defs.rb')
+      File.write(disk, "def pick; end\n")
+      server = RubyVow::LSP::Server.new(analyzer: ->(_path, _text) { { 'status' => 'PROVED', 'errors' => [] } })
+      initialize_server(server, root)
+      caller_uri = file_uri(File.join(root, 'caller.rb'))
+      open_uri = file_uri(disk)
+      server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => caller_uri, 'version' => 1,
+        'text' => "# pick\npick()\n" })
+      server.handle('textDocument/didOpen', 'textDocument' => { 'uri' => open_uri, 'version' => 1,
+        'text' => "# def pick; end\ndef pick; end\ndef other; end\ndef pick?; end\n" })
+      result = server.handle('textDocument/definition', 'textDocument' => { 'uri' => caller_uri },
+        'position' => { 'line' => 1, 'character' => 1 })
+      assert_equal open_uri, result.first.fetch('uri')
+      assert_equal 1, result.first.dig('range', 'start', 'line')
+    end
+  end
+
+  def test_hover_scopes_contract_and_effect_details_to_selected_method
+    server = RubyVow::LSP::Server.new
+    report = { 'status' => 'REFUTED', 'contracts' => [
+      { 'method' => 'Widget#allow?', 'claim' => 'allowed' }, { 'method' => 'Widget#deny?', 'claim' => 'denied' }
+    ], 'obligations' => [
+      { 'method' => 'Widget#allow?', 'scope' => 'local', 'counterexample' => { 'x' => 0 }, 'effects' => ['reads'] },
+      { 'method' => 'Widget#deny?', 'scope' => 'remote', 'counterexample' => { 'x' => 1 } }
+    ], 'expiry_reasons' => ['SOURCE_DIGEST_CHANGED'] }
+    doc = { text: "Widget.allow?\n", status: 'REFUTED', message: 'evidence', report: report }
+    value = server.send(:hover_content, doc, { 'line' => 0, 'character' => 8 })
+    assert_includes value, 'allowed'
+    assert_includes value, 'local'
+    assert_includes value, '"x":0'
+    assert_includes value, 'SOURCE_DIGEST_CHANGED'
+    refute_includes value, 'denied'
+    refute_includes value, 'remote'
+  end
+
   private
 
   def initialize_server(server, root)
