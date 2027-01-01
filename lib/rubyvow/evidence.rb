@@ -195,23 +195,46 @@ module RubyVow
     def self.sanitized_failure_diagnostics(result)
       return [] unless result[:failed].to_i.positive?
 
-      output = result[:output].to_s
-      diagnostics = output.scan(/^\s*\d+\)\s+(Failure|Error):\s*\n[^\n]*?\[([^\]\r\n]+):(\d+)\]:?/m).filter_map do |kind, raw_path, line|
-        normalized = raw_path.tr('\\', '/')
-        relative = normalized[/((?:\A|\/)test\/[A-Za-z0-9_.\/-]+\.rb)\z/, 1]
-        next unless relative
-        relative = relative.delete_prefix('/')
-        next if relative.split('/').include?('..')
+      # Bound the amount of child-process text inspected. The text itself is
+      # never returned: only these fixed, allowlisted codes and safe locations.
+      # slice by characters so truncation cannot create invalid UTF-8.
+      output = [result[:output], result[:error]].map { |value| value.to_s.slice(0, 65_536).to_s }.join("\n")
+      blocks = output.split(/(?=^\s*\d+\)\s+(?:Failure|Error):)/).select do |block|
+        block.match?(/^\s*\d+\)\s+(?:Failure|Error):/)
+      end.first(20)
+      diagnostics = blocks.filter_map do |block|
+        kind = block[/^\s*\d+\)\s+(Failure|Error):/, 1]
+        raw_path, line = block.match(/\[([^\]\r\n]+):(\d+)\]:?/)&.captures
+        normalized = raw_path&.tr('\\', '/')
+        relative = normalized && normalized[/((?:\A|\/)test\/[A-Za-z0-9_.\/-]+\.rb)\z/, 1]
+        if relative
+          relative = relative.delete_prefix('/')
+          relative = nil if relative.split('/').include?('..')
+        end
 
-        { "kind" => kind.downcase, "file" => relative, "line" => Integer(line, 10) }
+        { "kind" => kind.downcase, "code" => failure_diagnostic_code(block),
+          "file" => relative, "line" => Integer(line, 10) } if relative
+      end
+      if diagnostics.empty?
+        diagnostics = blocks.map do |block|
+          { "kind" => "unclassified", "code" => failure_diagnostic_code(block) }
+        end
       end
       diagnostics.uniq.first(20).tap do |items|
         if items.empty?
-          items << { "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }
+          items << { "kind" => "unclassified", "code" => failure_diagnostic_code(output) }
         end
       end
     rescue StandardError
       [{ "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }]
+    end
+
+    def self.failure_diagnostic_code(text)
+      return "RESOURCE_EXHAUSTED" if text.match?(/failed to allocate|cannot allocate memory|not enough memory|NoMemoryError|out of memory|memory exhausted|ENOMEM/i)
+      return "SUITE_TIMEOUT" if text.match?(/(?:process|suite|Lean) timed out|timed out after|deadline exceeded/i)
+      return "KERNEL_REJECTED" if text.match?(/LEAN_KERNEL_REJECTED|kernel rejected/i)
+
+      "ASSERTION_FAILURE"
     end
 
     def self.validate_execution_logs!(suites)

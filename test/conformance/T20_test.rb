@@ -106,7 +106,7 @@ class T20EvidenceFormatTest < Minitest::Test
       output: "1) Failure:\nT39#test_issue [C:/Users/private-user/work/rubyvow/test/conformance/T39_test.rb:42]:\nsecret assertion value\n"
     )
 
-    assert_equal [{ "kind" => "failure", "file" => "test/conformance/T39_test.rb", "line" => 42 }], result
+    assert_equal [{ "kind" => "failure", "code" => "ASSERTION_FAILURE", "file" => "test/conformance/T39_test.rb", "line" => 42 }], result
     refute_includes JSON.generate(result), "private-user"
     refute_includes JSON.generate(result), "secret assertion value"
   end
@@ -114,7 +114,42 @@ class T20EvidenceFormatTest < Minitest::Test
   def test_replay_failure_diagnostics_have_a_safe_fallback
     result = RubyVow::Evidence.sanitized_failure_diagnostics(failed: 1, output: "failure contains secrets")
 
-    assert_equal [{ "kind" => "unclassified", "code" => "FAILURE_LOCATION_UNAVAILABLE" }], result
+    assert_equal [{ "kind" => "unclassified", "code" => "ASSERTION_FAILURE" }], result
+  end
+
+  def test_replay_failure_diagnostics_classify_safe_process_failures
+    {
+      "failed to allocate memory for buffer" => "RESOURCE_EXHAUSTED",
+      "process timed out after deadline" => "SUITE_TIMEOUT",
+      "LEAN_KERNEL_REJECTED: theorem was rejected" => "KERNEL_REJECTED",
+      "Permission denied while opening a file" => "ASSERTION_FAILURE"
+    }.each do |message, code|
+      result = RubyVow::Evidence.sanitized_failure_diagnostics(failed: 1, error: message)
+      assert_equal code, result.fetch(0).fetch("code")
+      refute_includes JSON.generate(result), message
+    end
+  end
+
+  def test_nested_t35_failure_blocks_keep_distinct_causes_and_locations
+    output = <<~OUTPUT
+      1) Failure:
+      T35BridgeMatrixTest#test_memory_path [C:/src/rubyvow/test/verification/t35_bridge_matrix_test.rb:73]:
+      Lean kernel rejected the generated proof: failed to allocate memory for buffer
+      timeout_seconds=90
+
+      2) Error:
+      FullKProofTest#test_kernel_rejection [C:/src/rubyvow/test/named/full_k_proof_test.rb:304]:
+      LEAN_KERNEL_REJECTED: theorem type was rejected
+      Permission denied is not proof of kernel rejection
+    OUTPUT
+    result = RubyVow::Evidence.sanitized_failure_diagnostics(failed: 2, output: output)
+
+    assert_equal [
+      { "kind" => "failure", "code" => "RESOURCE_EXHAUSTED", "file" => "test/verification/t35_bridge_matrix_test.rb", "line" => 73 },
+      { "kind" => "error", "code" => "KERNEL_REJECTED", "file" => "test/named/full_k_proof_test.rb", "line" => 304 }
+    ], result
+    refute_includes JSON.generate(result), "failed to allocate"
+    refute_includes JSON.generate(result), "Permission denied"
   end
 
   def test_empty_target_is_an_input_error
