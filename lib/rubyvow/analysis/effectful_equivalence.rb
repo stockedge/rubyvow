@@ -17,6 +17,8 @@ module RubyVow
         def initialize(type) = (@type = type)
       end
       MissingObservation = Class.new(StandardError)
+      NondeterministicLimit = Class.new(StandardError)
+      MAX_RESPONSE_WORLDS = 256
       ExternalRef = Struct.new(:name)
       module_function
 
@@ -34,20 +36,33 @@ module RubyVow
                                   counterexample: nil, evidence: { compared_inputs: 0 }, assumptions: [], reason_codes: ['NO_REPLAY_INPUTS'] }],
                    reason_codes: ['NO_REPLAY_INPUTS'] }
         end
-        results = inputs.map do |input|
-          l = execute(left, input)
-          r = execute(right, input)
-          mismatch = l != r
-          { input: input, left: l, right: r, mismatch: mismatch }
+        worlds = inputs.flat_map { |input| response_worlds(input) }
+        results = worlds.map do |input|
+          { input: input, left: execute(left, input), right: execute(right, input) }
         end
-        counterexample = results.find { |result| result[:mismatch] }
+        left_histories = unique_histories(results.map { |result| result[:left] })
+        right_histories = unique_histories(results.map { |result| result[:right] })
+        left_only = left_histories.reject { |history| right_histories.include?(history) }
+        right_only = right_histories.reject { |history| left_histories.include?(history) }
+        shared_world_mismatch = results.find { |result| result[:left] != result[:right] }
+        counterexample = if left_only.empty? && right_only.empty? && shared_world_mismatch.nil?
+                           nil
+                         else
+                           shared_world_mismatch&.merge(mismatch: true, shared_response_world_mismatch: true) ||
+                             { input: worlds.first, left: left_only.first, right: right_only.first, mismatch: true,
+                               left_only: left_only, right_only: right_only,
+                               witness_source: 'finite response-world set comparison' }
+                         end
         { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: counterexample ? 'REFUTED' : 'TESTED',
-          scope: 'finite input and external-response set', complete: false,
+          scope: 'finite input and external-response history sets', complete: false,
           obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
                          status: counterexample ? 'REFUTED' : 'TESTED', backend: 'independent_prism_trace_interpreter',
                          assurance: 'bounded_replay', counterexample: counterexample,
-                         evidence: { compared_inputs: results.length, observed: results },
-                         assumptions: ['finite supplied input set', 'finite supplied external response map'], reason_codes: [] }],
+                         evidence: { compared_response_worlds: results.length, left_history_count: left_histories.length,
+                                     right_history_count: right_histories.length, left_only: left_only, right_only: right_only,
+                                     shared_response_worlds: results.length, observed: results,
+                                     history_relation: 'both finite possible-history set inclusions and shared-response correlation checked' },
+                         assumptions: ['finite supplied input set', 'finite supplied external-response alternatives shared between methods'], reason_codes: [] }],
           reason_codes: counterexample ? ['OBSERVABLE_TRACE_MISMATCH'] : [] }
       rescue MissingObservation => error
         { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
@@ -55,12 +70,28 @@ module RubyVow
                          status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'unknown',
                          counterexample: nil, evidence: {}, assumptions: [], reason_codes: ['MISSING_EXTERNAL_OBSERVATION'] }],
           reason_codes: ['MISSING_EXTERNAL_OBSERVATION'], errors: [{ code: 'MISSING_EXTERNAL_OBSERVATION', message: error.message }] }
+      rescue NondeterministicLimit => error
+        { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
+          obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'finite possible-history sets agree in both directions',
+                         status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'bounded_model_limit',
+                         counterexample: nil, evidence: {}, assumptions: [], reason_codes: ['NONDETERMINISTIC_TRACE_BOUND'] }],
+          reason_codes: ['NONDETERMINISTIC_TRACE_BOUND'], errors: [{ code: 'NONDETERMINISTIC_TRACE_BOUND', message: error.message }] }
       rescue ArgumentError => error
         { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
           obligations: [], errors: [{ code: 'EFFECTFUL_EQUIV_UNSUPPORTED', message: error.message }], reason_codes: ['EFFECTFUL_EQUIV_UNSUPPORTED'] }
+      rescue KeyError => error
+        { schema: 3, target: [target_a, target_b], source_digests: source_digests, status: 'UNKNOWN', scope: 'source', complete: false,
+          obligations: [{ id: "#{target_a}<=>#{target_b}:observable_trace", claim: 'return, exception, state writes, yield count, and ordered external calls agree',
+                         status: 'UNKNOWN', backend: 'independent_prism_trace_interpreter', assurance: 'unknown',
+                         counterexample: nil, evidence: {}, assumptions: [], reason_codes: ['MISSING_LOCAL_OR_STATE_OBSERVATION'] }],
+          reason_codes: ['MISSING_LOCAL_OR_STATE_OBSERVATION'], errors: [{ code: 'MISSING_LOCAL_OR_STATE_OBSERVATION', message: error.message }] }
       end
 
       def symbolic_compare(left, right, target_a, target_b, replay_inputs, source_digests)
+        # Finite response alternatives define a possible-history relation. Keep
+        # the common response choices explicit instead of collapsing them into
+        # a single path proof or replay witness.
+        return nil if nondeterministic_responses?(replay_inputs)
         left_paths = trace_paths(left[:body])
         right_paths = trace_paths(right[:body])
         if (left_paths + right_paths).any? { |path| path[:events].any? { |event| event[:kind] == 'yield' } } && !yield_responses_supplied?(replay_inputs)
@@ -110,6 +141,42 @@ module RubyVow
         { schema: 3, target: [target_a, target_b], status: 'CONDITIONAL', scope: 'translated source-derived symbolic path trace', complete: false, obligations: [obligation], reason_codes: obligation[:reason_codes] }
       rescue IR::ParseError, ArgumentError
         nil
+      end
+
+      def response_worlds(input)
+        raw = input.to_h
+        responses = raw[:responses] || raw['responses'] || {}
+        raise MissingObservation, 'external response map must be a hash' unless responses.is_a?(Hash)
+        choices = responses.filter_map do |key, response|
+          next unless response.is_a?(Hash) && (response.key?('one_of') || response.key?(:one_of))
+          alternatives = response['one_of'] || response[:one_of]
+          raise MissingObservation, "one_of response #{key} must contain a nonempty array" unless alternatives.is_a?(Array) && !alternatives.empty?
+          [key, alternatives]
+        end
+        world_count = choices.reduce(1) { |count, (_key, alternatives)| count * alternatives.length }
+        raise NondeterministicLimit, "response alternatives expand to #{world_count} worlds (limit #{MAX_RESPONSE_WORLDS})" if world_count > MAX_RESPONSE_WORLDS
+        variants = [{}]
+        choices.each do |key, alternatives|
+          variants = variants.flat_map { |selected| alternatives.map { |alternative| selected.merge(key => alternative) } }
+        end
+        return [input] if choices.empty?
+        variants.map do |selected|
+          world_responses = responses.merge(selected)
+          raw.reject { |key, _value| key.to_s == 'responses' }.merge('responses' => world_responses)
+        end
+      end
+
+      def nondeterministic_responses?(inputs)
+        inputs.any? do |input|
+          responses = input[:responses] || input['responses'] || {}
+          responses.is_a?(Hash) && responses.values.any? do |response|
+            response.is_a?(Hash) && (response.key?('one_of') || response.key?(:one_of))
+          end
+        end
+      end
+
+      def unique_histories(histories)
+        histories.uniq
       end
 
       def path_family_complete?(paths, params, declarations, z3)
@@ -394,7 +461,7 @@ module RubyVow
             return { input: input, left: ltrace, right: rtrace, mismatch: true,
                      path_pair: { left: left_path[:conditions], right: right_path[:conditions] },
                      witness_source: 'independent Prism replay' }
-          rescue ArgumentError, IR::ParseError, KeyError, TypeError
+          rescue ArgumentError, IR::ParseError, KeyError, TypeError, MissingObservation
             next
           end
         end
@@ -420,8 +487,13 @@ module RubyVow
 
       def execute(method, supplied)
         raw = supplied.to_h
-        env = raw.reject { |key, _value| key.to_s == 'responses' }.transform_keys(&:to_s)
+        state = raw[:state] || raw['state'] || {}
+        raise ArgumentError, 'initial state must be a hash' unless state.is_a?(Hash)
+        env = raw.reject { |key, _value| %w[responses state].include?(key.to_s) }.transform_keys(&:to_s)
         raise ArgumentError, 'input keys do not match method parameters' unless env.keys.sort == method[:params].sort
+        state = state.transform_keys(&:to_s)
+        raise ArgumentError, 'state keys must be instance-variable names' unless state.keys.all? { |key| key.match?(/\A@[a-z_]\w*\z/) }
+        env.merge!(state)
         events = []
         responses = supplied[:responses] || supplied['responses'] || {}
         result = begin
@@ -433,7 +505,8 @@ module RubyVow
           { value: nil, exception: raised.type }
         end
         raise MissingObservation, 'method result depends on an external call without a supplied response' if result[:value].is_a?(ExternalRef)
-        { result: result, events: events }
+        final_state = env.select { |key, _value| key.start_with?('@') }
+        { result: result, events: events, state: final_state }
       end
 
       def execute_nodes(node, env, events, responses, yield_state)
@@ -501,6 +574,7 @@ module RubyVow
         when Prism::IfNode then execute_nodes(node, env, events, responses, yield_state)
         when Prism::CallNode then evaluate_call(node, env, events, responses, yield_state)
         when Prism::InstanceVariableReadNode
+          raise MissingObservation, "initial state missing #{node.name}" unless env.key?(node.name.to_s)
           env.fetch(node.name.to_s)
         when Prism::InstanceVariableWriteNode
           value = evaluate(node.value, env, events, responses, yield_state)
@@ -518,7 +592,6 @@ module RubyVow
           if %w[raise fail].include?(name)
             raise Raised, exception_name(args.first)
           end
-          return env.fetch(name) if args.empty?
           raise ArgumentError, "unsupported bare call #{name}"
         end
         receiver = if node.receiver.is_a?(Prism::CallNode) && node.receiver.receiver.nil? && node.receiver.arguments.nil? && !env.key?(node.receiver.name.to_s)

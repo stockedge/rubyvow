@@ -60,6 +60,82 @@ class T33EffectfulEquivalenceTest < Minitest::Test
     assert_equal 'TypeError', raised.dig(:obligations, 0, :counterexample, :left, :result, :exception)
   end
 
+  def test_finite_response_alternatives_compare_possible_history_sets_in_both_directions
+    lookup = "class Rule\n def self.left(x)\n mailer.lookup(x)\n end\nend"
+    right = lookup.sub('left', 'right')
+    alternatives = { 'mailer.lookup' => { 'one_of' => [{ 'value' => 3 }, { 'value' => 7 }] } }
+    equal_sets = compare(lookup, right, inputs: [{ 'x' => 1, 'responses' => alternatives }])
+    assert_equal 'TESTED', equal_sets[:status], equal_sets.inspect
+    evidence = equal_sets.dig(:obligations, 0, :evidence)
+    assert_equal 2, evidence[:left_history_count]
+    assert_equal evidence[:left_history_count], evidence[:right_history_count]
+    assert_empty evidence[:left_only]
+    assert_empty evidence[:right_only]
+    assert_equal 'both finite possible-history set inclusions and shared-response correlation checked', evidence[:history_relation]
+
+    left_identity = "class Rule\n def self.left(x)\n mailer.lookup(x)\n end\nend"
+    right_reversed = "class Rule\n def self.right(x)\n value = mailer.lookup(x)\n if value == 3\n 7\n else\n 3\n end\n end\nend"
+    correlated = compare(left_identity, right_reversed, inputs: [{ 'x' => 1, 'responses' => alternatives }])
+    assert_equal 'REFUTED', correlated[:status], correlated.inspect
+    assert_equal true, correlated.dig(:obligations, 0, :counterexample, :shared_response_world_mismatch)
+    # The two pooled outcome sets are {3, 7} on both sides, so only checking
+    # pooled set equality would miss this common-response correlation failure.
+    assert_empty correlated.dig(:obligations, 0, :evidence, :left_only)
+    assert_empty correlated.dig(:obligations, 0, :evidence, :right_only)
+
+    call = "class Rule\n def self.left(x)\n mailer.send(x)\n x\n end\nend"
+    no_call = "class Rule\n def self.right(x)\n x\n end\nend"
+    response_set = { 'mailer.send' => { 'one_of' => [{ 'value' => nil }, { 'exception' => 'TypeError' }] } }
+    unequal_sets = compare(call, no_call, inputs: [{ 'x' => 1, 'responses' => response_set }])
+    assert_equal 'REFUTED', unequal_sets[:status], unequal_sets.inspect
+    counterexample = unequal_sets.dig(:obligations, 0, :counterexample)
+    assert_equal true, counterexample[:mismatch]
+    assert unequal_sets.dig(:obligations, 0, :evidence, :left_only).any? { |history| history.dig(:result, :exception) == 'TypeError' }
+    refute_empty unequal_sets.dig(:obligations, 0, :evidence, :right_only)
+  end
+
+  def test_finite_response_world_limit_fails_closed
+    source = "class Rule\n def self.left(x)\n mailer.lookup(x)\n end\nend"
+    responses = { 'mailer.lookup' => { 'one_of' => [{ 'value' => 1 }, { 'value' => 2 }] } }
+    8.times { |index| responses["unused#{index}.call"] = { 'one_of' => [{ 'value' => 1 }, { 'value' => 2 }] } }
+    result = compare(source, source.sub('left', 'right'), inputs: [{ 'x' => 1, 'responses' => responses }])
+    assert_equal 'UNKNOWN', result[:status]
+    assert_includes result[:reason_codes], 'NONDETERMINISTIC_TRACE_BOUND'
+  end
+
+  def test_shared_initial_state_is_observed_and_missing_state_is_unknown
+    left = "class Rule\n def self.left(x)\n @balance = @balance + x\n @balance\n end\nend"
+    right = "class Rule\n def self.right(x)\n @balance = x + @balance\n @balance\n end\nend"
+    equal = compare(left, right, inputs: [{ 'x' => 2, 'state' => { '@balance' => 10 } }])
+    assert_equal 'TESTED', equal[:status], equal.inspect
+    observed = equal.dig(:obligations, 0, :evidence, :observed).first
+    assert_equal({ '@balance' => 12 }, observed.dig(:left, :state))
+    assert_equal observed[:left], observed[:right]
+
+    different = compare(left, right.sub('x + @balance', 'x + @balance + 1'),
+                        inputs: [{ 'x' => 2, 'state' => { '@balance' => 10 } }])
+    assert_equal 'REFUTED', different[:status]
+    assert_equal 12, different.dig(:obligations, 0, :counterexample, :left, :state, '@balance')
+    assert_equal 13, different.dig(:obligations, 0, :counterexample, :right, :state, '@balance')
+
+    missing = compare("class Rule\n def self.left(x)\n @balance\n end\nend",
+                      "class Rule\n def self.right(x)\n @balance\n end\nend")
+    assert_equal 'UNKNOWN', missing[:status]
+    assert_includes missing[:reason_codes], 'MISSING_EXTERNAL_OBSERVATION'
+  end
+
+  def test_unmodeled_internal_nondeterminism_stays_unknown
+    random = "class Rule\n def self.left(x)\n rand\n end\nend"
+    result = compare(random, random.sub('left', 'right'), inputs: [{ 'x' => 1 }])
+    assert_equal 'UNKNOWN', result[:status]
+    assert_includes result[:reason_codes], 'EFFECTFUL_EQUIV_UNSUPPORTED'
+
+    conditional_local = "class Rule\n def self.left(x)\n if x > 0\n value = 1\n end\n value\n end\nend"
+    missing_local = compare(conditional_local, conditional_local.sub('left', 'right'), inputs: [{ 'x' => -1 }])
+    assert_equal 'UNKNOWN', missing_local[:status]
+    assert_includes missing_local[:reason_codes], 'MISSING_LOCAL_OR_STATE_OBSERVATION'
+  end
+
   def test_equivalent_branch_rewrite_is_proved_for_all_integer_inputs
     left = "class Rule\n def self.left(x)\n if x > 0\n mailer.ping(x)\n else\n mailer.ping(x)\n end\n x\n end\nend"
     right = "class Rule\n def self.right(x)\n mailer.ping(x)\n x\n end\nend"
