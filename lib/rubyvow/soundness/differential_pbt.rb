@@ -39,8 +39,21 @@ module RubyVow
           { 'source_expression' => source_expression, 'candidate_expression' => source_expression,
             'x' => random.rand(-1_000_000..1_000_000), 'y' => random.rand(-1_000_000..1_000_000) }
         end
+        2.times do |batch|
+          runs.times do |index|
+            expression = case (index + batch * runs) % 4
+                         when 0 then '(true && (nil + y))'
+                         when 1 then '(false || (nil + y))'
+                         when 2 then '(false && (nil + y))'
+                         else '(true || (nil + y))'
+                         end
+            samples << { 'source_expression' => expression, 'candidate_expression' => expression,
+              'x' => 0, 'y' => random.rand(-1_000_000..1_000_000) }
+          end
+        end
         report = compare_samples(seed: seed, samples: samples)
         report['mode'] = 'seeded'
+        report['seeded_runs'] = runs
         report['evidence_digest'] = evidence_digest(report.reject { |key, _| key == 'evidence_digest' })
         report
       end
@@ -50,25 +63,30 @@ module RubyVow
         normalized = samples.map { |item| normalize_sample(item) }
         source_results = execute_cruby(normalized)
         candidate_results = normalized.map do |item|
-          IR::Expression.new(item.fetch('candidate_expression')).evaluate('x' => item.fetch('x'), 'y' => item.fetch('y'))
+          value = IR::Expression.new(item.fetch('candidate_expression')).evaluate('x' => item.fetch('x'), 'y' => item.fetch('y'))
+          { 'ok' => true, 'value' => value }
         rescue StandardError => error
-          { 'error' => error.class.name }
+          { 'ok' => false, 'error' => error.class.name }
         end
         generated = normalized.length
         duplicate_count = generated - normalized.map { |item| Digest::SHA256.hexdigest(JSON.generate(item)) }.uniq.length
         cases = normalized.each_with_index.map do |item, index|
           native = source_results.fetch(index)
           candidate = candidate_results.fetch(index)
-          executable = native['ok'] == true && !candidate.is_a?(Hash)
-          { 'sample' => item, 'cruby' => native, 'candidate' => executable ? { 'ok' => true, 'value' => candidate } : candidate,
+          executable = [true, false].include?(native['ok']) && [true, false].include?(candidate['ok'])
+          matches = executable && outcomes_equal?(native, candidate)
+          { 'sample' => item, 'cruby' => native, 'candidate' => candidate,
             'executable' => executable,
-            'mismatch' => executable && native.fetch('value') != candidate,
-            'false_success' => executable && native.fetch('value') == false && candidate == true }
+            'matches' => !!matches,
+            'mismatch' => executable && !matches,
+            'false_success' => executable && native['ok'] == true && candidate['ok'] == true &&
+              native['value'] == false && candidate['value'] == true }
         end
         mismatch = cases.find { |item| item.fetch('false_success') } || cases.find { |item| item.fetch('mismatch') }
         shrunk = mismatch && shrink_case(mismatch.fetch('sample'))
-        false_success = mismatch && shrunk && shrunk.fetch('cruby').fetch('value') == false &&
-          shrunk.fetch('candidate').fetch('value') == true
+        false_success = mismatch && shrunk && shrunk.dig('cruby', 'ok') == true &&
+          shrunk.dig('candidate', 'ok') == true && shrunk.dig('cruby', 'value') == false &&
+          shrunk.dig('candidate', 'value') == true
         report = {
           'schema' => 1, 'runner' => 'rubyvow_cruby_ir_differential', 'runner_version' => VERSION,
           'mode' => 'explicit_cases',
@@ -79,6 +97,15 @@ module RubyVow
           'search_limit' => generated, 'generated' => generated,
           'executed' => cases.count { |item| item.fetch('executable') }, 'duplicates' => duplicate_count,
           'discarded' => 0, 'unexecutable' => cases.count { |item| !item.fetch('executable') },
+          'normal_matches' => cases.count { |item| item.dig('cruby', 'ok') == true && item.fetch('matches') },
+          'exception_matches' => cases.count { |item| item.dig('cruby', 'ok') == false && item.fetch('matches') },
+          'exception_class_matches' => cases.select { |item| item.dig('cruby', 'ok') == false && item.fetch('matches') }
+            .group_by { |item| item.dig('cruby', 'error') }.transform_values(&:length).sort.to_h,
+          'exception_class_mismatches' => cases.select { |item| item.fetch('mismatch') && item.dig('cruby', 'ok') == false }
+            .map { |item| { 'source_class' => item.dig('cruby', 'error'), 'candidate_class' => item.dig('candidate', 'error') } },
+          'short_circuit_skipped_exception_matches' => cases.count do |item|
+            item.fetch('matches') && item.dig('cruby', 'ok') == true && item.dig('sample', 'source_expression').include?('nil + y')
+          end,
           'mismatch_count' => cases.count { |item| item.fetch('mismatch') },
           'false_success_count' => cases.count { |item| item.fetch('false_success') },
           'false_success' => false_success ? {
@@ -104,7 +131,7 @@ module RubyVow
         raise ArgumentError, 'differential evidence digest mismatch' unless report['evidence_digest'] == evidence_digest(report.reject { |key, _| key == 'evidence_digest' })
         expected = case report['mode']
                    when 'seeded'
-                     run(seed: report.fetch('seed'), runs: report.fetch('search_limit'))
+                     run(seed: report.fetch('seed'), runs: report.fetch('seeded_runs'))
                    when 'explicit_cases'
                      compare_samples(seed: report.fetch('seed'), samples: report.fetch('samples'))
                    else
@@ -166,7 +193,12 @@ module RubyVow
           raise ArgumentError, "#{field} must be a string" unless item[field].is_a?(String)
           item[field] = safe_expression(item[field])
         end
-        %w[x y].each { |field| raise ArgumentError, "#{field} must be an integer" unless item[field].is_a?(Integer) }
+        %w[x y].each do |field|
+          value = item[field]
+          valid = value.is_a?(Integer) || value == true || value == false || value.nil? ||
+            (value.is_a?(String) && value.bytesize <= 64)
+          raise ArgumentError, "#{field} has an unsupported runtime value" unless valid
+        end
         item
       end
 
@@ -185,6 +217,7 @@ module RubyVow
       def emit_safe_ir(node)
         case node[0]
         when :integer then Integer(node[1]).to_s
+        when :nil then 'nil'
         when :var
           name = node[1].to_s
           raise ArgumentError, "variable outside differential environment: #{name}" unless %w[x y true false].include?(name)
@@ -216,10 +249,9 @@ module RubyVow
         source = IR::Expression.new(current.fetch('source_expression'))
         candidate = IR::Expression.new(current.fetch('candidate_expression'))
         current_results = evaluate_pair(source, candidate, current)
-        return nil unless current_results.dig('cruby', 'ok') == true && current_results.dig('candidate', 'ok') == true &&
-          current_results.dig('cruby', 'value') != current_results.dig('candidate', 'value')
-        original_source_value = current_results.dig('cruby', 'value')
-        original_candidate_value = current_results.dig('candidate', 'value')
+        return nil if outcomes_equal?(current_results.fetch('cruby'), current_results.fetch('candidate'))
+        original_source_outcome = outcome_signature(current_results.fetch('cruby'))
+        original_candidate_outcome = outcome_signature(current_results.fetch('candidate'))
         steps = 0
         loop do
           changed = false
@@ -228,9 +260,8 @@ module RubyVow
             shrink_values(value).each do |smaller|
               proposed = current.merge(name => smaller)
               result = evaluate_pair(source, candidate, proposed)
-              next unless result.dig('cruby', 'ok') && result.dig('candidate', 'ok') &&
-                result.dig('cruby', 'value') == original_source_value &&
-                result.dig('candidate', 'value') == original_candidate_value
+              next unless outcome_signature(result.fetch('cruby')) == original_source_outcome &&
+                outcome_signature(result.fetch('candidate')) == original_candidate_outcome
               current = proposed
               current_results = result
               steps += 1
@@ -252,11 +283,25 @@ module RubyVow
 
       def evaluate_pair(source, candidate, sample)
         native = execute_cruby([sample]).first
-        result = candidate.evaluate('x' => sample.fetch('x'), 'y' => sample.fetch('y'))
-        { 'cruby' => native, 'candidate' => { 'ok' => true, 'value' => result } }
+        begin
+          result = candidate.evaluate('x' => sample.fetch('x'), 'y' => sample.fetch('y'))
+          candidate_result = { 'ok' => true, 'value' => result }
+        rescue StandardError => error
+          candidate_result = { 'ok' => false, 'error' => error.class.name }
+        end
+        { 'cruby' => native, 'candidate' => candidate_result }
       rescue StandardError => error
         { 'cruby' => native || { 'ok' => false, 'error' => error.class.name },
           'candidate' => { 'ok' => false, 'error' => error.class.name } }
+      end
+
+      def outcomes_equal?(left, right)
+        return false unless left.is_a?(Hash) && right.is_a?(Hash) && left['ok'] == right['ok']
+        left['ok'] == true ? left['value'] == right['value'] : left['error'] == right['error']
+      end
+
+      def outcome_signature(outcome)
+        outcome['ok'] == true ? [:value, outcome['value']] : [:exception, outcome['error']]
       end
 
       def evidence_digest(report)

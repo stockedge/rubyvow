@@ -78,6 +78,21 @@ RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE
 RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256
 ```
 
+The source inventory is a second protected input. The trusted job must pin an inventory file and its complete `source_roots` list together; the candidate report's `input_manifest` is not used to discover candidate entries. The inventory file has schema 1 and exactly these fields: `schema`, `trusted_commit`, `source_roots`, `files`, and `inventory_sha256`. `source_roots` is a nonempty list of unique safe relative directory paths. `files` contains the size and SHA-256 record for every `.rbv` and `.rbvs` entry beneath those roots in the trusted checkout. The inventory digest is the canonical digest of `files`; the external file SHA-256 binds the roots and rows together. A new or removed `.rbv` or `.rbvs` entry, a changed protected contract, an omitted report input, or a narrowed root list cannot be approved by the candidate report.
+
+The external job supplies these inventory pins:
+
+```text
+RUBYVOW_TRUSTED_SOURCE_BASELINE_ROOT
+RUBYVOW_TRUSTED_SOURCE_BASELINE_COMMIT
+RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE
+RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256
+RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_SHA256
+RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST
+```
+
+The trusted checkout and inventory file must be outside the candidate checkout. The release gate enumerates candidate entries under the pinned roots, checks the actual candidate Git commit, compares `.rbv` target signatures and contracts against the trusted inventory, and binds the resulting baseline digest into the signed checker approval. `.rbvs` sidecars are included in the entry and target inventories; their bytes must match the protected baseline exactly, and their declared targets must appear in the report target and input manifest. The gate repeats this check after Full-K replay before returning `VALID`. A missing pin returns `UNKNOWN`; a stale, narrowed, or changed inventory returns `REJECTED`. The test-only controls use separate temporary Git checkouts and ephemeral test keys; they do not provision production pins.
+
 The approval signer and protected job owner must be independent of the candidate source being evaluated. Do not derive the approval, trusted digest, key, or their pins from candidate-controlled files or ordinary build arguments. This repository does not provision a release signing key, approval, or protected CI settings. With any required provenance missing, `check` returns `UNKNOWN` and `promotion_eligible: false`; malformed or mismatched bindings return `REJECTED`. The test suite uses a temporary test-only key to exercise signature verification and mismatch rejection. That key is generated in the test process and cannot authorize a release.
 
 `rubyvow build --verified` calls the release gate before creating a staging directory. `UNKNOWN` or `REJECTED` produces no published output and no stage directory. A `VALID` result is required before source files can be copied into a staging directory and atomically renamed to the requested output. No genuine protected approval is provisioned in this checkout, so verified build promotion remains guarded.

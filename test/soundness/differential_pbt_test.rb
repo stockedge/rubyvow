@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'json'
 require_relative '../../lib/rubyvow/soundness/differential_pbt'
 
 class DifferentialPBTTest < Minitest::Test
@@ -13,13 +14,19 @@ class DifferentialPBTTest < Minitest::Test
       assert_equal seed, report.fetch('seed')
       assert_equal RbConfig.ruby, report.fetch('cruby_executable')
       assert_equal 'MATCHED', report.fetch('status'), "seed=#{seed}"
-      assert_equal 1_000, report.fetch('generated')
-      assert_equal 1_000, report.fetch('executed')
-      assert_equal 0, report.fetch('duplicates')
+      assert_equal 3_000, report.fetch('generated')
+      assert_equal 3_000, report.fetch('executed')
+      unique_samples = report.fetch('samples').map { |sample| JSON.generate(sample) }.uniq.length
+      assert_equal report.fetch('generated') - unique_samples, report.fetch('duplicates')
       assert_equal 0, report.fetch('discarded')
       assert_equal 0, report.fetch('unexecutable')
       assert_equal 0, report.fetch('mismatch_count')
       assert_equal 0, report.fetch('false_success_count')
+      assert_equal 2_000, report.fetch('normal_matches')
+      assert_equal 1_000, report.fetch('exception_matches')
+      assert_equal({ 'NoMethodError' => 1_000 }, report.fetch('exception_class_matches'))
+      assert_empty report.fetch('exception_class_mismatches')
+      assert_equal 1_000, report.fetch('short_circuit_skipped_exception_matches')
       assert_equal false, report.fetch('complete')
       replay = PBT.replay(report)
       assert_equal 'MATCHED_REPLAYED', replay.fetch('status')
@@ -45,6 +52,8 @@ class DifferentialPBTTest < Minitest::Test
     tampered = Marshal.load(Marshal.dump(report))
     tampered.dig('false_success', 'input')['x'] = 1
     assert_raises(ArgumentError) { PBT.replay(tampered) }
+    tampered['evidence_digest'] = PBT.evidence_digest(tampered.reject { |key, _| key == 'evidence_digest' })
+    assert_raises(ArgumentError, 'a refreshed digest must not bless changed shrink evidence') { PBT.replay(tampered) }
   end
 
   def test_replay_rederives_seeded_counts_and_rejects_refreshed_false_status
@@ -76,5 +85,27 @@ class DifferentialPBTTest < Minitest::Test
         ])
       end
     end
+  end
+
+  def test_exception_classes_match_exactly_and_short_circuit_skips_the_raising_branch
+    samples = [
+      { 'source_expression' => '(true && (nil + y))', 'candidate_expression' => '(true && (nil + y))', 'x' => 0, 'y' => 3 },
+      { 'source_expression' => '(false || (nil + y))', 'candidate_expression' => '(false || (nil + y))', 'x' => 0, 'y' => 3 },
+      { 'source_expression' => '(false && (nil + y))', 'candidate_expression' => '(false && (nil + y))', 'x' => 0, 'y' => 3 },
+      { 'source_expression' => '(true || (nil + y))', 'candidate_expression' => '(true || (nil + y))', 'x' => 0, 'y' => 3 }
+    ]
+    report = PBT.compare_samples(seed: Random.new_seed, samples: samples)
+    assert_equal 'MATCHED', report.fetch('status'), report.inspect
+    assert_equal 2, report.fetch('exception_matches')
+    assert_equal 2, report.fetch('normal_matches')
+    assert_equal 2, report.fetch('short_circuit_skipped_exception_matches')
+    assert_equal({ 'NoMethodError' => 2 }, report.fetch('exception_class_matches'))
+    assert_equal 'MATCHED_REPLAYED', PBT.replay(report).fetch('status')
+
+    runtime_error = PBT.compare_samples(seed: 5, samples: [
+      { 'source_expression' => '(x + 1)', 'candidate_expression' => '(x + 1)', 'x' => nil, 'y' => 1 }
+    ])
+    assert_equal({ 'NoMethodError' => 1 }, runtime_error.fetch('exception_class_matches'))
+    assert_equal 1, runtime_error.fetch('exception_matches')
   end
 end

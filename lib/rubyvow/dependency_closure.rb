@@ -3,9 +3,13 @@
 require 'digest'
 require 'json'
 require 'openssl'
+require 'pathname'
 require_relative 'verification/lean'
 require_relative 'verification/prism_bridge'
 require_relative 'verification/full_k_proof'
+require_relative 'soundness/protected_source_baseline'
+require_relative 'soundness/protected_receipt'
+require 'open3'
 
 module RubyVow
   # Release evidence gate. This class only validates a previously generated
@@ -30,6 +34,10 @@ module RubyVow
 
       report_state = report_state(doc)
       return report_state if report_state
+      manifest_error = validate_manifest(doc, lock, repository_root)
+      return manifest_error if manifest_error
+      protected_baseline = check_protected_source_baseline(doc, repository_root)
+      return protected_baseline unless protected_baseline[:status] == 'VALID'
       dependency_policy = validate_transitive_axiom_permissions(doc['obligations'], lock)
       return dependency_policy if dependency_policy
       permissions_digest = dependency_axiom_permissions_digest(doc['obligations'], lock)
@@ -41,20 +49,24 @@ module RubyVow
         approval_sha256: trusted_checker_approval_sha256,
         public_key_file: trusted_checker_approval_public_key_file,
         public_key_sha256: trusted_checker_approval_public_key_sha256,
-        dependency_axiom_permissions_digest: permissions_digest)
+        dependency_axiom_permissions_digest: permissions_digest,
+        protected_source_baseline_digest: protected_baseline.dig(:baseline, 'baseline_digest'))
       return approval if approval.is_a?(Hash) && approval[:status] != 'VALID'
 
       translation = validate_translation(doc, lock)
       return translation if translation
 
-      manifest_error = validate_manifest(doc, lock, repository_root)
-      return manifest_error if manifest_error
       candidate = replay_candidate(report: doc, manifest: lock, repository_root: repository_root)
       unless candidate[:status] == 'CANDIDATE_REPLAYED' && candidate[:valid] == true
         failure = unknown('INDEPENDENT_REPLAY_FAILED', Array(candidate[:errors]).map { |item| item[:message] || item['message'] }.join(', '))
         failure[:candidate_replay] = candidate
         failure[:promotion_eligible] = false
         return failure
+      end
+      final_baseline = check_protected_source_baseline(doc, repository_root)
+      return final_baseline unless final_baseline[:status] == 'VALID'
+      unless final_baseline.dig(:baseline, 'baseline_digest') == protected_baseline.dig(:baseline, 'baseline_digest')
+        return rejected('PROTECTED_BASELINE_CHANGED_DURING_REPLAY', 'protected source baseline changed during full-K replay')
       end
 
       obligations = doc['obligations']
@@ -81,6 +93,7 @@ module RubyVow
       { status: 'VALID', valid: true, dependency_closure: graph[:closure],
         errors: [], promotion_eligible: true,
         generated_artifacts: normalized_generated_artifacts(doc),
+        protected_source_baseline: protected_baseline.fetch(:baseline),
         checker_approval: approval.fetch(:approval),
         independent_replay: candidate.fetch(:replay_digest),
         digest: Digest::SHA256.hexdigest(JSON.generate({
@@ -89,6 +102,7 @@ module RubyVow
           source_manifest: doc['input_manifest'], closure: graph[:closure],
           allowed_axiom_types: lock['allowed_axiom_types'],
           dependency_axiom_permissions: lock['dependency_axiom_permissions'],
+          protected_source_baseline_digest: protected_baseline.dig(:baseline, 'baseline_digest'),
           checker_approval_digest: approval.dig(:approval, :approval_file_sha256),
           checker_manifest_digest: approval.dig(:approval, :checker_manifest_digest)
         })) }
@@ -198,6 +212,164 @@ module RubyVow
         return rejected('DEPENDENCY_CYCLE', "dependency cycle reaches #{id}") unless visit.call(id)
       end
       { status: 'VALID', closure: ordered.uniq }
+    end
+
+    # Compare the exact release source manifest with a baseline pinned outside
+    # the candidate checkout. Candidate rows are rebuilt from validated report
+    # inputs; trusted rows come from a separately hash-pinned external file.
+    def check_protected_source_baseline(report, repository_root)
+      env_names = %w[
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_ROOT
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_COMMIT
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_SHA256
+        RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST
+      ]
+      missing = env_names.select { |name| ENV[name].to_s.empty? }
+      return unknown('PROTECTED_SOURCE_BASELINE_MISSING', "protected baseline pins are missing: #{missing.join(', ')}") unless missing.empty?
+
+      root = File.realpath(repository_root)
+      trusted_root = File.realpath(ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_ROOT'))
+      return rejected('PROTECTED_SOURCE_BASELINE_NOT_EXTERNAL', 'trusted baseline checkout must be outside the candidate checkout') if
+        trusted_root == root || trusted_root.start_with?(root + File::SEPARATOR)
+      inventory_path = File.realpath(ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE'))
+      return rejected('PROTECTED_SOURCE_BASELINE_NOT_EXTERNAL', 'trusted inventory file must be outside the candidate checkout') if
+        inventory_path == root || inventory_path.start_with?(root + File::SEPARATOR)
+      expected_file_digest = ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256')
+      return rejected('PROTECTED_SOURCE_BASELINE_FILE_PIN_INVALID', 'trusted inventory file pin is malformed') unless expected_file_digest.match?(DIGEST)
+      return rejected('PROTECTED_SOURCE_BASELINE_FILE_STALE', 'trusted inventory file differs from its protected pin') unless
+        Digest::SHA256.file(inventory_path).hexdigest == expected_file_digest
+
+      inventory_doc = RubyVow::Soundness::ProtectedReceipt.parse_object(File.binread(inventory_path), 'trusted source inventory')
+      return rejected('PROTECTED_SOURCE_BASELINE_FILE_INVALID', 'trusted inventory schema or fields are invalid') unless
+        inventory_doc.keys.sort == %w[files inventory_sha256 schema source_roots trusted_commit] && inventory_doc['schema'] == 1 &&
+        inventory_doc['files'].is_a?(Array) && inventory_doc['source_roots'].is_a?(Array) &&
+        inventory_doc['trusted_commit'] == ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_COMMIT') &&
+        inventory_doc['inventory_sha256'] == ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_SHA256')
+      trusted_inventory = inventory_doc.fetch('files')
+      trusted_inventory_digest = RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(trusted_inventory)
+      return rejected('PROTECTED_SOURCE_BASELINE_INVENTORY_STALE', 'trusted rows differ from the protected inventory digest') unless
+        trusted_inventory_digest == inventory_doc.fetch('inventory_sha256')
+
+      source_roots = normalize_protected_source_roots(inventory_doc.fetch('source_roots'))
+      candidate_inventory = enumerate_protected_sources(root, source_roots)
+      trusted_source_paths = trusted_inventory.select { |item| %w[.rbv .rbvs].include?(File.extname(item.fetch('path'))) }
+        .map { |item| item.fetch('path') }.sort
+      candidate_source_paths = candidate_inventory.map { |item| item.fetch('path') }.sort
+      unless trusted_source_paths == candidate_source_paths
+        added = candidate_source_paths - trusted_source_paths
+        removed = trusted_source_paths - candidate_source_paths
+        return rejected('PROTECTED_SOURCE_ENTRY_INVENTORY_MISMATCH',
+          "protected source entry inventory changed (added: #{added.join(', ')}; removed: #{removed.join(', ')})")
+      end
+      trusted_sidecars = trusted_inventory.select { |item| File.extname(item.fetch('path')) == '.rbvs' }
+        .to_h { |item| [item.fetch('path'), item.fetch('sha256')] }
+      candidate_sidecars = candidate_inventory.select { |item| File.extname(item.fetch('path')) == '.rbvs' }
+        .to_h { |item| [item.fetch('path'), item.fetch('sha256')] }
+      return rejected('PROTECTED_SOURCE_SIDECAR_CHANGED', 'protected .rbvs source changed from its independently pinned bytes') unless
+        trusted_sidecars == candidate_sidecars
+      sidecar_scope = protected_sidecar_scope(root, candidate_inventory)
+      candidate_inventory_digest = RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(candidate_inventory)
+      candidate_commit, status = Open3.capture2('git', '-C', root, 'rev-parse', 'HEAD')
+      candidate_commit = candidate_commit.strip
+      return unknown('PROTECTED_SOURCE_CANDIDATE_COMMIT_UNAVAILABLE', 'candidate checkout commit could not be read independently') unless
+        status.success? && candidate_commit.match?(RubyVow::Soundness::ProtectedSourceBaseline::COMMIT)
+
+      baseline = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted_root, candidate_root: root,
+        trusted_commit: inventory_doc.fetch('trusted_commit'), candidate_commit: candidate_commit,
+        trusted_inventory: trusted_inventory, trusted_inventory_digest: trusted_inventory_digest,
+        candidate_inventory: candidate_inventory, candidate_inventory_digest: candidate_inventory_digest)
+      return rejected('PROTECTED_SOURCE_BASELINE_MISMATCH', baseline.fetch('errors').join(',')).merge(
+        protected_source_baseline: baseline) unless baseline.fetch('valid')
+      return rejected('PROTECTED_SOURCE_BASELINE_PIN_MISMATCH', 'baseline digest differs from the external pin').merge(
+        protected_source_baseline: baseline) unless baseline.fetch('baseline_digest') == ENV.fetch('RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST')
+      protected_targets = (baseline.fetch('candidate_targets') + sidecar_scope.map { |item| item.fetch('target') }).uniq.sort
+      return rejected('PROTECTED_SOURCE_BASELINE_TARGET_MISMATCH', 'report targets differ from protected source scope').merge(
+        protected_source_baseline: baseline) unless Array(report['target']).map(&:to_s).sort == protected_targets
+      reported_sources = normalize_sources(report.fetch('input_manifest'), root).map do |entry|
+        entry.fetch('path').delete_prefix(root + File::SEPARATOR).tr('\\', '/')
+      end.sort
+      target_sources = (baseline.fetch('candidate_target_sources').map { |item| item.fetch('path') } +
+        sidecar_scope.map { |item| item.fetch('path') }).uniq.sort
+      return rejected('PROTECTED_SOURCE_BASELINE_SOURCE_MISMATCH', 'report input manifest omits or adds target-bearing source files').merge(
+        protected_source_baseline: baseline) unless reported_sources == target_sources
+
+      { status: 'VALID', valid: true, baseline: baseline, errors: [] }
+    rescue Errno::ENOENT, JSON::ParserError, ArgumentError, KeyError => error
+      rejected('PROTECTED_SOURCE_BASELINE_INVALID', error.message)
+    rescue StandardError => error
+      rejected('PROTECTED_SOURCE_BASELINE_INVALID', "#{error.class}: #{error.message}")
+    end
+
+    def protected_sidecar_scope(root, inventory)
+      inventory.select { |item| File.extname(item.fetch('path')) == '.rbvs' }.flat_map do |entry|
+        path = File.join(root, entry.fetch('path'))
+        source = File.binread(path).force_encoding(Encoding::UTF_8)
+        raise ArgumentError, "protected sidecar encoding invalid: #{entry.fetch('path')}" unless source.valid_encoding?
+        targets = source.lines.filter_map do |line|
+          match = line.match(/^\s*spec\s+([A-Z]\w*(?:::\w+)*[.#][a-zA-Z_]\w*[!?=]?)\s*$/)
+          match && match[1]
+        end
+        raise ArgumentError, "protected sidecar has no target declaration: #{entry.fetch('path')}" if targets.empty?
+        raise ArgumentError, "protected sidecar repeats a target: #{entry.fetch('path')}" unless targets.uniq.length == targets.length
+        targets.map { |target| { 'path' => entry.fetch('path'), 'target' => target } }
+      end
+    end
+
+    # These directories are part of the externally pinned inventory. A
+    # candidate cannot narrow the search scope through its report manifest.
+    def normalize_protected_source_roots(value)
+      raise ArgumentError, 'trusted source_roots must be a nonempty array' unless value.is_a?(Array) && !value.empty?
+      normalized = value.map do |raw|
+        raise ArgumentError, 'trusted source root must be a relative path' unless raw.is_a?(String) && !raw.empty?
+        path = raw.tr('\\', '/')
+        parts = Pathname(path)
+        raise ArgumentError, 'trusted source root path is unsafe' if parts.absolute? || parts.each_filename.any? { |part| part == '..' }
+        raise ArgumentError, 'trusted source root must not be the repository root' if path == '.'
+        path.sub(%r{/+\z}, '')
+      end
+      raise ArgumentError, 'trusted source roots must be unique' unless normalized.uniq.length == normalized.length
+      normalized.sort
+    end
+
+    def enumerate_protected_sources(root, source_roots)
+      paths = source_roots.flat_map do |relative_root|
+        lexical_root = File.expand_path(relative_root, root)
+        raise ArgumentError, 'trusted source root escapes checkout' unless lexical_root.start_with?(root + File::SEPARATOR)
+        cursor = root
+        Pathname(relative_root).each_filename do |part|
+          cursor = File.join(cursor, part)
+          raise ArgumentError, "trusted source tree contains a symlink: #{cursor}" if File.lstat(cursor).symlink?
+        end
+        absolute_root = File.realpath(lexical_root)
+        raise ArgumentError, 'trusted source root escapes checkout' unless absolute_root.start_with?(root + File::SEPARATOR)
+        raise ArgumentError, 'trusted source root is not a directory' unless File.directory?(absolute_root)
+        pending = [absolute_root]
+        found = []
+        until pending.empty?
+          directory = pending.pop
+          stat = File.lstat(directory)
+          raise ArgumentError, "trusted source tree contains a symlink: #{directory}" if stat.symlink?
+          raise ArgumentError, "trusted source tree entry is not a directory: #{directory}" unless stat.directory?
+          Dir.children(directory).sort.each do |name|
+            absolute = File.join(directory, name)
+            entry_stat = File.lstat(absolute)
+            raise ArgumentError, "trusted source tree contains a symlink: #{absolute}" if entry_stat.symlink?
+            if entry_stat.directory?
+              pending << absolute
+            elsif entry_stat.file? && %w[.rbv .rbvs].include?(File.extname(absolute))
+              found << absolute
+            end
+          end
+        end
+        found
+      end.uniq.sort
+      paths.map do |absolute|
+        relative = absolute.delete_prefix(root + File::SEPARATOR).tr('\\', '/')
+        { 'path' => relative, 'bytes' => File.size(absolute), 'sha256' => Digest::SHA256.file(absolute).hexdigest }
+      end
     end
 
     # Every consumer must independently permit every axiom used anywhere in
@@ -669,7 +841,7 @@ module RubyVow
     end
 
     def external_checker_approval(report:, repository_root:, checker_digest:, approval_file:, approval_sha256:, public_key_file:, public_key_sha256:,
-                                  dependency_axiom_permissions_digest: nil)
+                                  dependency_axiom_permissions_digest: nil, protected_source_baseline_digest: nil)
       return unknown('TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', 'protected approval file, file digest, signing key, and key digest are required') unless
         approval_file.is_a?(String) && !approval_file.empty? && approval_sha256.to_s.match?(DIGEST) &&
         public_key_file.is_a?(String) && !public_key_file.empty? && public_key_sha256.to_s.match?(DIGEST)
@@ -694,6 +866,7 @@ module RubyVow
       end
       required = %w[schema status approval_id issuer issued_at scope checker_digest checker_manifest_digest environment_digest targets policy_digest goal_digest expected_keys source_manifest signature]
       required << 'dependency_axiom_permissions_digest' if dependency_policy_required
+      required << 'protected_source_baseline_digest' if protected_source_baseline_digest
       missing = required.reject { |key| approval.key?(key) }
       return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', "approval fields missing: #{missing.join(', ')}") unless missing.empty?
       return rejected('TRUSTED_CHECKER_APPROVAL_INVALID', 'approval schema, status, and scope must authorize release_source') unless approval['schema'] == 1 && approval['status'] == 'APPROVED' && approval['scope'] == 'release_source'
@@ -708,6 +881,8 @@ module RubyVow
         string_set?(approval['expected_keys']) && approval['expected_keys'].sort == report['expected_keys'].sort
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval dependency axiom policy differs from the normalized build manifest') if
         dependency_policy_required && approval['dependency_axiom_permissions_digest'] != dependency_axiom_permissions_digest
+      return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval protected source baseline differs from the external baseline pin') if
+        protected_source_baseline_digest && approval['protected_source_baseline_digest'] != protected_source_baseline_digest
 
       checker_manifest_digest = checker_manifest_digest_for(root)
       return rejected('TRUSTED_CHECKER_APPROVAL_MISMATCH', 'approval does not bind the current checker manifest') unless approval['checker_manifest_digest'] == checker_manifest_digest
@@ -729,6 +904,7 @@ module RubyVow
         environment_digest: approval['environment_digest'],
         checker_manifest_digest: checker_manifest_digest, approval_file_sha256: actual_file_digest,
         approval_key_sha256: actual_key_digest,
+        protected_source_baseline_digest: protected_source_baseline_digest,
         dependency_axiom_permissions_digest: dependency_policy_required ? dependency_axiom_permissions_digest : nil
       } }
     rescue Errno::ENOENT, JSON::ParserError, ArgumentError, OpenSSL::PKey::PKeyError => error

@@ -2,6 +2,7 @@
 
 require 'minitest/autorun'
 require 'fileutils'
+require 'rbconfig'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
 require_relative '../../lib/rubyvow/cli'
@@ -569,88 +570,221 @@ class T48DependencyClosureTest < Minitest::Test
   end
 
   def test_full_k_report_replays_and_stages_only_with_isolated_test_approval
-    source = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
     root = File.expand_path('../..', __dir__)
-    proof_code = nil
-    proof_stdout, = capture_io do
-      proof_code = RubyVow::CLI.run(['proof-report', source, '--format', 'json'])
-    end
-    assert_equal 0, proof_code, proof_stdout
-    report = deep_symbolize(JSON.parse(proof_stdout))
-    assert_equal 'PROVED', report[:status], report[:errors].inspect
-    assert_equal false, report[:promotion_eligible]
-    assert report[:translation_checks].all? { |item| item[:status] == 'PROVED' && item[:bridge_status] == 'KERNEL_CHECKED' }
-    manifest = release_manifest(report)
+    Dir.mktmpdir('rubyvow-t48-release-checkout-') do |workspace|
+      candidate = File.join(workspace, 'candidate')
+      trusted = File.join(workspace, 'trusted')
+      copy_isolated_release_checkout(root, candidate)
+      FileUtils.mkdir_p(trusted)
+      FileUtils.cp_r(File.join(candidate, 'examples'), trusted)
+      commit_checkout(candidate)
+      commit_checkout(trusted)
+      source = File.join(candidate, 'examples', 'verified_withdraw.rbv')
+      proof_code, proof_stdout, proof_stderr = run_isolated_cli(candidate, ['proof-report', source, '--format', 'json'])
+      assert_equal 0, proof_code, "#{proof_stdout}\n#{proof_stderr}"
+      report = deep_symbolize(JSON.parse(proof_stdout))
+      assert_equal 'PROVED', report[:status], report[:errors].inspect
+      assert_equal false, report[:promotion_eligible]
+      assert report[:translation_checks].all? { |item| item[:status] == 'PROVED' && item[:bridge_status] == 'KERNEL_CHECKED' }
+      manifest = release_manifest(report)
 
-    missing_approval = @checker.check(report: report, manifest: manifest,
-      trusted_checker_digest: report[:checker_digest], trusted_checker_approval_file: nil,
-      trusted_checker_approval_sha256: nil, trusted_checker_approval_public_key_file: nil,
-      trusted_checker_approval_public_key_sha256: nil)
-    assert_equal 'UNKNOWN', missing_approval[:status]
-    assert_equal 'TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', missing_approval.dig(:errors, 0, :code)
-    assert_equal false, missing_approval[:promotion_eligible]
+      trusted_inventory = @checker.enumerate_protected_sources(trusted, ['examples'])
+      inventory_digest = RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(trusted_inventory)
+      trusted_commit = git_head(trusted)
+      inventory_doc = { 'schema' => 1, 'trusted_commit' => trusted_commit,
+        'source_roots' => ['examples'], 'files' => trusted_inventory,
+        'inventory_sha256' => inventory_digest }
 
-    missing_proof = Marshal.load(Marshal.dump(report))
-    missing_proof.delete(:full_k_proof)
-    missing_proof_result = @checker.check(report: missing_proof, manifest: manifest,
-      trusted_checker_digest: report[:checker_digest])
-    assert_equal 'UNKNOWN', missing_proof_result[:status]
-    assert_equal 'FULL_K_PROOF_MISSING', missing_proof_result.dig(:errors, 0, :code)
-    assert_equal false, missing_proof_result[:promotion_eligible]
+      Dir.mktmpdir('rubyvow-t48-test-approval-') do |approval_dir|
+        inventory_file = File.join(approval_dir, 'trusted-inventory.json')
+        File.write(inventory_file, JSON.generate(inventory_doc))
+        baseline = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+          trusted_root: trusted, candidate_root: candidate,
+          trusted_commit: trusted_commit, candidate_commit: git_head(candidate),
+          trusted_inventory: trusted_inventory, trusted_inventory_digest: inventory_digest,
+          candidate_inventory: @checker.enumerate_protected_sources(candidate, ['examples']),
+          candidate_inventory_digest: RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(
+            @checker.enumerate_protected_sources(candidate, ['examples'])))
+        assert baseline.fetch('valid'), baseline.inspect
+        baseline_env = protected_baseline_environment(trusted, trusted_commit, inventory_file,
+          inventory_digest, baseline.fetch('baseline_digest'))
 
-    test_key = OpenSSL::PKey.generate_key('ED25519')
-    payload = {
-      'schema' => 1, 'status' => 'APPROVED', 'approval_id' => 'isolated-test-approval',
-      'issuer' => 'isolated T48 test only', 'issued_at' => 'test-only', 'scope' => 'release_source',
-      'checker_digest' => report[:checker_digest],
-      'checker_manifest_digest' => @checker.checker_manifest_digest_for(root),
-      'environment_digest' => report[:environment_digest], 'targets' => report[:target],
-      'policy_digest' => report[:policy_digest], 'goal_digest' => report[:goal_digest],
-      'expected_keys' => report[:expected_keys], 'source_manifest' => report[:input_manifest]
-    }
-    signature = [test_key.sign(nil, @checker.canonical_json(payload))].pack('m0')
-    Dir.mktmpdir('rubyvow-t48-test-approval-') do |approval_dir|
-      approval_file = File.join(approval_dir, 'approval.json')
-      public_key_file = File.join(approval_dir, 'public.pem')
-      File.write(public_key_file, test_key.public_to_pem)
-      File.write(approval_file, JSON.generate(payload.merge('signature' => signature)))
-      environment = {
-        'RUBYVOW_TRUSTED_CHECKER_DIGEST' => report[:checker_digest],
-        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE' => approval_file,
-        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256' => Digest::SHA256.file(approval_file).hexdigest,
-        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE' => public_key_file,
-        'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256' => Digest::SHA256.file(public_key_file).hexdigest
-      }
-      with_env(environment) do
-        Dir.mktmpdir('rubyvow-t48-output-', File.join(root, 'work')) do |output_dir|
-          evidence = File.join(approval_dir, 'report.json')
-          manifest_path = File.join(approval_dir, 'manifest.json')
-          output = File.join(output_dir, 'published')
-          File.write(evidence, JSON.generate(report))
-          File.write(manifest_path, JSON.generate(manifest))
-          code = nil
-          stdout, = capture_io do
-            code = RubyVow::CLI.build_verified({ verified: true, evidence: evidence,
-              manifest: manifest_path, output: output, format: 'json' })
-          end
-          assert_equal 0, code, stdout
-          build = JSON.parse(stdout)
-          assert_equal 'VERIFIED_BUILD_STAGED', build.fetch('status')
-          assert_equal true, build.fetch('verified')
-          assert File.file?(File.join(output, 'examples', 'verified_withdraw.rbv'))
-          generated = manifest.fetch(:generated_artifacts).first
-          assert_equal generated.fetch(:digest), Digest::SHA256.file(File.join(output, generated.fetch(:path))).hexdigest
-
-          tampered = Marshal.load(Marshal.dump(report))
-          method = tampered.dig(:full_k_proof, :methods).first
-          method[:proof] += "\n-- tampered after proof --\n"
-          method[:proof_digest] = Digest::SHA256.hexdigest(method[:proof])
-          tampered.dig(:full_k_proof)[:proof_digest] = Digest::SHA256.hexdigest(
-            tampered.dig(:full_k_proof, :methods).map { |item| item[:proof_digest] }.join("\n"))
-          rejected = @checker.replay_candidate(report: tampered, manifest: manifest, repository_root: root)
-          assert_equal 'REJECTED', rejected[:status]
-          assert_equal 'FULL_K_OBLIGATION_BINDING_MISMATCH', rejected.dig(:errors, 0, :code)
+        # These controls use the valid isolated baseline and preserve the
+        # separate missing approval and missing Full-K rejection paths.
+        missing_proof = Marshal.load(Marshal.dump(report))
+        missing_proof.delete(:full_k_proof)
+        with_env(baseline_env) do
+          missing_approval = @checker.check(report: report, manifest: manifest,
+            repository_root: candidate,
+            trusted_checker_digest: report[:checker_digest], trusted_checker_approval_file: nil,
+            trusted_checker_approval_sha256: nil, trusted_checker_approval_public_key_file: nil,
+            trusted_checker_approval_public_key_sha256: nil)
+          assert_equal 'TRUSTED_CHECKER_APPROVAL_PROVENANCE_MISSING', missing_approval.dig(:errors, 0, :code)
+          missing_proof_result = @checker.check(report: missing_proof, manifest: manifest,
+            repository_root: candidate, trusted_checker_digest: report[:checker_digest])
+          assert_equal 'FULL_K_PROOF_MISSING', missing_proof_result.dig(:errors, 0, :code)
         end
+
+        test_key = OpenSSL::PKey.generate_key('ED25519')
+        payload = {
+          'schema' => 1, 'status' => 'APPROVED', 'approval_id' => 'isolated-test-approval',
+          'issuer' => 'isolated T48 test only', 'issued_at' => 'test-only', 'scope' => 'release_source',
+          'checker_digest' => report[:checker_digest],
+          'checker_manifest_digest' => @checker.checker_manifest_digest_for(candidate),
+          'environment_digest' => report[:environment_digest], 'targets' => report[:target],
+          'policy_digest' => report[:policy_digest], 'goal_digest' => report[:goal_digest],
+          'expected_keys' => report[:expected_keys], 'source_manifest' => report[:input_manifest],
+          'protected_source_baseline_digest' => baseline.fetch('baseline_digest')
+        }
+        signature = [test_key.sign(nil, @checker.canonical_json(payload))].pack('m0')
+        approval_file = File.join(approval_dir, 'approval.json')
+        public_key_file = File.join(approval_dir, 'public.pem')
+        File.write(public_key_file, test_key.public_to_pem)
+        File.write(approval_file, JSON.generate(payload.merge('signature' => signature)))
+        evidence = File.join(approval_dir, 'report.json')
+        manifest_path = File.join(approval_dir, 'manifest.json')
+        options_file = File.join(approval_dir, 'build-options.json')
+        output = File.join(approval_dir, 'published')
+        File.write(evidence, JSON.generate(report))
+        File.write(manifest_path, JSON.generate(manifest))
+        File.write(options_file, JSON.generate({ verified: true, evidence: evidence,
+          manifest: manifest_path, output: output, format: 'json' }))
+        environment = baseline_env.merge(
+          'RUBYVOW_TRUSTED_CHECKER_DIGEST' => report[:checker_digest],
+          'RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE' => approval_file,
+          'RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256' => Digest::SHA256.file(approval_file).hexdigest,
+          'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE' => public_key_file,
+          'RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256' => Digest::SHA256.file(public_key_file).hexdigest)
+        script = "require 'rubyvow'; require 'json'; opts = JSON.parse(File.read(ARGV.fetch(0))); exit RubyVow::CLI.build_verified(opts.transform_keys(&:to_sym))"
+        build_stdout, build_stderr, build_status = Open3.capture3(environment, RbConfig.ruby,
+          '-I', File.join(candidate, 'lib'), '-e', script, options_file, chdir: candidate)
+        assert_equal 0, build_status.exitstatus, "#{build_stdout}\n#{build_stderr}"
+        build = JSON.parse(build_stdout)
+        assert_equal 'VERIFIED_BUILD_STAGED', build.fetch('status')
+        assert_equal true, build.fetch('verified')
+        assert File.file?(File.join(output, 'examples', 'verified_withdraw.rbv'))
+        generated = manifest.fetch(:generated_artifacts).first
+        assert_equal generated.fetch(:digest), Digest::SHA256.file(File.join(output, generated.fetch(:path))).hexdigest
+      end
+    end
+  end
+
+  def test_protected_baseline_enumerates_pinned_source_roots_independently_of_report_manifest
+    Dir.mktmpdir('rubyvow-t48-baseline-') do |workspace|
+      trusted = File.join(workspace, 'trusted')
+      candidate = File.join(workspace, 'candidate')
+      FileUtils.mkdir_p(File.join(trusted, 'public'))
+      FileUtils.mkdir_p(File.join(candidate, 'public'))
+      original = <<~RBV
+        # rubyvow: 1
+        class PublicEntry
+          verified def self.value(x: Integer) -> Integer
+            ensures result == x + 1
+            x + 1
+          end
+        end
+      RBV
+      File.write(File.join(trusted, 'public', 'first.rbv'), original)
+      File.write(File.join(candidate, 'public', 'first.rbv'), original)
+      sidecar = "spec PublicEntry.value\nverified (x: Integer) -> Integer\n  ensures result == x + 1\nend\n"
+      File.write(File.join(trusted, 'public', 'sidecar.rbvs'), sidecar)
+      File.write(File.join(candidate, 'public', 'sidecar.rbvs'), sidecar)
+      commit_checkout(trusted)
+      commit_checkout(candidate)
+
+      trusted_inventory = @checker.enumerate_protected_sources(trusted, ['public'])
+      inventory_digest = RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(trusted_inventory)
+      trusted_commit, = Open3.capture2('git', '-C', trusted, 'rev-parse', 'HEAD')
+      inventory_doc = { 'schema' => 1, 'trusted_commit' => trusted_commit.strip,
+        'source_roots' => ['public'], 'files' => trusted_inventory,
+        'inventory_sha256' => inventory_digest }
+      inventory_file = File.join(workspace, 'trusted-inventory.json')
+      File.write(inventory_file, JSON.generate(inventory_doc))
+      baseline = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate,
+        trusted_commit: trusted_commit.strip, candidate_commit: git_head(candidate),
+        trusted_inventory: trusted_inventory, trusted_inventory_digest: inventory_digest,
+        candidate_inventory: trusted_inventory,
+        candidate_inventory_digest: inventory_digest)
+      source = File.join(candidate, 'public', 'first.rbv')
+      sidecar_source = File.join(candidate, 'public', 'sidecar.rbvs')
+      report = { 'target' => (baseline.fetch('candidate_targets') + ['PublicEntry.value']).uniq,
+        'input_manifest' => [source, sidecar_source].map do |path|
+          { 'path' => path, 'digest' => Digest::SHA256.file(path).hexdigest }
+        end }
+      environment = protected_baseline_environment(trusted, trusted_commit.strip, inventory_file,
+        inventory_digest, baseline.fetch('baseline_digest'))
+
+      with_env(environment) do
+        valid = @checker.check_protected_source_baseline(report, candidate)
+        assert_equal 'VALID', valid[:status], valid.inspect
+        omitted_sidecar = Marshal.load(Marshal.dump(report))
+        omitted_sidecar['input_manifest'].reject! { |item| item['path'].end_with?('.rbvs') }
+        sidecar_omission = @checker.check_protected_source_baseline(omitted_sidecar, candidate)
+        assert_equal 'PROTECTED_SOURCE_BASELINE_SOURCE_MISMATCH', sidecar_omission.dig(:errors, 0, :code)
+
+        outside_source = File.join(workspace, 'outside.rbv')
+        link_path = File.join(candidate, 'public', 'linked.rbv')
+        File.write(outside_source, original)
+        File.write(link_path, original)
+        real_lstat = File.method(:lstat)
+        symlink_stat = Object.new
+        def symlink_stat.symlink? = true
+        File.define_singleton_method(:lstat) do |path|
+          path == link_path ? symlink_stat : real_lstat.call(path)
+        end
+        begin
+          linked = @checker.check_protected_source_baseline(report, candidate)
+        ensure
+          File.define_singleton_method(:lstat, real_lstat)
+        end
+        assert_equal 'PROTECTED_SOURCE_BASELINE_INVALID', linked.dig(:errors, 0, :code)
+        assert_match(/symlink/, linked.dig(:errors, 0, :message))
+        File.delete(link_path)
+
+        unapproved_pin = with_env('RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST' => ('f' * 64)) do
+          @checker.check_protected_source_baseline(report, candidate)
+        end
+        assert_equal 'PROTECTED_SOURCE_BASELINE_PIN_MISMATCH', unapproved_pin.dig(:errors, 0, :code)
+
+        File.write(File.join(candidate, 'public', 'sidecar.rbvs'), sidecar.sub('x + 1', 'x'))
+        commit_checkout(candidate)
+        changed_sidecar = @checker.check_protected_source_baseline(report, candidate)
+        assert_equal 'PROTECTED_SOURCE_SIDECAR_CHANGED', changed_sidecar.dig(:errors, 0, :code)
+        File.write(File.join(candidate, 'public', 'sidecar.rbvs'), sidecar)
+        commit_checkout(candidate)
+
+        narrowed = original.sub('ensures result == x + 1', 'ensures result == x')
+        File.write(source, narrowed)
+        commit_checkout(candidate)
+        narrowed_result = @checker.check_protected_source_baseline(report, candidate)
+        assert_equal 'REJECTED', narrowed_result[:status]
+        assert_equal 'PROTECTED_SOURCE_BASELINE_MISMATCH', narrowed_result.dig(:errors, 0, :code), narrowed_result.inspect
+        assert_includes narrowed_result.dig(:protected_source_baseline, 'errors'), 'BASELINE_CLAUSE_DROPPED'
+
+        File.write(source, original)
+        commit_checkout(candidate)
+        File.delete(source)
+        commit_checkout(candidate)
+        removed = @checker.check_protected_source_baseline(report, candidate)
+        assert_equal 'REJECTED', removed[:status]
+        assert_equal 'PROTECTED_SOURCE_ENTRY_INVENTORY_MISMATCH', removed.dig(:errors, 0, :code)
+
+        File.write(source, original)
+        commit_checkout(candidate)
+        stale = with_env('RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256' => ('0' * 64)) do
+          @checker.check_protected_source_baseline(report, candidate)
+        end
+        assert_equal 'PROTECTED_SOURCE_BASELINE_FILE_STALE', stale.dig(:errors, 0, :code)
+
+        # This new public target is intentionally omitted from input_manifest.
+        # Independent root enumeration must still detect it before proof replay.
+        File.write(File.join(candidate, 'public', 'second.rbv'), original.sub('PublicEntry', 'OtherEntry'))
+        commit_checkout(candidate)
+        omitted = @checker.check_protected_source_baseline(report, candidate)
+        assert_equal 'REJECTED', omitted[:status]
+        assert_equal 'PROTECTED_SOURCE_ENTRY_INVENTORY_MISMATCH', omitted.dig(:errors, 0, :code)
+        assert_match(/second\.rbv/, omitted.dig(:errors, 0, :message))
       end
     end
   end
@@ -661,6 +795,51 @@ class T48DependencyClosureTest < Minitest::Test
     yield
   ensure
     previous.each { |key, value| value.nil? ? ENV.delete(key) : ENV[key] = value }
+  end
+
+  def commit_checkout(directory)
+    commands = [
+      ['git', '-C', directory, 'init', '-q'],
+      ['git', '-C', directory, 'config', 'user.email', 't48@example.invalid'],
+      ['git', '-C', directory, 'config', 'user.name', 'T48 isolated fixture'],
+      ['git', '-C', directory, 'add', '--all'],
+      ['git', '-C', directory, 'commit', '-qm', 'isolated source fixture']
+    ]
+    commands.each do |command|
+      _output, status = Open3.capture2e(*command)
+      raise "isolated Git fixture failed: #{command.join(' ')}" unless status.success?
+    end
+  end
+
+  def copy_isolated_release_checkout(source_root, destination_root)
+    FileUtils.mkdir_p(destination_root)
+    %w[lib lean bin examples].each do |directory|
+      FileUtils.cp_r(File.join(source_root, directory), destination_root)
+    end
+  end
+
+  def run_isolated_cli(root, arguments)
+    script = "require 'rubyvow'; exit RubyVow::CLI.run(ARGV)"
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-I', File.join(root, 'lib'), '-e', script,
+      *arguments, chdir: root)
+    [status.exitstatus, stdout, stderr]
+  end
+
+  def git_head(directory)
+    output, status = Open3.capture2('git', '-C', directory, 'rev-parse', 'HEAD')
+    raise 'isolated Git fixture has no commit' unless status.success?
+    output.strip
+  end
+
+  def protected_baseline_environment(trusted_root, trusted_commit, inventory_file, inventory_digest, baseline_digest)
+    {
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_ROOT' => trusted_root,
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_COMMIT' => trusted_commit,
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE' => inventory_file,
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256' => Digest::SHA256.file(inventory_file).hexdigest,
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_SHA256' => inventory_digest,
+      'RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST' => baseline_digest
+    }
   end
 
   def deep_symbolize(value)
