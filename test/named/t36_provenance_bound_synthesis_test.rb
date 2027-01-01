@@ -80,9 +80,41 @@ class T36ProvenanceBoundSynthesisTest < Minitest::Test
   def test_rbs_signature_mutation_is_rejected
     rbs_path = File.join(ROOT, "test/fixtures/t12_rails_policy/sig/document_policy.rbs")
     source = File.read(rbs_path).sub("_PolicyDocument document) -> bool", "_PolicyDocument document) -> Integer")
-    lock_path = File.join(ROOT, "test/fixtures/t12_rails_policy/Gemfile.lock")
-    lock = @runner.send(:parse_lock, File.binread(lock_path))
-    assert_raises(ArgumentError) { @runner.send(:parse_rbs, source, rbs_path, lock) }
+    require "rbs"
+    lock = { "prism_version" => Prism::VERSION, "prism" => "#{Prism::VERSION}-#{Gem.loaded_specs.fetch('prism').platform}",
+      "rbs" => RBS::VERSION }
+    assert_raises(ArgumentError) { @runner.send(:parse_rbs, source, lock) }
+  end
+
+  def test_rbs_rejects_invalid_locked_versions_before_runtime_activation
+    source = File.binread(File.join(ROOT, "test/fixtures/t12_rails_policy/sig/document_policy.rbs"))
+    lock = { "prism_version" => "1.0.0'; raise 'injected' #", "rbs" => "4.1.3" }
+    error = assert_raises(ArgumentError) { @runner.send(:parse_rbs, source, lock) }
+    assert_match(/invalid Prism or RBS version/, error.message)
+  end
+
+  def test_contract_replay_rejects_a_solver_other_than_the_configured_runtime
+    contract = File.binread(File.join(ROOT, "test/fixtures/t12_rails_policy/specs/document_policy.rbv"))
+    weakened = contract.sub("ensures result == (same_tenant && (admin || owner))", "ensures true")
+    error = assert_raises(ArgumentError) { @runner.send(:check_contract, weakened) }
+    assert_match(/approved contract bytes changed/, error.message)
+
+    Dir.mktmpdir("rubyvow-t36-solver") do |directory|
+      supplied_solver = File.join(directory, "z3.exe")
+      configured_solver = File.join(directory, "other-z3.exe")
+      File.binwrite(supplied_solver, "not an executable")
+      File.binwrite(configured_solver, "different executable")
+      old_solver = ENV["RUBYVOW_Z3"]
+      ENV["RUBYVOW_Z3"] = configured_solver
+      runner = RubyVow::Analysis::ProvenanceBoundSynthesis.new(root: ROOT, z3_path: supplied_solver)
+
+      error = assert_raises(ArgumentError) do
+        runner.send(:check_contract, contract)
+      end
+      assert_match(/differs from the solver executable/, error.message)
+    ensure
+      old_solver ? ENV["RUBYVOW_Z3"] = old_solver : ENV.delete("RUBYVOW_Z3")
+    end
   end
 
   def test_search_budget_exhaustion_remains_unknown

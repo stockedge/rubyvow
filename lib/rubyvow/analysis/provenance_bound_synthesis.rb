@@ -25,6 +25,7 @@ module RubyVow
         sig/document_policy.rbs
       ].freeze
       TRACE_PATH = "test/fixtures/document_policy_conformance.json".freeze
+      CONTRACT_SHA256 = "0bf14d18056f22271c9fb65f5937be50b1fc54a43d928fbcb4ae082846ae5a4a".freeze
       SEED = 0
       BUDGET = 20_000
 
@@ -38,10 +39,9 @@ module RubyVow
         bytes = read_inputs
         trace = parse_trace(bytes.fetch(TRACE_PATH))
         lock = parse_lock(bytes.fetch("#{FIXTURE}/Gemfile.lock"))
-        rbs = parse_rbs(bytes.fetch("#{FIXTURE}/sig/document_policy.rbs"),
-          File.join(@root, FIXTURE, "sig", "document_policy.rbs"), lock)
+        rbs = parse_rbs(bytes.fetch("#{FIXTURE}/sig/document_policy.rbs"), lock)
         schema = validate_schema(bytes.fetch("#{FIXTURE}/db/migrate/20261230000000_create_policy_records.rb"))
-        contract = check_contract
+        contract = check_contract(bytes.fetch("#{FIXTURE}/specs/document_policy.rbv"))
 
         bad_source = bytes.fetch("#{FIXTURE}/app/policies/mutated_document_policy.rb")
           .sub("class MutatedDocumentPolicy", "class DocumentPolicy")
@@ -66,7 +66,6 @@ module RubyVow
         raise "repair failed the security partition" unless security.fetch("status") == "PASSED"
 
         input_digests = bytes.to_h { |path, content| [path, Digest::SHA256.hexdigest(content)] }
-        input_digests[TRACE_PATH] = Digest::SHA256.hexdigest(File.binread(File.join(@root, TRACE_PATH)))
         checker_digest = Digest::SHA256.file(File.expand_path("offline_synthesis.rb", __dir__)).hexdigest
         acceptance_blockers = ["Candidate remains unapproved; independent contract ownership review is required.",
           "The migration is source-bound; this flow does not claim a live Rails or database replay."]
@@ -142,9 +141,14 @@ module RubyVow
         trace
       end
 
-      def parse_rbs(bytes, path, lock)
-        gem "prism", "=#{lock.fetch('prism_version')}"
-        gem "rbs", "=#{lock.fetch('rbs')}"
+      def parse_rbs(bytes, lock)
+        prism_version = lock.fetch("prism_version")
+        rbs_version = lock.fetch("rbs")
+        unless [prism_version, rbs_version].all? { |version| version.is_a?(String) && Gem::Version.correct?(version) }
+          raise ArgumentError, "lockfile contains an invalid Prism or RBS version"
+        end
+        gem "prism", "=#{prism_version}"
+        gem "rbs", "=#{rbs_version}"
         require "rbs"
         _buffer, _comments, declarations = RBS::Parser.parse_signature(bytes.force_encoding(Encoding::UTF_8))
         names = declarations.filter_map { |declaration| declaration.name.to_s if declaration.respond_to?(:name) }
@@ -162,15 +166,29 @@ module RubyVow
         raise ArgumentError, "RBS policy signature differs from the typed actor/document boundary" unless
           parameters == [["actor", "_PolicyActor"], ["document", "_PolicyDocument"]] &&
           function.return_type.is_a?(RBS::Types::Bases::Bool)
-        runner = "require 'rubygems'; gem 'prism', '=#{lock.fetch('prism_version')}'; " \
-          "gem 'rbs', '=#{lock.fetch('rbs')}'; load ARGV.shift"
-        stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-e", runner, Gem.bin_path("rbs", "rbs"),
-          "-I", File.dirname(path), "validate")
-        raise ArgumentError, "RBS validation failed" unless process.success?
+        validation_log = nil
+        Dir.mktmpdir("rubyvow-t36-rbs") do |directory|
+          signature_path = File.join(directory, "document_policy.rbs")
+          File.binwrite(signature_path, bytes)
+          runner = <<~'RUBY'
+            require 'rubygems'
+            executable = ARGV.shift
+            prism = ARGV.shift
+            rbs = ARGV.shift
+            gem 'prism', "=#{prism}"
+            gem 'rbs', "=#{rbs}"
+            load executable
+          RUBY
+          rbs_executable = Gem.bin_path("rbs", "rbs", "=#{rbs_version}")
+          stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-e", runner, rbs_executable,
+            prism_version, rbs_version, "-I", directory, "validate")
+          raise ArgumentError, "RBS validation failed" unless process.success?
+          validation_log = stdout + stderr
+        end
         { "status" => "PARSED", "validation_status" => "VALID", "version" => RBS::VERSION,
           "prism_runtime" => "#{Gem.loaded_specs.fetch('prism').version}-#{Gem.loaded_specs.fetch('prism').platform}",
-          "validator_sha256" => Digest::SHA256.file(Gem.bin_path("rbs", "rbs")).hexdigest,
-          "validation_log_sha256" => Digest::SHA256.hexdigest(stdout + stderr) }
+          "validator_sha256" => Digest::SHA256.file(Gem.bin_path("rbs", "rbs", "=#{rbs_version}")).hexdigest,
+          "validation_log_sha256" => Digest::SHA256.hexdigest(validation_log) }
       end
 
       def parse_lock(bytes)
@@ -203,13 +221,27 @@ module RubyVow
           "columns" => expected }
       end
 
-      def check_contract
+      def check_contract(contract_bytes)
+        require_relative "../core"
+        unless Digest::SHA256.hexdigest(contract_bytes) == CONTRACT_SHA256
+          raise ArgumentError, "approved contract bytes changed; synthesis cannot reinterpret a spec change as a repair"
+        end
         raise ArgumentError, "RUBYVOW_Z3 must name the configured solver executable" unless @z3_path && File.file?(@z3_path)
+        configured = Core.executable_identity(ENV.fetch("RUBYVOW_Z3", "z3"))
+        supplied = Core.executable_identity(@z3_path)
+        raise ArgumentError, "RUBYVOW_Z3 differs from the solver executable selected for contract replay" unless
+          supplied && configured && supplied.fetch(:resolved) == configured.fetch(:resolved) && supplied.fetch(:sha256) == configured.fetch(:sha256)
         z3_output, z3_error, z3_status = Open3.capture3(@z3_path, "-version")
         raise ArgumentError, "Z3 version probe failed" unless z3_status.success?
-        require_relative "../core"
-        result = Core.check(File.join(@root, FIXTURE, "specs", "document_policy.rbv"))
-        raise ArgumentError, "contract obligation rerun was not SMT_VALID" unless result[:status] == "SMT_VALID"
+        result = nil
+        Dir.mktmpdir("rubyvow-t36-contract") do |directory|
+          contract_path = File.join(directory, "document_policy.rbv")
+          File.binwrite(contract_path, contract_bytes)
+          result = Core.check(contract_path)
+        end
+        raise ArgumentError, "contract obligation rerun was not SMT_VALID" unless
+          result[:status] == "SMT_VALID" && result[:obligations].is_a?(Array) && !result[:obligations].empty? &&
+          result[:obligations].all? { |obligation| obligation[:status] == "SMT_VALID" }
         { "status" => result[:status], "z3_version" => (z3_output + z3_error).strip,
           "z3_executable_sha256" => Digest::SHA256.file(@z3_path).hexdigest,
           "obligations" => result.fetch(:obligations).map do |obligation|
