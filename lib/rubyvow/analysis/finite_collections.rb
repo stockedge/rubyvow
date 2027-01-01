@@ -328,13 +328,39 @@ module RubyVow
         def fetch_key_token(node)
           case node
           when Prism::IntegerNode then "i:#{node.value}"
+          when Prism::FloatNode
+            value = node.value
+            return nil unless value.finite?
+            "f:#{value.zero? ? '0' : value.to_s}"
           when Prism::StringNode then "s:#{node.unescaped.b.unpack1('H*')}"
           when Prism::SymbolNode then "y:#{node.unescaped.b.unpack1('H*')}"
           when Prism::TrueNode then 'b:true'
           when Prism::FalseNode then 'b:false'
           when Prism::NilNode then 'n:nil'
+          when Prism::ArrayNode
+            tokens = node.elements.map { |element| fetch_key_token(element) }
+            return nil if tokens.any?(&:nil?)
+            "q:[#{tokens.map { |token| framed_token(token) }.join}]"
+          when Prism::HashNode
+            return nil unless node.elements.all? { |entry| entry.is_a?(Prism::AssocNode) }
+            pairs = node.elements.map do |entry|
+              key = fetch_key_token(entry.key)
+              value = fetch_key_token(entry.value)
+              return nil unless key && value
+              [key, value]
+            end
+            return nil unless pairs.map(&:first).uniq.length == pairs.length
+            "m:{#{pairs.sort.map { |key, value| framed_token(key) + framed_token(value) }.join}}"
+          when Prism::CallNode
+            if node.name == :to_set && node.receiver.is_a?(Prism::ArrayNode) && node.arguments.nil? && node.block.nil?
+              tokens = node.receiver.elements.map { |element| fetch_key_token(element) }
+              return nil if tokens.any?(&:nil?)
+              "t:{#{tokens.uniq.sort.map { |token| framed_token(token) }.join}}"
+            end
           end
         end
+
+        def framed_token(token) = "#{token.bytesize}:#{token}"
 
         def fetch_domain_lean_source(keys, requested_key)
           encoded_keys = keys.map { |key| lean_codepoints(key) }.join(', ')
@@ -363,9 +389,11 @@ module RubyVow
         def eval_node(node, env)
           case node
           when Prism::IntegerNode then node.value
+          when Prism::FloatNode then node.value
           when Prism::TrueNode then true
           when Prism::FalseNode then false
           when Prism::StringNode then node.unescaped
+          when Prism::SymbolNode then node.unescaped.to_sym
           when Prism::LocalVariableReadNode then env.fetch(node.name.to_s)
           when Prism::ArrayNode then Sequence.new(node.elements.map { |element| eval_node(element, env) })
           when Prism::HashNode
@@ -433,13 +461,20 @@ module RubyVow
           raise TypeError, 'quantifier expectation must be Bool' unless expected == true || expected == false
           node = @tree
           unless node.is_a?(Prism::CallNode) && node.receiver.nil? && %w[forall exists].include?(node.name.to_s) &&
-              node.arguments&.arguments&.length == 1 && node.arguments.arguments.first.is_a?(Prism::ArrayNode)
-            raise ArgumentError, 'Lean quantifier proof requires forall/exists over an integer array literal'
+              node.arguments&.arguments&.length == 1
+            raise ArgumentError, 'Lean quantifier proof requires forall/exists over a literal finite sequence or set'
           end
-          values = node.arguments.arguments.first.elements
-          unless values.all? { |value| value.is_a?(Prism::IntegerNode) }
-            raise ArgumentError, 'Lean quantifier proof currently supports integer sequence literals only'
+          values_node = node.arguments.arguments.first
+          as_set = values_node.is_a?(Prism::CallNode) && values_node.name == :to_set &&
+            values_node.receiver.is_a?(Prism::ArrayNode) && values_node.arguments.nil? && values_node.block.nil?
+          values_node = values_node.receiver if as_set
+          unless values_node.is_a?(Prism::ArrayNode)
+            raise ArgumentError, 'Lean quantifier proof requires a literal Array or Array.to_set domain'
           end
+          values = values_node.elements
+          types = values.map { |value| quantifier_literal_type(value) }
+          raise ArgumentError, 'quantifier values must be supported immutable literals of one type' if types.any?(&:nil?) || types.uniq.length > 1
+          element_type = types.first || 'Int'
           block = node.block
           parameters = block&.parameters&.parameters
           unless block.is_a?(Prism::BlockNode) && parameters && parameters.requireds.length == 1 &&
@@ -449,23 +484,30 @@ module RubyVow
           end
           body = block.body&.body || []
           raise ArgumentError, 'Lean quantifier proof requires one block expression' unless body.length == 1
-          predicate = lean_predicate(body.fetch(0), parameters.requireds.fetch(0).name.to_s)
+          predicate = lean_predicate(body.fetch(0), parameters.requireds.fetch(0).name.to_s, element_type)
           operation = node.name.to_s == 'forall' ? 'rubyvowForall' : 'rubyvowExists'
           expected_text = expected ? 'true' : 'false'
-          list_text = values.map { |value| value.value.to_s }.join(', ')
+          list_text = values.map { |value| lean_quantifier_literal(value, element_type) }.join(', ')
+          source_values = "[#{list_text}]"
+          source_values = "rubyvowFiniteSet #{element_type} #{source_values}" if as_set
           <<~LEAN
             import Std
             set_option autoImplicit false
-            def rubyvowForall (values : List Int) (predicate : Int → Bool) : Bool :=
+            universe u
+            inductive RubyVowSymbol where
+              | ofString : String → RubyVowSymbol
+              deriving DecidableEq, Repr
+            def rubyvowFiniteSet (α : Type u) [DecidableEq α] (values : List α) : List α := values.eraseDups
+            def rubyvowForall (α : Type u) (values : List α) (predicate : α → Bool) : Bool :=
               match values with
               | [] => true
-              | value :: rest => predicate value && rubyvowForall rest predicate
-            def rubyvowExists (values : List Int) (predicate : Int → Bool) : Bool :=
+              | value :: rest => predicate value && rubyvowForall α rest predicate
+            def rubyvowExists (α : Type u) (values : List α) (predicate : α → Bool) : Bool :=
               match values with
               | [] => false
-              | value :: rest => predicate value || rubyvowExists rest predicate
-            theorem rubyvow_forall_spec (values : List Int) (predicate : Int → Bool) :
-                rubyvowForall values predicate = true ↔ ∀ value, value ∈ values → predicate value = true := by
+              | value :: rest => predicate value || rubyvowExists α rest predicate
+            theorem rubyvow_forall_spec (α : Type u) (values : List α) (predicate : α → Bool) :
+                rubyvowForall α values predicate = true ↔ ∀ value, value ∈ values → predicate value = true := by
               induction values with
               | nil => simp [rubyvowForall]
               | cons head tail ih =>
@@ -482,8 +524,8 @@ module RubyVow
                   · apply ih.mpr
                     intro value inTail
                     exact allValues value (by simp [inTail])
-            theorem rubyvow_exists_spec (values : List Int) (predicate : Int → Bool) :
-                rubyvowExists values predicate = true ↔ ∃ value, value ∈ values ∧ predicate value = true := by
+            theorem rubyvow_exists_spec (α : Type u) (values : List α) (predicate : α → Bool) :
+                rubyvowExists α values predicate = true ↔ ∃ value, value ∈ values ∧ predicate value = true := by
               induction values with
               | nil => simp [rubyvowExists]
               | cons head tail ih =>
@@ -500,39 +542,73 @@ module RubyVow
                   · subst value
                     exact Or.inl holds
                   · exact Or.inr (ih.mpr ⟨value, inTail, holds⟩)
-            theorem rubyvow_forall_empty (predicate : Int → Bool) : rubyvowForall [] predicate = true := by
+            theorem rubyvow_forall_empty (α : Type u) (predicate : α → Bool) : rubyvowForall α [] predicate = true := by
               rfl
-            theorem rubyvow_exists_empty (predicate : Int → Bool) : rubyvowExists [] predicate = false := by
+            theorem rubyvow_exists_empty (α : Type u) (predicate : α → Bool) : rubyvowExists α [] predicate = false := by
               rfl
-            def rubyvowSourceValues : List Int := [#{list_text}]
-            def rubyvowSourcePredicate (x : Int) : Bool := #{predicate}
+            def rubyvowSourceValues : List #{element_type} := #{source_values}
+            def rubyvowSourcePredicate (x : #{element_type}) : Bool := #{predicate}
             theorem rubyvow_source_quantifier :
-                #{operation} rubyvowSourceValues rubyvowSourcePredicate = #{expected_text} := by
+                #{operation} #{element_type} rubyvowSourceValues rubyvowSourcePredicate = #{expected_text} := by
               decide
           LEAN
         end
 
-        def lean_predicate(node, parameter)
+        def quantifier_literal_type(node)
+          case node
+          when Prism::IntegerNode then 'Int'
+          when Prism::TrueNode, Prism::FalseNode then 'Bool'
+          when Prism::StringNode then 'String'
+          when Prism::SymbolNode then 'RubyVowSymbol'
+          end
+        end
+
+        def lean_quantifier_literal(node, type)
           case node
           when Prism::IntegerNode then node.value.to_s
           when Prism::TrueNode then 'true'
           when Prism::FalseNode then 'false'
+          when Prism::StringNode then lean_string(node.unescaped)
+          when Prism::SymbolNode then "RubyVowSymbol.ofString (#{lean_string(node.unescaped)})"
+          else raise ArgumentError, "unsupported #{type} quantifier literal"
+          end
+        end
+
+        def lean_string(value)
+          "String.ofList [#{value.codepoints.map { |point| "Char.ofNat #{point}" }.join(', ')}]"
+        end
+
+        def lean_predicate(node, parameter, element_type)
+          case node
+          when Prism::IntegerNode
+            raise ArgumentError, 'quantifier literal type does not match its domain' unless element_type == 'Int'
+            node.value.to_s
+          when Prism::TrueNode, Prism::FalseNode
+            raise ArgumentError, 'quantifier literal type does not match its domain' unless element_type == 'Bool'
+            node.is_a?(Prism::TrueNode) ? 'true' : 'false'
+          when Prism::StringNode
+            raise ArgumentError, 'quantifier literal type does not match its domain' unless element_type == 'String'
+            lean_string(node.unescaped)
+          when Prism::SymbolNode
+            raise ArgumentError, 'quantifier literal type does not match its domain' unless element_type == 'RubyVowSymbol'
+            "RubyVowSymbol.ofString (#{lean_string(node.unescaped)})"
           when Prism::LocalVariableReadNode
             raise ArgumentError, 'quantifier body may only read its bound parameter' unless node.name.to_s == parameter
             'x'
           when Prism::AndNode
-            "(#{lean_predicate(node.left, parameter)} && #{lean_predicate(node.right, parameter)})"
+            "(#{lean_predicate(node.left, parameter, element_type)} && #{lean_predicate(node.right, parameter, element_type)})"
           when Prism::OrNode
-            "(#{lean_predicate(node.left, parameter)} || #{lean_predicate(node.right, parameter)})"
+            "(#{lean_predicate(node.left, parameter, element_type)} || #{lean_predicate(node.right, parameter, element_type)})"
           when Prism::CallNode
             if node.name == :! && node.receiver && node.arguments.nil?
-              "(!#{lean_predicate(node.receiver, parameter)})"
+              "(!#{lean_predicate(node.receiver, parameter, element_type)})"
             elsif node.receiver && node.arguments&.arguments&.length == 1
               operator = node.name.to_s
-              unless %w[+ - * == != < <= > >=].include?(operator)
+              supported = element_type == 'Int' ? %w[+ - * == != < <= > >=] : %w[== !=]
+              unless supported.include?(operator)
                 raise ArgumentError, "unsupported Lean quantifier operator #{operator}"
               end
-              "(#{lean_predicate(node.receiver, parameter)} #{operator} #{lean_predicate(node.arguments.arguments.first, parameter)})"
+              "(#{lean_predicate(node.receiver, parameter, element_type)} #{operator} #{lean_predicate(node.arguments.arguments.first, parameter, element_type)})"
             else
               raise ArgumentError, 'unsupported Lean quantifier expression'
             end

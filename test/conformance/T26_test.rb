@@ -220,6 +220,32 @@ class T26FiniteCollectionsTest < Minitest::Test
     assert_match(/false|failed|unsolved/i, rejected[:output])
   end
 
+  def test_typed_quantifier_proofs_support_bool_string_and_set_domains
+    checker = RubyVow::Verification::Lean.new
+    cases = [
+      ['forall([true, false]) { |value| value == true || value == false }', true],
+      ['exists(["red", "blue"]) { |value| value == "blue" }', true],
+      ['exists([:red, :blue]) { |value| value == :blue }', true],
+      ['forall(["red", "blue"].to_set) { |value| value != "" }', true]
+    ]
+    cases.each do |source, expected|
+      expression = FC::Expression.new(source)
+      assert expression.evaluate, source
+      result = checker.check(expression.lean_quantifier_source(expected: expected), timeout_seconds: 180)
+      assert result[:valid], "#{source}: #{result[:output]}"
+      assert_empty result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+    end
+  end
+
+  def test_quantifier_type_mismatch_and_heterogeneous_domains_fail_closed
+    assert_raises(ArgumentError) do
+      FC::Expression.new('forall([1, true]) { |value| value == 1 }').lean_quantifier_source(expected: true)
+    end
+    assert_raises(ArgumentError) do
+      FC::Expression.new('forall(["red"]) { |value| value > 1 }').lean_quantifier_source(expected: true)
+    end
+  end
+
   def test_map_fetch_domain_proof_is_bound_to_literal_source_and_lean
     source = '{"a" => 7, "b" => 8}.fetch("a")'
     expression = FC::Expression.new(source)
@@ -248,11 +274,31 @@ class T26FiniteCollectionsTest < Minitest::Test
 
     dynamic_map = FC::Expression.new('mapping.fetch("a")').fetch_domain_report(lean_checker: checker)
     computed_key = FC::Expression.new('{"a" => 7}.fetch(key)').fetch_domain_report(lean_checker: checker)
-    unsupported_key = FC::Expression.new('{1.5 => 7}.fetch(1.5)').fetch_domain_report(lean_checker: checker)
+    unsupported_key = FC::Expression.new('{Object.new => 7}.fetch(1.5)').fetch_domain_report(lean_checker: checker)
     [dynamic_map, computed_key, unsupported_key].each do |report|
       assert_equal 'UNKNOWN', report.fetch('status')
       refute report.fetch('complete')
     end
+  end
+
+  def test_map_fetch_domain_supports_structured_immutable_literal_keys
+    checker = RubyVow::Verification::Lean.new
+    float_key = FC::Expression.new('{1.5 => 7}.fetch(1.5)').fetch_domain_report(lean_checker: checker)
+    assert_equal 'PROVED', float_key.fetch('status'), float_key.inspect
+    symbol_key = FC::Expression.new('{:ready => 7}.fetch(:ready)').fetch_domain_report(lean_checker: checker)
+    assert_equal 'PROVED', symbol_key.fetch('status'), symbol_key.inspect
+
+    source = '{["a", 1] => 7, ["b", 2] => 8}.fetch(["b", 2])'
+    report = FC::Expression.new(source).fetch_domain_report(lean_checker: checker)
+    assert_equal 'PROVED', report.fetch('status'), report.inspect
+    assert_equal 'q:[4:s:623:i:2]', report.fetch('fetch_key')
+
+    absent = FC::Expression.new('{["a", 1] => 7}.fetch(["b", 2])').fetch_domain_report(lean_checker: checker)
+    assert_equal 'REFUTED', absent.fetch('status')
+    assert_equal 'FETCH_KEY_ABSENT', absent.fetch('reason_codes').first
+
+    unsupported = FC::Expression.new('{[Object.new] => 7}.fetch(["b"])').fetch_domain_report(lean_checker: checker)
+    assert_equal 'UNKNOWN', unsupported.fetch('status')
   end
 
   def test_map_fetch_domain_replay_rejects_stale_source_and_tampered_domain
