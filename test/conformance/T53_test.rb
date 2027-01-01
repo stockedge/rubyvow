@@ -381,6 +381,9 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
       assert_equal "UNKNOWN", report.fetch("status")
       refute_equal "PROVED", report.fetch("status")
       assert_equal "UNSUPPORTED", report.fetch("suites").fetch(0).fetch("status")
+      assurance = report.fetch("final_report_assurance")
+      assert_equal RubyVow::Acceptance.final_report_assurance_digest(assurance),
+        report.fetch("final_report_assurance_digest")
     ensure
       $stdout = old
       ENV["RUBYVOW_QUINT"] = prior_quint
@@ -401,6 +404,10 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     full = JSON.parse(output.string)
     assert_equal RubyVow::Acceptance::SUITES.sort, full.fetch("suites").map { |suite| suite.fetch("name") }.sort
     assert_equal "full-spec", full.fetch("target")
+    full_assurance = full.fetch("final_report_assurance")
+    assert_equal RubyVow::Acceptance.final_report_assurance_digest(full_assurance),
+      full.fetch("final_report_assurance_digest")
+    assert_equal false, full_assurance.fetch("release_promotion")
 
     output = StringIO.new
     $stdout = output
@@ -412,6 +419,9 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     assert_equal "base", base.fetch("profile")
     assert_equal RubyVow::Acceptance::BASE_SUITES.sort, base.fetch("suites").map { |suite| suite.fetch("name") }.sort
     assert_equal "full-spec", base.fetch("target")
+    base_assurance = base.fetch("final_report_assurance")
+    assert_equal RubyVow::Acceptance.final_report_assurance_digest(base_assurance),
+      base.fetch("final_report_assurance_digest")
   ensure
     $stdout = old_stdout if old_stdout
     RubyVow::Acceptance.define_singleton_method(:run_test_suite, previous) if previous

@@ -7,8 +7,10 @@ require "json"
 require "open3"
 require "openssl"
 require "tmpdir"
+require "stringio"
 require_relative "../lib/rubyvow/acceptance"
 require_relative "../lib/rubyvow/core"
+require_relative "../lib/rubyvow/evidence"
 
 class AcceptanceSummaryTest < Minitest::Test
   ProcessStatus = Struct.new(:ok) do
@@ -66,6 +68,69 @@ class AcceptanceSummaryTest < Minitest::Test
     assert_equal expected, RubyVow::Acceptance::T47_TESTS
     assert_equal expected, RubyVow::Acceptance.suite_test_paths("t47")
     assert_includes RubyVow::Acceptance::SUITES, "t47"
+  end
+
+  def test_all_report_contains_evidence_bound_scope_assumptions_assets_and_risks
+    acceptance = RubyVow::Acceptance
+    original = acceptance.method(:run_test_suite)
+    acceptance.define_singleton_method(:run_test_suite) do |name|
+      { name: name, status: "TESTED", expected: 1, executed: 1, unexecuted_suites: 0,
+        unexecuted_tests: 0, failed: 0, skipped: 0, assertions: 1 }
+    end
+    output, = capture_io { assert_equal 3, acceptance.run(["--all", "--target", "2.0"]) }
+    report = JSON.parse(output)
+    summary = report.fetch("final_report_assurance")
+    assert_equal acceptance::SUITES.sort, report.fetch("suites").map { |item| item.fetch("name") }.sort
+    assert_equal acceptance::SUITES.length, report.dig("totals", "suites_expected")
+    assert_equal false, summary.fetch("release_promotion")
+    assert_equal %w[proof_kernel_exclusions assumptions upstream_asset_decisions remaining_risks evidence_refs release_promotion scope].sort,
+      summary.keys.sort
+    assert_equal %w[EXCLUDED EXCLUDED EXCLUDED], summary.fetch("proof_kernel_exclusions").map { |item| item.fetch("status") }
+    assert_equal %w[ADOPTED_LIMITED REFERENCE_ONLY], summary.fetch("upstream_asset_decisions").map { |item| item.fetch("decision") }.sort
+    assert_equal "415f583d81b16fcb8185e1ba1e2969c956b95342",
+      summary.fetch("upstream_asset_decisions").first { |item| item.fetch("id") == "RUBYLEMMA_VERSIONED_CLI" }.fetch("upstream_revision")
+    assert summary.fetch("assumptions").all? { |item| item.fetch("status") == "ASSUMED" }
+    assert summary.fetch("remaining_risks").all? { |item| item.fetch("status") == "UNKNOWN" }
+    summary.fetch("evidence_refs").each do |item|
+      path = File.expand_path(item.fetch("path"), acceptance.repository_root)
+      assert_equal item.fetch("sha256"), Digest::SHA256.file(path).hexdigest
+    end
+    assert_equal acceptance.final_report_assurance_digest(summary), report.fetch("final_report_assurance_digest")
+  ensure
+    acceptance.define_singleton_method(:run_test_suite, original) if acceptance && original
+  end
+
+  def test_evidence_replay_recomputes_final_assurance_summary_and_rejects_tampering
+    acceptance = RubyVow::Acceptance
+    source_inventory = acceptance.source_inventory
+    summary = acceptance.final_report_assurance
+    report = { "schema" => 3, "run_id" => "acceptance-summary-test", "target" => "full-spec",
+      "status" => "UNKNOWN", "complete" => false, "suites" => acceptance::SUITES.map do |name|
+        { "name" => name, "status" => "UNSUPPORTED", "expected" => nil, "executed" => 0,
+          "unexecuted_suites" => 1, "unexecuted_tests" => nil, "failed" => 0, "skipped" => 1 }
+      end,
+      "source_digest" => acceptance.source_inventory_digest(source_inventory),
+      "repository_manifest" => source_inventory,
+      "repository_manifest_digest" => acceptance.source_inventory_digest(source_inventory),
+      "plan_digest" => acceptance.plan_digest,
+      "final_report_assurance" => summary,
+      "final_report_assurance_digest" => acceptance.final_report_assurance_digest(summary) }
+    Dir.mktmpdir("rubyvow-final-summary-replay-") do |directory|
+      path = File.join(directory, "final.json")
+      File.write(path, JSON.generate(report))
+      stdout, = capture_io { assert_equal 3, RubyVow::Evidence.replay(["--input", path]) }
+      assert_equal "REPLAY_INCOMPLETE", JSON.parse(stdout).fetch("status")
+
+      tampered = Marshal.load(Marshal.dump(report))
+      tampered.dig("final_report_assurance", "proof_kernel_exclusions", 0)["scope"] = "all Ruby source is proved"
+      tampered["final_report_assurance_digest"] = acceptance.final_report_assurance_digest(tampered.fetch("final_report_assurance"))
+      File.write(path, JSON.generate(tampered))
+      stdout, = capture_io { assert_equal 3, RubyVow::Evidence.replay(["--input", path]) }
+      rejected = JSON.parse(stdout)
+      assert_equal "REJECTED", rejected.fetch("status")
+      assert_equal "EVIDENCE_REJECTED", rejected.dig("errors", 0, "code")
+      assert_match(/final report assurance summary mismatch/, rejected.dig("errors", 0, "message"))
+    end
   end
 
   def test_t37_is_not_accepted_without_all_hash_pinned_artifacts

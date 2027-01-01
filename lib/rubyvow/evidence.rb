@@ -10,7 +10,8 @@ require_relative "consumers"
 
 module RubyVow
   module Evidence
-    REQUIRED = %w[schema run_id target status complete suites source_digest plan_digest].freeze
+    REQUIRED = %w[schema run_id target status complete suites source_digest plan_digest
+      final_report_assurance final_report_assurance_digest].freeze
 
     class DuplicateJsonKey < StandardError; end
 
@@ -73,6 +74,8 @@ module RubyVow
       raise "source inventory does not match current checkout" unless normalized_repository_manifest == current_manifest
       raise "source digest mismatch" unless doc["source_digest"] == current_digest
       raise "plan digest mismatch" unless doc["plan_digest"] == RubyVow::Acceptance.plan_digest
+      raise "final report assurance summary mismatch" unless
+        RubyVow::Acceptance.validate_final_report_assurance!(doc)
       validate_execution_logs!(suites)
 
       if clean

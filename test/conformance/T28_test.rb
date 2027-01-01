@@ -23,6 +23,42 @@ class T28ScalarStateTest < Minitest::Test
     assert_equal ['@balance >= 0'], result.dig(:state_boundaries).find { |boundary| boundary[:kind] == 'public_entry' }.fetch(:invariants)
   end
 
+  def test_state_vacuity_uses_original_source_and_keeps_namespaces_distinct
+    authored_tautologies = [
+      withdraw_source.sub('ensures result == old(@balance) - amount', 'ensures true'),
+      withdraw_source.sub('ensures result == old(@balance) - amount', 'ensures @balance == @balance'),
+      withdraw_source.sub('ensures result == old(@balance) - amount', 'ensures true || amount > 0')
+    ]
+    authored_tautologies.each do |source|
+      result = RubyVow::Verification::StateChecker.new.check(source)
+      assert_equal 'UNKNOWN', result[:status], result.inspect
+      row = result[:obligations].find { |item| item[:id] == 'withdraw:ensures:1' }
+      assert_equal 'UNKNOWN', row.fetch(:status), row.inspect
+      assert_includes row.fetch(:reason_codes), 'SPECIFICATION_VACUOUS'
+      assert_equal true, row.dig(:evidence, :state_postcondition_origin, :source_vacuous)
+    end
+
+    # The initializer's source clause relates distinct values: the field being
+    # initialized and the parameter. Lowering substitutes both to the same IR
+    # variable, but source provenance must preserve its conditional result.
+    source_relation = withdraw_source.sub('ensures result == balance',
+      "ensures result == balance\n        ensures @balance == balance")
+    result = RubyVow::Verification::StateChecker.new.check(source_relation)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert(result[:obligations].any? do |item|
+      item[:id] == 'initialize:ensures:2' && item[:status] == 'CONDITIONAL' && item.dig(:evidence, :lean_valid)
+    end, result[:obligations].inspect)
+    origin = result[:obligations].find { |item| item[:id] == 'initialize:ensures:2' }.dig(:evidence, :state_postcondition_origin)
+    assert_equal '@balance == balance', origin.fetch(:source_text)
+    assert_equal false, origin.fetch(:source_vacuous)
+
+    # Existing valid operation postconditions also become identities only
+    # after substitution of the recognized source update.
+    valid = RubyVow::Verification::StateChecker.new.check(withdraw_source)
+    assert_equal 'CONDITIONAL', valid[:status], valid.inspect
+    assert valid[:obligations].all? { |item| item[:status] == 'CONDITIONAL' }
+  end
+
   def test_core_check_uses_the_verified_class_source_path
     Dir.mktmpdir('rubyvow-t28') do |dir|
       path = File.join(dir, 'account.rbv')

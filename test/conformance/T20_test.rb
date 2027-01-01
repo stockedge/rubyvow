@@ -332,10 +332,13 @@ class T20EvidenceFormatTest < Minitest::Test
       repository_manifest ||= RubyVow::Acceptance.source_inventory
       repository_manifest_digest ||= Digest::SHA256.hexdigest(JSON.generate(repository_manifest.sort_by { |entry| entry["source_path"] }))
       source_digest ||= RubyVow::Acceptance.source_inventory_digest
+      assurance = RubyVow::Acceptance.final_report_assurance
       doc = { schema: 3, run_id: "fixture-run", target: "full-spec", status: status, complete: complete,
         independent_checker: independent_checker,
         source_digest: source_digest, repository_manifest: repository_manifest,
-        repository_manifest_digest: repository_manifest_digest, plan_digest: plan_digest, suites: suites }
+        repository_manifest_digest: repository_manifest_digest, plan_digest: plan_digest, suites: suites,
+        final_report_assurance: assurance,
+        final_report_assurance_digest: RubyVow::Acceptance.final_report_assurance_digest(assurance) }
       doc[:profile] = profile if profile
       doc[:source_manifest] = source_manifest if source_manifest
       doc[:source_manifest_digest] = source_manifest_digest if source_manifest_digest

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest'
 require_relative '../analysis/yield_counts'
 
 module RubyVow
@@ -63,7 +64,15 @@ module RubyVow
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
         post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{body_text})") }
-        post_vacuous = declared_posts.map { |text| vacuous_postcondition?(text) } + Array.new(return_refinements.length, false)
+        state_origins = Array(@method[:state_postcondition_origins])
+        post_vacuous = declared_posts.each_with_index.map do |text, index|
+          origin = state_origins[index]
+          if valid_state_post_origin?(origin, text)
+            origin[:source_vacuous]
+          else
+            vacuous_postcondition?(text)
+          end
+        end + Array.new(return_refinements.length, false)
         if nullable_operation_in_source?(@method[:body], nullable_guards) || declared_posts.any? { |text| nullable_operation_in_source?(text, nullable_guards) }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
         end
@@ -152,7 +161,12 @@ module RubyVow
             basis: %w[PROVED SMT_VALID].include?(status) ? 'relative_to_tcb' : nil, axioms: lean[:used_axioms] || [], assumptions: [], trusted_components: ['Prism', 'RubyVow integer IR'] + (@backend == :smt ? [] : ['Lean kernel']) + ['Z3', 'CRuby'],
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
-            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
+            artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: {
+              lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid],
+              used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {},
+              z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness
+            }.merge(valid_state_post_origin?(state_origins[ix], declared_posts[ix]) ?
+              { state_postcondition_origin: state_origins[ix] } : {}),
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ?
               [candidate ? 'SOLVER_REPLAY_CONFLICT' : post_vacuous[ix] ? 'SPECIFICATION_VACUOUS' : unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
           }
@@ -407,6 +421,14 @@ module RubyVow
         tree[0] == :binary && %w[== <= >=].include?(tree[1]) && tree[2] == tree[3]
       rescue IR::ParseError
         false
+      end
+
+      def valid_state_post_origin?(origin, normalized_text)
+        origin.is_a?(Hash) && [true, false].include?(origin[:source_vacuous]) &&
+          origin[:source_text].is_a?(String) && !origin[:source_text].empty? &&
+          origin[:source_line].is_a?(Integer) && origin[:source_line].positive? &&
+          origin[:source_digest] == Digest::SHA256.hexdigest(origin[:source_text]) &&
+          origin[:normalized_digest] == Digest::SHA256.hexdigest(normalized_text)
       end
 
       def kernel_sort(type, declarations, nullable: false)

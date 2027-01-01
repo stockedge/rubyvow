@@ -47,6 +47,53 @@ module RubyVow
       test/conformance/T47_test.rb
       test/verification/generic_service_replay_test.rb
     ].freeze
+    FINAL_REPORT_CATALOG = {
+      "proof_kernel_exclusions" => [
+        { "id" => "SOURCE_TO_K_CORRESPONDENCE", "status" => "EXCLUDED",
+          "scope" => "FullK acceptance theorem premises do not prove Prism or RubyVow source lowering corresponds to the supplied K expression.",
+          "evidence_paths" => %w[lean/RubyVow/KSemantics.lean docs/traceability.md] },
+        { "id" => "GENERAL_RUBY_RUNTIME", "status" => "EXCLUDED",
+          "scope" => "The theorem covers the closed KExpr/IRExpr model and abstract calls, not arbitrary Ruby dynamic dispatch, native extensions, IO, or all CRuby behavior.",
+          "evidence_paths" => %w[lean/RubyVow/KSemantics.lean docs/soundness-gates.md] },
+        { "id" => "UNSUPPORTED_SOURCE_AND_CALL_COMPOSITION", "status" => "EXCLUDED",
+          "scope" => "Unsupported Ruby syntax, arbitrary control flow, and general call composition are outside the checked source coverage subset.",
+          "evidence_paths" => %w[docs/traceability.md test/named/full_k_proof_test.rb] }
+      ],
+      "assumptions" => [
+        { "id" => "LEAN_KERNEL_AND_TOOLCHAIN", "status" => "ASSUMED",
+          "statement" => "Lean kernel behavior and the selected Lean executable are trusted; kernel replay is evidence within that TCB.",
+          "evidence_paths" => %w[docs/soundness-gates.md lib/rubyvow/verification/lean.rb] },
+        { "id" => "PRISM_AND_SOURCE_LOWERING", "status" => "ASSUMED",
+          "statement" => "Prism parsing and RubyVow source-to-K/IR lowering are trusted components; the FullK theorem does not prove their correspondence for every Ruby source.",
+          "evidence_paths" => %w[docs/traceability.md lib/rubyvow/verification/full_k_proof.rb] },
+        { "id" => "CRUBY_CORRESPONDENCE", "status" => "ASSUMED",
+          "statement" => "Finite CRuby differential tests provide observations, not a general proof of correspondence with the modeled evaluator.",
+          "evidence_paths" => %w[docs/soundness-gates.md test/conformance/T01_test.rb] },
+        { "id" => "SOLVER_AND_ENVIRONMENT", "status" => "ASSUMED",
+          "statement" => "Z3 and host process/environment behavior remain in the trusted execution boundary; solver-dependent outcomes are independently replayed where supported.",
+          "evidence_paths" => %w[docs/soundness-gates.md lib/rubyvow/verification/z3.rb] }
+      ],
+      "upstream_asset_decisions" => [
+        { "id" => "RUBYLEMMA_VERSIONED_CLI", "decision" => "ADOPTED_LIMITED",
+          "upstream_revision" => "415f583d81b16fcb8185e1ba1e2969c956b95342",
+          "scope" => "Used through an argv-based versioned CLI boundary for fixture-backed candidate discrimination; convergence is not proof or release approval.",
+          "evidence_paths" => %w[docs/reuse-map.md lib/rubyvow/adapters/rubylemma.rb test/conformance/T15_test.rb] },
+        { "id" => "RUBYLEMMA_OTHER_WORKFLOWS", "decision" => "REFERENCE_ONLY",
+          "scope" => "Rule recovery, domain synthesis, verification portfolio, offline demo, and neutral Rails consumer were inspected but are not integrated as RubyVow proof evidence.",
+          "evidence_paths" => %w[docs/reuse-map.md docs/v00-baseline-capture.md] }
+      ],
+      "remaining_risks" => [
+        { "id" => "SPECIFICATION_WIDE_SOUNDNESS", "status" => "UNKNOWN",
+          "risk" => "A specification-wide accept-sound theorem over all Ruby source ASTs, contracts, and outputs is not established.",
+          "evidence_paths" => %w[docs/traceability.md lean/RubyVow/KSemantics.lean] },
+        { "id" => "PROTECTED_RELEASE_REPLAY", "status" => "UNKNOWN",
+          "risk" => "Local acceptance does not supply the external T54 receipt, independent protected environment, or release approval.",
+          "evidence_paths" => %w[docs/soundness-gates.md lib/rubyvow/soundness/protected_receipt.rb] },
+        { "id" => "GENERAL_RUBY_AND_FRAMEWORK_COVERAGE", "status" => "UNKNOWN",
+          "risk" => "Unsupported Ruby constructs and general Rails/application runtime composition remain outside the accepted proof subset.",
+          "evidence_paths" => %w[docs/traceability.md docs/integration/rails.md] }
+      ]
+    }.freeze
     T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
     CLI_TESTS = %w[
       test/cli_boundary_test.rb
@@ -128,6 +175,33 @@ module RubyVow
       Digest::SHA256.file(File.join(File.expand_path(root), "work", "plan.json")).hexdigest
     end
 
+    def self.final_report_assurance(root: repository_root)
+      root = File.expand_path(root)
+      paths = FINAL_REPORT_CATALOG.values.flatten.flat_map { |item| item.fetch("evidence_paths") }.uniq.sort
+      evidence_refs = paths.map do |relative|
+        absolute = File.expand_path(relative, root)
+        raise "final report evidence source missing: #{relative}" unless File.file?(absolute)
+        { "path" => relative, "sha256" => Digest::SHA256.file(absolute).hexdigest }
+      end
+      FINAL_REPORT_CATALOG.transform_values do |items|
+        items.map { |item| item.reject { |key, _| key == "evidence_paths" } }
+      end.merge("evidence_refs" => evidence_refs,
+        "release_promotion" => false,
+        "scope" => "Evidence-based local acceptance summary; finite checks and stated assumptions do not establish specification-wide proof or release approval.")
+    end
+
+    def self.final_report_assurance_digest(summary)
+      Digest::SHA256.hexdigest(JSON.generate(summary))
+    end
+
+    def self.validate_final_report_assurance!(report, root: repository_root)
+      expected = final_report_assurance(root: root)
+      return false unless report.is_a?(Hash) && report["final_report_assurance"] == expected
+      report["final_report_assurance_digest"] == final_report_assurance_digest(expected)
+    rescue StandardError
+      false
+    end
+
     def self.run(argv)
       suite = nil; all = false; target = "full-spec"; output = nil; profile = nil
       OptionParser.new do |o|
@@ -165,7 +239,10 @@ module RubyVow
              end
       aggregate = code == 1 ? "REFUTED" : (results.all? { |r| r[:status] == "PROVED" } ? "PROVED" : (code.zero? ? "TESTED" : "UNKNOWN"))
       inventory = source_inventory
+      assurance_summary = final_report_assurance
       report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: "full-spec", status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
+        final_report_assurance: assurance_summary,
+        final_report_assurance_digest: final_report_assurance_digest(assurance_summary),
         totals: {
           suites_expected: results.length,
           suites_executed: results.count { |r| r[:skipped].to_i.zero? },

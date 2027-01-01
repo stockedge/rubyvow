@@ -2,6 +2,7 @@
 
 require 'digest'
 require 'prism'
+require 'set'
 
 module RubyVow
   module Verification
@@ -138,10 +139,12 @@ module RubyVow
           clause
         end
         posts = method[:clauses].select { |clause| clause[:kind] == 'ensures' }.map do |clause|
-          clause.merge(text: normalize_expression(clause[:text], fields, state_values, allow_old: false))
+          state_post(clause, normalize_expression(clause[:text], fields, state_values, allow_old: false), fields)
         end
         invariant_posts = invariants.map do |clause|
-          { kind: 'ensures', text: normalize_expression(clause[:text], fields, state_values, allow_old: false), line: clause[:line] }
+          state_post({ kind: 'ensures', line: clause[:line] },
+            normalize_expression(clause[:text], fields, state_values, allow_old: false), fields,
+            source_text: clause[:text])
         end
         raise UnsupportedStateSyntax, 'Initializer must establish class invariants on normal completion' if invariant_posts.empty?
         result = run_checker(method, method[:params], pre + posts + invariant_posts, body, source)
@@ -189,19 +192,21 @@ module RubyVow
           clause.merge(text: normalize_expression(clause[:text], fields, entry_values, allow_old: false))
         end)
         posts = method[:clauses].select { |clause| %w[ensures ensures_on].include?(clause[:kind]) }.map do |clause|
-          clause.merge(text: normalize_expression(clause[:text], fields, current_values, allow_old: true))
+          state_post(clause, normalize_expression(clause[:text], fields, current_values, allow_old: true), fields)
         end
         if raise_line
           invariant_posts = method[:clauses].select { |clause| clause[:kind] == 'fails' }.flat_map do |clause|
             clause[:text].split(',').map(&:strip).map do |exception|
-              { kind: 'ensures_on', exception: exception,
-                text: invariants.map { |inv| normalize_expression(inv[:text], fields, current_values, allow_old: false) }.join(' && '),
-                line: clause[:line] }
+              state_post({ kind: 'ensures_on', exception: exception, line: clause[:line] },
+                invariants.map { |inv| normalize_expression(inv[:text], fields, current_values, allow_old: false) }.join(' && '),
+                fields, source_text: invariants.map { |inv| inv[:text] }.join(' && '))
             end
           end
         else
           invariant_posts = invariants.map do |clause|
-            { kind: 'ensures', text: normalize_expression(clause[:text], fields, current_values, allow_old: false), line: clause[:line] }
+            state_post({ kind: 'ensures', line: clause[:line] },
+              normalize_expression(clause[:text], fields, current_values, allow_old: false), fields,
+              source_text: clause[:text])
           end
         end
         clauses = pre + posts + invariant_posts
@@ -238,6 +243,7 @@ module RubyVow
       def run_checker(method, params, clauses, body, source, fields: [], exception_model: nil)
         checker_method = { mode: 'verified', target: method[:name], params: params,
                            return_type: 'Integer', types: {}, specfuns: {}, clauses: clauses,
+                           state_postcondition_origins: clauses.select { |clause| clause[:kind] == 'ensures' }.map { |clause| clause[:state_origin] },
                            body: body, header_line: method[:header_line], body_line: method[:header_line] }
         result = Checker.new(checker_method, Digest::SHA256.hexdigest(source), "state.#{method[:name]}").run
         result[:obligations].each do |obligation|
@@ -343,6 +349,85 @@ module RubyVow
       end
 
       def lower_fields(text) = text.gsub(/@([a-z_]\w*)/, '\\1')
+
+      def state_post(clause, expression, fields, source_text: clause[:text])
+        origin = {
+          source_text: source_text,
+          source_line: clause[:line],
+          source_digest: Digest::SHA256.hexdigest(source_text.to_s),
+          normalized_digest: Digest::SHA256.hexdigest(expression.to_s),
+          source_vacuous: state_source_vacuous?(source_text, fields)
+        }
+        clause.merge(kind: 'ensures', text: expression, state_origin: origin)
+      end
+
+      def state_source_vacuous?(text, fields)
+        source_text = text.to_s
+        used_names = source_text.scan(/[a-zA-Z_]\w*/).to_set
+        fresh_name = lambda do |label|
+          stem = "__rubyvow_state_source_#{label.gsub(/[^a-zA-Z0-9_]/, '_')}"
+          candidate = stem
+          suffix = 0
+          while used_names.include?(candidate)
+            suffix += 1
+            candidate = "#{stem}_#{suffix}"
+          end
+          used_names << candidate
+          candidate
+        end
+        current_names = fields.to_h { |field| [field, fresh_name.call("current_#{field.delete_prefix('@')}")] }
+        old_names = fields.to_h { |field| [field, fresh_name.call("old_#{field.delete_prefix('@')}")] }
+        normalized = source_text.gsub(/old\((@[a-z_]\w*)\)/) do
+          field = Regexp.last_match(1)
+          raise UnsupportedStateSyntax, "Unknown state field #{field}" unless fields.include?(field)
+          old_names.fetch(field)
+        end.gsub(/@[a-z_]\w*/) do |field|
+          raise UnsupportedStateSyntax, "Unknown state field #{field}" unless fields.include?(field)
+          current_names.fetch(field)
+        end
+        expression_always_true?(IR::Expression.new(normalized).tree) == true
+      rescue IR::ParseError
+        # Unsupported source predicates do not earn a state translation
+        # exception to the regular checker’s vacuity safeguard.
+        true
+      end
+
+      def expression_always_true?(node)
+        case node[0]
+        when :var
+          node[1] == 'true' ? true : node[1] == 'false' ? false : nil
+        when :unary
+          return nil unless node[1] == '!'
+          value = expression_always_true?(node[2])
+          value.nil? ? nil : !value
+        when :binary
+          operator, left, right = node[1], node[2], node[3]
+          if %w[== <= >=].include?(operator) && left == right
+            true
+          elsif %w[!= < >].include?(operator) && left == right
+            false
+          elsif operator == '&&'
+            left_value = expression_always_true?(left)
+            right_value = expression_always_true?(right)
+            left_value == false || right_value == false ? false :
+              left_value == true && right_value == true ? true : nil
+          elsif operator == '||'
+            left_value = expression_always_true?(left)
+            right_value = expression_always_true?(right)
+            left_value == true || right_value == true ? true :
+              left_value == false && right_value == false ? false : nil
+          else
+            nil
+          end
+        when :if
+          condition = expression_always_true?(node[1])
+          yes_value = expression_always_true?(node[2])
+          no_value = expression_always_true?(node[3])
+          condition.nil? ? (yes_value == no_value ? yes_value : nil) : (condition ? yes_value : no_value)
+        else
+          nil
+        end
+      end
 
       def state_mutation_counterexample(assignments, fields, method_params, pre_clauses)
         pre = IR::Expression.new(pre_clauses.map { |clause| "(#{clause[:text]})" }.join(' && '))
