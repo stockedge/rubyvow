@@ -28,13 +28,12 @@ module RubyVow
       DIGEST = /\A[0-9a-f]{64}\z/.freeze
       module_function
 
-      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, coverage_certificate: nil, source_rubyv: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: 90)
+      def check_artifacts(source_ruby:, generated_ruby: nil, emitted_ruby: nil, target: nil, emitted_target: nil, rows: nil, translation_node_certificate: nil, source_k_tree: nil, reparsed_ir_tree: nil, coverage_certificate: nil, source_rubyv: nil, record_declarations: {}, declared_exceptions: [], parameter_types: {}, timeout_seconds: nil)
         begin
-          timeout_seconds = Integer(timeout_seconds || 90)
-        rescue ArgumentError, TypeError
-          return rejected('LEAN_TIMEOUT_INVALID', 'bridge Lean timeout must be an integer between 1 and 600 seconds')
+          timeout_seconds = trusted_lean_timeout(timeout_seconds)
+        rescue ArgumentError, TypeError => error
+          return rejected('LEAN_TIMEOUT_INVALID', error.message)
         end
-        return rejected('LEAN_TIMEOUT_INVALID', 'bridge Lean timeout must be between 1 and 600 seconds') unless timeout_seconds.between?(1, 600)
         generated_ruby ||= emitted_ruby
         target ||= emitted_target
         rows ||= translation_node_certificate
@@ -77,6 +76,21 @@ module RubyVow
           errors: [{ code: 'PRISM_BRIDGE_INTERNAL', message: "#{error.class}: #{error.message}" }] }
       end
 
+      def trusted_lean_timeout(explicit)
+        if explicit.nil?
+          return 90 unless ENV.key?('RUBYVOW_LEAN_TIMEOUT_SECONDS')
+          raw = ENV.fetch('RUBYVOW_LEAN_TIMEOUT_SECONDS')
+          raise ArgumentError, 'bridge Lean environment timeout must be an integer between 90 and 600 seconds' unless raw.match?(/\A\d+\z/)
+          timeout = Integer(raw, 10)
+          raise ArgumentError, 'bridge Lean environment timeout must be between 90 and 600 seconds' unless timeout.between?(90, 600)
+          return timeout
+        end
+        raw = explicit.to_s
+        raise ArgumentError, 'bridge Lean timeout must be an integer between 1 and 600 seconds' unless raw.match?(/\A\d+\z/)
+        timeout = Integer(raw, 10)
+        raise ArgumentError, 'bridge Lean timeout must be between 1 and 600 seconds' unless timeout.between?(1, 600)
+        timeout
+      end
       def coverage_certificate_for(source_ruby:, emitted_ruby:, target:, rows:, source_rubyv: nil,
                                    record_declarations: {}, declared_exceptions: [], parameter_types: {})
         source_tree = selected_body(source_ruby, target)
@@ -150,10 +164,11 @@ module RubyVow
           bridge_model: 'Prism-supported normalized terms; source/output AST parsing is independently replayed in Ruby',
           node_certificate_digest: Digest::SHA256.hexdigest(JSON.generate(normalized)),
           lean_source_digest: Digest::SHA256.hexdigest(source), used_axioms: lean[:used_axioms], errors: [] } if lean[:valid]
-        { status: lean[:output].to_s.start_with?('Lean unavailable:') ? 'UNKNOWN' : 'REJECTED',
+        unavailable = lean[:failure_kind] == 'unavailable' || lean[:output].to_s.start_with?('Lean unavailable:')
+        { status: unavailable ? 'UNKNOWN' : 'REJECTED',
           valid: false, promotion_eligible: false, candidate_only: true,
           row_count: normalized.length, lean_output: lean[:output], errors: [{
-            code: lean[:output].to_s.start_with?('Lean unavailable:') ? 'LEAN_UNAVAILABLE' : 'LEAN_BRIDGE_REJECTED',
+            code: unavailable ? 'LEAN_UNAVAILABLE' : 'LEAN_BRIDGE_REJECTED',
             message: lean[:output].to_s
           }] }
       rescue Errno::ENOENT, EncodingError => error

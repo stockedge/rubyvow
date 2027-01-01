@@ -33,11 +33,19 @@ module RubyVow
           used_axioms = output.scan(/depends on axioms:\s*\[([^\]]+)\]/i).flatten.flat_map { |s| s.split(",").map(&:strip) }.uniq
           leaked = used_axioms.reject { |axiom| APPROVED_AXIOM_TYPES.key?(axiom) }
           exact_types = APPROVED_AXIOM_TYPES.all? { |_name, type| output.include?(type) }
+          memory_exhausted = output.match?(/out of memory|memory exhausted|failed to allocate|cannot allocate memory|allocation failure/i)
           valid = result[:status]&.success? && !result[:timeout] && audits.all? && exact_types && leaked.empty?
           output = "RubyVow refuses unapproved theorem axioms: #{leaked.join(', ')}\n#{output}" unless leaked.empty?
           output = "RubyVow rejects missing theorem axiom audit output\n#{output}" unless audits.all?
           output = "RubyVow rejects changed or missing approved axiom types\n#{output}" unless exact_types
-          { valid: !!valid, output: output, used_axioms: used_axioms, approved_axiom_types: APPROVED_AXIOM_TYPES }
+          failure_kind = if result[:timeout] || memory_exhausted
+                           'unavailable'
+                         elsif valid
+                           nil
+                         else
+                           'rejected'
+                         end
+          { valid: !!valid, output: output, failure_kind: failure_kind, used_axioms: used_axioms, approved_axiom_types: APPROVED_AXIOM_TYPES }
         end
       rescue Errno::ENOENT, Timeout::Error => e
         { valid: false, output: "Lean unavailable: #{e.message}" }

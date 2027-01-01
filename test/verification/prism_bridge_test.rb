@@ -327,22 +327,32 @@ class PrismBridgeTest < Minitest::Test
 
     lean_class = RubyVow::Verification::Lean
     original_check = lean_class.instance_method(:check)
+    original_timeout = ENV['RUBYVOW_LEAN_TIMEOUT_SECONDS']
     observed = []
     lean_class.define_method(:check) do |_source, timeout_seconds: 90|
       observed << timeout_seconds
       { valid: true, output: 'stubbed Lean kernel result', used_axioms: [] }
     end
     begin
+      ENV.delete('RUBYVOW_LEAN_TIMEOUT_SECONDS')
       default = Bridge.check_artifacts(**raw)
       assert_equal 'KERNEL_CHECKED', default.fetch(:status), default.inspect
-      explicit = Bridge.check_artifacts(**raw, timeout_seconds: 480)
+      ENV['RUBYVOW_LEAN_TIMEOUT_SECONDS'] = '480'
+      environment = Bridge.check_artifacts(**raw)
+      assert_equal 'KERNEL_CHECKED', environment.fetch(:status), environment.inspect
+      explicit = Bridge.check_artifacts(**raw, timeout_seconds: 300)
       assert_equal 'KERNEL_CHECKED', explicit.fetch(:status), explicit.inspect
+      ENV['RUBYVOW_LEAN_TIMEOUT_SECONDS'] = 'invalid'
+      invalid_environment = Bridge.check_artifacts(**raw)
+      assert_equal 'REJECTED', invalid_environment.fetch(:status)
+      assert_equal 'LEAN_TIMEOUT_INVALID', invalid_environment.dig(:errors, 0, :code)
       invalid = Bridge.check_artifacts(**raw, timeout_seconds: 601)
       assert_equal 'REJECTED', invalid.fetch(:status)
       assert_equal 'LEAN_TIMEOUT_INVALID', invalid.dig(:errors, 0, :code)
-      assert_equal [90, 480], observed
+      assert_equal [90, 480, 300], observed
     ensure
       lean_class.define_method(:check, original_check)
+      original_timeout.nil? ? ENV.delete('RUBYVOW_LEAN_TIMEOUT_SECONDS') : ENV['RUBYVOW_LEAN_TIMEOUT_SECONDS'] = original_timeout
     end
   end
 
