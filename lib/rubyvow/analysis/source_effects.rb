@@ -13,7 +13,7 @@ module RubyVow
       DYNAMIC_DISPATCH = %i[send public_send __send__ method_missing eval instance_eval class_eval define_method define_singleton_method].freeze
       module_function
 
-      def analyze(source, target:, declared_effects:, external_effects: {})
+      def analyze(source, target:, declared_effects:, external_effects: {}, typed_method: nil, analyzed_definition_line: nil)
         unless source.is_a?(String)
           return unknown("SOURCE_TYPE", "source must be a String")
         end
@@ -24,6 +24,7 @@ module RubyVow
         methods = collect_methods(parsed.value, source)
         root = methods[target.to_s]
         return unknown("TARGET_UNRESOLVED", "cannot resolve target #{target}", Digest::SHA256.hexdigest(source)) unless root
+        typed_ops = typed_integer_operators(root, typed_method, methods, source, parsed.value, analyzed_definition_line)
         declared = normalize_effects(declared_effects)
         return unknown("DECLARED_EFFECTS_INVALID", "declared effects must contain arrays", Digest::SHA256.hexdigest(source)) unless declared
         external = external_effects.to_h { |key, value| [key.to_s, normalize_effects(value)] }
@@ -41,6 +42,7 @@ module RubyVow
           visited[method[:target]] = true
           method[:calls].each do |call|
             label = call[:label]
+            next if method.equal?(root) && typed_ops && typed_integer_call?(call, typed_ops)
             if call[:unsupported]
               unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => call[:reason] }
               next
@@ -115,6 +117,7 @@ module RubyVow
           "assumptions" => assumptions.values.sort_by { |item| item["id"] }.map { |item| item["id"] },
           "conditional_basis" => assumptions.empty? ? nil : "approved transitive external effect-contract closure",
           "contract_errors" => contract_errors,
+          "analysis_assumptions" => (typed_ops ? ["typed Integer parameters use standard Integer arithmetic/comparison dispatch; source contains no detected Integer operator redefinition"] : []),
           "trust_boundary" => ["Prism AST and this call resolver", "supplied external effect contracts"],
           "reason_codes" => (extra.any? ? ["EFFECT_EXCESS"] : []) + (unresolved_calls.empty? ? [] : ["UNRESOLVED_DISPATCH"]) }
       rescue StandardError => error
@@ -152,6 +155,7 @@ module RubyVow
                 target = "#{owner}#{separator}#{child.name}"
                 method = { target: target, owner: owner, name: child.name,
                                     singleton: singleton, visibility: current_visibility,
+                                    node: child,
                                     calls: collect_calls(child.body, source) }
                 # Default argument expressions run at call time and can have
                 # effects before the method body starts.
@@ -218,6 +222,102 @@ module RubyVow
         calls
       end
       private_class_method :collect_calls
+
+      # This refinement only recognizes a very small, syntactically closed subset.
+      # It records a TESTED source summary, never a semantic proof. Ruby's runtime
+      # can still replace core methods outside this analyzed source.
+      INTEGER_ARITHMETIC = %i[+ - *].freeze
+      INTEGER_COMPARISONS = %i[< <= > >= == !=].freeze
+
+      def typed_integer_operators(root, typed_method, methods, source, tree, analyzed_definition_line)
+        return nil unless typed_method.is_a?(Hash) && typed_method[:target] == root[:target]
+        params = typed_method[:params]
+        return nil unless params.is_a?(Array) && !params.empty?
+        return nil unless params.all? { |param| param.is_a?(Hash) && param[:name].is_a?(String) && param[:type].to_s == "Integer" }
+        prism = root[:node]
+        return nil unless prism && prism.parameters
+        if analyzed_definition_line
+          return nil unless analyzed_definition_line.is_a?(Integer) && prism.location.start_line == analyzed_definition_line
+        end
+        parameters = prism.parameters
+        return nil unless parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? &&
+          parameters.keyword_rest.nil? && parameters.block.nil? &&
+          parameters.keywords.all? { |param| param.is_a?(Prism::RequiredKeywordParameterNode) }
+        required = parameters.requireds + parameters.keywords
+        parameter_names = required.map do |param|
+          case param
+          when Prism::RequiredParameterNode, Prism::RequiredKeywordParameterNode then param.name.to_s
+          else return nil
+          end
+        end
+        return nil unless required.length == params.length && parameter_names == params.map { |param| param[:name] }
+        names = params.map { |param| param[:name] }
+        body = prism.body
+        return nil unless body.is_a?(Prism::StatementsNode) && body.body.length == 1
+        expression = body.body.first
+        return nil unless typed_integer_expression?(expression, names)
+        return nil if core_dispatch_mutation?(tree)
+        names
+      rescue StandardError
+        nil
+      end
+      private_class_method :typed_integer_operators
+
+      def typed_integer_expression?(node, names)
+        node = node.body.body.first if node.is_a?(Prism::ParenthesesNode) && node.body.body.length == 1
+        return true if node.is_a?(Prism::IntegerNode)
+        return names.include?(node.name.to_s) if node.is_a?(Prism::LocalVariableReadNode)
+        return typed_integer_call?({ node: node }, names) if node.is_a?(Prism::CallNode)
+        false
+      end
+      private_class_method :typed_integer_expression?
+
+      def core_dispatch_mutation?(tree)
+        found = false
+        visit = lambda do |node|
+          return if found || !node
+          if node.is_a?(Prism::ClassNode) && constant_name(node.constant_path, "") == "Integer"
+            found = true
+            return
+          end
+          if node.is_a?(Prism::CallNode)
+            receiver = node.receiver
+            receiver_name = receiver&.slice.to_s.sub(/\A::/, "")
+            found = true if node.name == :using || node.name == :refine ||
+              (receiver_name == "Integer" && %i[define_method define_singleton_method alias_method undef_method remove_method prepend include extend class_eval module_eval].include?(node.name))
+            return if found
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) }
+        end
+        visit.call(tree)
+        found
+      end
+      private_class_method :core_dispatch_mutation?
+
+      def typed_integer_call?(call, names)
+        return false unless call[:node].is_a?(Prism::CallNode)
+        node = call[:node]
+        return false unless (INTEGER_ARITHMETIC + INTEGER_COMPARISONS).include?(node.name)
+        receiver = node.receiver
+        args = node.arguments&.arguments || []
+        return false unless receiver && args.length == 1
+        if INTEGER_ARITHMETIC.include?(node.name)
+          return integer_value_expression?(receiver, names) && integer_value_expression?(args.first, names)
+        end
+        INTEGER_COMPARISONS.include?(node.name) && integer_value_expression?(receiver, names) && integer_value_expression?(args.first, names)
+      end
+      private_class_method :typed_integer_call?
+
+      def integer_value_expression?(node, names)
+        return integer_value_expression?(node.body.body.first, names) if node.is_a?(Prism::ParenthesesNode) && node.body.body.length == 1
+        return true if node.is_a?(Prism::IntegerNode)
+        return names.include?(node.name.to_s) if node.is_a?(Prism::LocalVariableReadNode)
+        return integer_value_expression?(node.receiver, names) &&
+          (node.arguments&.arguments || []).length == 1 && integer_value_expression?(node.arguments.arguments.first, names) &&
+          INTEGER_ARITHMETIC.include?(node.name) if node.is_a?(Prism::CallNode)
+        false
+      end
+      private_class_method :integer_value_expression?
 
       def unsupported_call(label, reason)
         { name: nil, receiver: nil, label: label, unsupported: true, reason: reason }

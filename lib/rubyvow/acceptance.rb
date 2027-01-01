@@ -44,6 +44,31 @@ module RubyVow
       test/lean/k_semantics_totality_test.rb
     ].freeze
     T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
+    CLI_TESTS = %w[
+      test/cli_boundary_test.rb
+      test/cli_source_effects_test.rb
+      test/cli_integer_effects_test.rb
+      test/effect_row_cli_test.rb
+      test/init_cli_test.rb
+      test/plan_validation_test.rb
+    ].freeze
+    CORE_TESTS = %w[
+      test/core_test.rb
+      test/build_test.rb
+      test/conformance/T02_build_duplicates_test.rb
+      test/build_effect_rows_test.rb
+      test/analysis/types_test.rb
+      test/frontend_lexical_preservation_test.rb
+      test/frontend_effect_rows_test.rb
+      test/analysis/source_effect_soundness_test.rb
+      test/analysis/effect_row_override_test.rb
+      test/analysis/override_checker_test.rb
+      test/checker_digest_test.rb
+    ].freeze
+    CLI_SHARED_SOURCES = %w[
+      cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb initializer.rb build.rb
+      frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb
+    ].freeze
     NAMED_SUITE_ADDITIONAL_TESTS = {
       "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],
       "ownership" => %w[test/conformance/T29_exception_unwinding_regression_test.rb]
@@ -178,8 +203,8 @@ module RubyVow
                 base_suite_tests(name)
               else
                 case name
-                when "cli" then %w[test/cli_boundary_test.rb test/plan_validation_test.rb]
-                when "core" then ["test/core_test.rb"]
+                when "cli" then CLI_TESTS
+                when "core" then CORE_TESTS
                 when "t35" then T35_TESTS
                 when "t49", "v37" then T49_TESTS
                 when "t50", "v38" then T50_TESTS
@@ -216,9 +241,11 @@ module RubyVow
       skipped = run_counts.sum { |row| row[4].to_i }
       process_failures = outputs.each_with_index.count do |output, index|
         process_status = statuses[index]
+        process_runs = counts_by_process[index].sum { |row| row[0].to_i }
         reported = counts_by_process[index].sum { |row| row[2].to_i + row[3].to_i }
-        counts_by_process[index].empty? || (!process_status&.success? && reported.zero?)
+        counts_by_process[index].empty? || process_runs.zero? || (!process_status&.success? && reported.zero?)
       end
+      process_failures += [tests.length - outputs.length, 0].max
       failures = reported_failures + process_failures
       manifest_files = tests.dup
       if name.match?(/\At\d{2}\z/)
@@ -231,7 +258,7 @@ module RubyVow
       manifest_files.concat(NAMED_SUITE_NESTED_TESTS.fetch(name, []))
       source_root = File.expand_path("../../lib/rubyvow", __dir__)
       shared_sources = case name
-                       when "cli" then %w[cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb]
+                       when "cli" then CLI_SHARED_SOURCES
                        when "core" then %w[core.rb frontend/source.rb ir/expression.rb verification/checker.rb verification/lean.rb verification/z3.rb verification/process_runner.rb]
                        when "integration" then Dir[File.join(source_root, "runtime/**/*.rb"), File.join(source_root, "rails/**/*.rb"), File.join(source_root, "analysis/**/*.rb")].map { |path| path.delete_prefix(source_root + File::SEPARATOR) }
                        else Dir[File.join(source_root, "**/*.rb")].map { |path| path.delete_prefix(source_root + File::SEPARATOR) }
@@ -256,8 +283,12 @@ module RubyVow
     end
 
     def self.supported_suite?(name)
-      return base_suite_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if BASE_SUITES.include?(name)
-      return true if %w[cli core integration].include?(name)
+      return suite_test_files_available?(base_suite_tests(name)) if BASE_SUITES.include?(name)
+      if %w[cli core].include?(name)
+        tests = name == "cli" ? CLI_TESTS : CORE_TESTS
+        return suite_test_files_available?(tests)
+      end
+      return true if name == "integration"
       if name == "end-to-end"
         required = %w[RUBYVOW_RUBY RUBYVOW_Z3 RUBYVOW_QUINT RUBYVOW_PG_URL]
         missing = required.any? do |key|
@@ -276,6 +307,10 @@ module RubyVow
       return task_components_available?(T49_TESTS, T49_LEAN_SOURCES) if %w[t49 v37].include?(name)
       return task_components_available?(T50_TESTS, T50_LEAN_SOURCES) if %w[t50 v38].include?(name)
       name.match?(/\At\d{2}\z/) && File.file?(File.expand_path("../../test/conformance/#{name.upcase}_test.rb", __dir__))
+    end
+
+    def self.suite_test_files_available?(tests, root: File.expand_path("../..", __dir__))
+      tests.all? { |rel| File.file?(File.expand_path(rel, root)) }
     end
 
     def self.unsupported_suite_reason(name)

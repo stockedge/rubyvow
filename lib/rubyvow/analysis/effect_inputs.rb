@@ -18,6 +18,7 @@ module RubyVow
         extension = File.extname(path)
         sidecar_path = extension == ".rbvs" ? path : File.join(File.dirname(path), "#{File.basename(path, extension)}.rbvs")
         sidecar_bytes = nil
+        analyzed_line_map = nil
         if extension == ".rbvs"
           source_path = path.sub(/\.rbvs\z/, ".rb")
           raise ArgumentError, "sidecar implementation does not exist" unless File.file?(source_path)
@@ -46,11 +47,14 @@ module RubyVow
             errors = Array(parsed_sidecar.errors)
             raise ArgumentError, errors.map { |error| error[:message] }.join("; ") unless errors.empty?
             side_methods = Array(parsed_sidecar.methods)
+            duplicate_targets = Array(parsed.methods).map { |method| method[:target] } & side_methods.map { |method| method[:target] }
+            raise ArgumentError, "source and sidecar both declare effects for #{duplicate_targets.first}" unless duplicate_targets.empty?
             parsed = Struct.new(:methods, :errors).new(Array(parsed.methods) + side_methods,
               Array(parsed.errors) + Array(parsed_sidecar.errors))
           end
           analyzed = if extension == ".rbv"
-                       Build.erase(path, bytes, File.basename(path).sub(/\.rbv\z/, ".rb")).first
+                       erased, analyzed_line_map, = Build.erase(path, bytes, File.basename(path).sub(/\.rbv\z/, ".rb"))
+                       erased
                      else
                        source
                      end
@@ -85,11 +89,25 @@ module RubyVow
           raise ArgumentError, "manifest declared_effects must contain effect arrays" unless row
         end
         target ||= selected.first[:target]
+        analyzed_definition_line = if selected.one?
+                                     method = selected.first
+                                     if analyzed_line_map
+                                       mapped = analyzed_line_map.find { |entry| entry["source_line"] == method[:header_line] }
+                                       mapped && mapped["generated_line"]
+                                     elsif method[:body_line].is_a?(Integer)
+                                       method[:body_line] - 1
+                                     end
+                                   end
         external = manifest ? manifest["external_effects"] : {}
         bindings = { "input" => Digest::SHA256.hexdigest(bytes), "analyzed" => Digest::SHA256.hexdigest(analyzed) }
         bindings["sidecar"] = Digest::SHA256.hexdigest(sidecar_bytes) if sidecar_bytes
         bindings["manifest"] = Digest::SHA256.hexdigest(manifest_bytes) if manifest_bytes
-        { source: analyzed, target: target, declared_effects: row, external_effects: external, binding_digests: bindings }
+        typed_method = if selected.one? && analyzed_definition_line.is_a?(Integer) && analyzed_definition_line.positive?
+                         selected.first
+                       end
+        { source: analyzed, target: target, typed_method: typed_method,
+          analyzed_definition_line: analyzed_definition_line,
+          declared_effects: row, external_effects: external, binding_digests: bindings }
       end
 
       def effect_error?(error)

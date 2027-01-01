@@ -35,6 +35,25 @@ class AcceptanceSummaryTest < Minitest::Test
     assert_equal 0, result[:skipped]
   end
 
+  def test_zero_run_or_missing_process_cannot_be_masked_by_another_cli_test
+    one_run = ["1 runs, 2 assertions, 0 failures, 0 errors, 0 skips\n", "", ProcessStatus.new(true)]
+    zero_runs = ["0 runs, 0 assertions, 0 failures, 0 errors, 0 skips\n", "", ProcessStatus.new(true)]
+    tests = RubyVow::Acceptance::CLI_TESTS.take(2)
+    result = RubyVow::Acceptance.summarize_outputs("cli", tests, [one_run, zero_runs])
+    assert_equal "REFUTED", result.fetch(:status)
+    assert_equal 1, result.fetch(:failed)
+
+    missing = RubyVow::Acceptance.summarize_outputs("cli", tests, [one_run])
+    assert_equal "REFUTED", missing.fetch(:status)
+    assert_equal 1, missing.fetch(:failed)
+  end
+
+  def test_cli_manifest_binds_new_direct_source_dependencies
+    %w[initializer.rb build.rb frontend/source.rb analysis/source_effects.rb analysis/effect_inputs.rb].each do |path|
+      assert_includes RubyVow::Acceptance::CLI_SHARED_SOURCES, path
+    end
+  end
+
   def test_t37_is_not_accepted_without_all_hash_pinned_artifacts
     previous = ENV["RUBYVOW_T37_ARTIFACT_DIR"]
     Dir.mktmpdir("rubyvow-empty-t37") do |directory|
@@ -385,6 +404,43 @@ class AcceptanceSummaryTest < Minitest::Test
       assert_equal first.fetch(:test_manifest_digest), replay.fetch(:test_manifest_digest), name
       assert_equal first.fetch(:evidence_digest), replay.fetch(:evidence_digest), name
       assert_equal first.fetch(:execution_log_digest), replay.fetch(:execution_log_digest), name
+    end
+  end
+
+  def test_cli_and_core_regressions_are_registered_and_missing_tests_fail_closed
+    assert_equal %w[
+      test/cli_boundary_test.rb
+      test/cli_source_effects_test.rb
+      test/cli_integer_effects_test.rb
+      test/effect_row_cli_test.rb
+      test/init_cli_test.rb
+      test/plan_validation_test.rb
+    ], RubyVow::Acceptance::CLI_TESTS
+    assert_equal %w[
+      test/core_test.rb
+      test/build_test.rb
+      test/conformance/T02_build_duplicates_test.rb
+      test/build_effect_rows_test.rb
+      test/analysis/types_test.rb
+      test/frontend_lexical_preservation_test.rb
+      test/frontend_effect_rows_test.rb
+      test/analysis/source_effect_soundness_test.rb
+      test/analysis/effect_row_override_test.rb
+      test/analysis/override_checker_test.rb
+      test/checker_digest_test.rb
+    ], RubyVow::Acceptance::CORE_TESTS
+    assert RubyVow::Acceptance.supported_suite?("cli")
+    assert RubyVow::Acceptance.supported_suite?("core")
+    Dir.mktmpdir("rubyvow-missing-suite-test") do |root|
+      FileUtils.mkdir_p(File.join(root, "test"))
+      RubyVow::Acceptance::CORE_TESTS.each do |path|
+        destination = File.join(root, path)
+        FileUtils.mkdir_p(File.dirname(destination))
+        File.write(destination, "")
+      end
+      assert RubyVow::Acceptance.suite_test_files_available?(RubyVow::Acceptance::CORE_TESTS, root: root)
+      File.delete(File.join(root, "test/checker_digest_test.rb"))
+      refute RubyVow::Acceptance.suite_test_files_available?(RubyVow::Acceptance::CORE_TESTS, root: root)
     end
   end
 

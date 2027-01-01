@@ -220,7 +220,8 @@ module RubyVow
           source_bytes = File.binread(path)
           input = RubyVow::Analysis::EffectInputs.resolve(path, source_bytes, manifest_path: opts[:effect_manifest])
           report = RubyVow::Analysis::SourceEffects.analyze(input.fetch(:source), target: input.fetch(:target),
-            declared_effects: input.fetch(:declared_effects), external_effects: input.fetch(:external_effects))
+            declared_effects: input.fetch(:declared_effects), external_effects: input.fetch(:external_effects),
+            typed_method: input.fetch(:typed_method), analyzed_definition_line: input.fetch(:analyzed_definition_line))
           report["input_digest"] = Digest::SHA256.hexdigest(source_bytes)
           report["analyzed_source_digest"] = Digest::SHA256.hexdigest(input.fetch(:source))
           report["binding_digests"] = input.fetch(:binding_digests)

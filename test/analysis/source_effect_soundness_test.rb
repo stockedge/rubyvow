@@ -157,4 +157,63 @@ class SourceEffectSoundnessTest < Minitest::Test
     assert_equal "UNKNOWN", result.fetch("status")
     assert_equal "TARGET_UNRESOLVED", result.dig("errors", 0, "code")
   end
+
+  def test_typed_integer_arithmetic_and_comparison_are_tested_with_explicit_assumption
+    source = <<~RUBY
+      class Counter
+        def positive?(left, right)
+          (left + right * 2) - 1 > 0
+        end
+      end
+    RUBY
+    typed = { target: "Counter#positive?", params: [
+      { name: "left", type: "Integer" }, { name: "right", type: "Integer" }
+    ] }
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Counter#positive?", declared_effects: {}, external_effects: {}, typed_method: typed
+    )
+    assert_equal "TESTED", result.fetch("status")
+    assert_empty result.fetch("unresolved_calls")
+    assert_equal ["typed Integer parameters use standard Integer arithmetic/comparison dispatch; source contains no detected Integer operator redefinition"],
+                 result.fetch("analysis_assumptions")
+    assert_equal false, result.fetch("complete")
+  end
+
+  def test_untyped_reassigned_and_division_operations_remain_unknown
+    typed = { target: "Counter#value", params: [{ name: "n", type: "Integer" }] }
+    [
+      "class Counter; def value(n); n + 1; end; end", # no type binding
+      "class Counter; def value(n); n = 2; n + 1; end; end",
+      "class Counter; def value(n); n, other = 1, 2; n + 1; end; end",
+      "class Counter; def value(n); [1].each { |n| n + 1 }; end; end",
+      "class Counter; def value(n); n / 2; end; end"
+    ].each_with_index do |source, index|
+      binding = index.zero? ? nil : typed
+      result = RubyVow::Analysis::SourceEffects.analyze(
+        source, target: "Counter#value", declared_effects: {}, external_effects: {}, typed_method: binding
+      )
+      assert_equal "UNKNOWN", result.fetch("status")
+      assert_equal "unregistered external or unresolved dispatch", result.dig("unresolved_calls", 0, "reason")
+    end
+  end
+
+  def test_integer_operator_redefinition_invalidates_typed_refinement
+    source = "class Integer; def +(other); 0; end; end\nclass Counter; def value(n); n + 1; end; end"
+    typed = { target: "Counter#value", params: [{ name: "n", type: "Integer" }] }
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Counter#value", declared_effects: {}, external_effects: {}, typed_method: typed
+    )
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_equal "unregistered external or unresolved dispatch", result.dig("unresolved_calls", 0, "reason")
+  end
+
+  def test_dynamic_core_method_change_invalidates_typed_refinement
+    source = "Integer.class_eval { define_method(:+) { |other| 0 } }\nclass Counter; def value(n); n + 1; end; end"
+    typed = { target: "Counter#value", params: [{ name: "n", type: "Integer" }] }
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Counter#value", declared_effects: {}, external_effects: {}, typed_method: typed
+    )
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_equal "unregistered external or unresolved dispatch", result.dig("unresolved_calls", 0, "reason")
+  end
 end
