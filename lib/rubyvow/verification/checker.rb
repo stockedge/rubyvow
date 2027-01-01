@@ -63,6 +63,7 @@ module RubyVow
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
         post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{body_text})") }
+        post_vacuous = declared_posts.map { |text| vacuous_postcondition?(text) } + Array.new(return_refinements.length, false)
         if nullable_operation_in_source?(@method[:body], nullable_guards) || declared_posts.any? { |text| nullable_operation_in_source?(text, nullable_guards) }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
         end
@@ -135,6 +136,8 @@ module RubyVow
                      'UNKNOWN'
                    elsif candidate
                      'REFUTED'
+                   elsif post_vacuous[ix]
+                     'UNKNOWN'
                    elsif checked[:status] == :unsat && @backend == :smt
                      'SMT_VALID'
                    elsif checked[:status] == :unsat && lean[:valid]
@@ -150,7 +153,8 @@ module RubyVow
             dependency_ids: [], source_digest: @source_digest,
             spec_digest: Digest::SHA256.hexdigest(pre_texts.join("\n") + post_texts.join("\n")),
             artifact_digest: lean_src && Digest::SHA256.hexdigest(lean_src), evidence: { lean_source: lean_src, lean_output: lean[:output], lean_valid: lean[:valid], used_axioms: lean[:used_axioms] || [], approved_axiom_types: lean[:approved_axiom_types] || {}, z3: checked[:detail], witness: witness, entry_exit_witness: exit_witness },
-            counterexample: candidate, reason_codes: status == 'UNKNOWN' ? [candidate ? 'SOLVER_REPLAY_CONFLICT' : unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
+            counterexample: candidate, reason_codes: status == 'UNKNOWN' ?
+              [candidate ? 'SOLVER_REPLAY_CONFLICT' : post_vacuous[ix] ? 'SPECIFICATION_VACUOUS' : unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
           }
         end
         no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
@@ -349,7 +353,9 @@ module RubyVow
       end
 
       def unknown_obligation(code, message)
-        error_obligation(code, message)
+        obligation = error_obligation(code, message)
+        obligation[:reason_codes] << 'SOLVER_REPLAY_CONFLICT' if %w[SMT_DOMAIN_CONTRADICTS_WITNESS EXCEPTION_DOMAIN_REPLAY_CONFLICT].include?(code)
+        obligation
       end
 
       def call_result(id, status, message, arguments)
@@ -359,7 +365,9 @@ module RubyVow
       end
 
       def unknown_result(code, message)
-        with_yield_obligation({ obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: [code] }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] })
+        reason_codes = [code]
+        reason_codes << 'SOLVER_REPLAY_CONFLICT' if %w[SMT_DOMAIN_CONTRADICTS_WITNESS EXCEPTION_DOMAIN_REPLAY_CONFLICT].include?(code)
+        with_yield_obligation({ obligations: Array(@termination_obligations) + Array(@transaction_obligations) + [{ id: "#{@method[:target]}:verification", claim: 'all declared ensures hold', status: 'UNKNOWN', scope: 'ir', requested_scope: 'ir', backend: 'none', assurance: 'unknown', basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: @source_digest, spec_digest: nil, artifact_digest: nil, evidence: nil, counterexample: nil, reason_codes: reason_codes }], errors: [{ code: code, message: message, line: @method[:header_line], column: 0 }] })
       end
 
       def unresolved_reason(proof_source, proof_result, fallback)
@@ -393,6 +401,13 @@ module RubyVow
       end
 
       def parse(text) = IR::Expression.new(text)
+
+      def vacuous_postcondition?(text)
+        tree = parse(text).tree
+        tree[0] == :binary && %w[== <= >=].include?(tree[1]) && tree[2] == tree[3]
+      rescue IR::ParseError
+        false
+      end
 
       def kernel_sort(type, declarations, nullable: false)
         text = type.to_s

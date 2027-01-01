@@ -53,6 +53,7 @@ module RubyVow
       test/init_cli_test.rb
       test/plan_validation_test.rb
       test/cli_contract_synthesis_test.rb
+      test/verification/rv39_solver_conflict_test.rb
     ].freeze
     CORE_TESTS = %w[
       test/core_test.rb

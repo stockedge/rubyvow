@@ -184,6 +184,50 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
     end
   end
 
+  def test_self_referential_postcondition_is_reported_as_specification_vacuity
+    with_source(<<~RBV) do |path|
+      # rubyvow: 1
+      class T52Vacuous
+        verified def self.identity(n: Integer) -> Integer
+          pure
+          requires n >= 0
+          ensures result == result
+          n
+        end
+      end
+    RBV
+      report = RubyVow::Core.check(path)
+      assert_equal 'UNKNOWN', report[:status]
+      obligation = report[:obligations].find { |item| item[:reason_codes]&.include?('SPECIFICATION_VACUOUS') }
+      refute_nil obligation
+      assert_equal 'UNKNOWN', obligation[:status]
+      assert_includes obligation[:reason_codes], 'SPECIFICATION_VACUOUS'
+    end
+  end
+
+  def test_vacuous_post_does_not_hide_a_refuted_meaningful_post
+    with_source(<<~RBV) do |path|
+      # rubyvow: 1
+      class T52MixedVacuity
+        verified def self.identity(n: Integer) -> Integer
+          pure
+          requires n >= 0
+          ensures result == result
+          ensures result > n
+          n
+        end
+      end
+    RBV
+      report = RubyVow::Core.check(path)
+      assert_equal 'REFUTED', report[:status]
+      vacuous, meaningful = report[:obligations].select { |item| item[:id].include?(':ensures:') }
+      assert_equal 'UNKNOWN', vacuous[:status]
+      assert_includes vacuous[:reason_codes], 'SPECIFICATION_VACUOUS'
+      assert_equal 'REFUTED', meaningful[:status]
+      refute_nil meaningful[:counterexample]
+    end
+  end
+
   def test_exception_exit_has_a_real_entry_witness_and_checked_external_post
     with_source(<<~RBV) do |path|
       # rubyvow: 1
