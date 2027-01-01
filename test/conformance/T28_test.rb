@@ -19,6 +19,8 @@ class T28ScalarStateTest < Minitest::Test
     assert_includes result[:state_boundaries].map { |boundary| boundary[:kind] }, 'normal_exit'
     assert_equal 'entry_scalar_value_copy', result.dig(:state_snapshot, :kind)
     assert_equal true, result.dig(:state_snapshot, :alias_free)
+    assert result[:obligations].any? { |obligation| obligation[:frame_preserved_fields]&.include?('@reserve') }
+    assert_equal ['@balance >= 0'], result.dig(:state_boundaries).find { |boundary| boundary[:kind] == 'public_entry' }.fetch(:invariants)
   end
 
   def test_core_check_uses_the_verified_class_source_path
@@ -68,6 +70,11 @@ class T28ScalarStateTest < Minitest::Test
 
     extra_write = withdraw_source.sub('@balance = @balance - amount', "@balance = @balance - amount\n          @reserve = 0")
     result = RubyVow::Verification::StateChecker.new.check(extra_write)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result.dig(:errors).map { |error| error[:code] }, 'MODIFIES_VIOLATION'
+
+    missing_frame = withdraw_source.sub('modifies @balance', 'modifies @reserve')
+    result = RubyVow::Verification::StateChecker.new.check(missing_frame)
     assert_equal 'ERROR', result[:status]
     assert_includes result.dig(:errors).map { |error| error[:code] }, 'MODIFIES_VIOLATION'
   end
@@ -125,6 +132,50 @@ class T28ScalarStateTest < Minitest::Test
     result = RubyVow::Verification::StateChecker.new.check(invalid)
     assert_equal 'REFUTED', result[:status], result.inspect
     assert result[:obligations].any? { |obligation| obligation[:target] == 'initialize' || obligation[:id].to_s.start_with?('initialize:') }
+  end
+
+  def test_mutable_reachable_state_outside_scalar_model_is_rejected
+    nested = withdraw_source.sub('@reserve: Integer', '@reserve: Array[Integer]')
+    result = RubyVow::Verification::StateChecker.new.check(nested)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result[:errors].map { |error| error[:code] }, 'UNSUPPORTED_STATE_DECLARATION'
+  end
+
+  def test_receiver_exposure_through_calls_or_alias_assignments_is_rejected
+    call_exposure = withdraw_source.sub(
+      /^(\s*)@balance = @balance - amount$/,
+      "\\1publish(self)\n\\1@balance = @balance - amount"
+    )
+    result = RubyVow::Verification::StateChecker.new.check(call_exposure)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result[:errors].map { |error| error[:code] }, 'STATE_PUBLICATION'
+
+    yielded = withdraw_source.sub(
+      /^(\s*)@balance = @balance - amount$/,
+      "\\1yield(self)\n\\1@balance = @balance - amount"
+    )
+    result = RubyVow::Verification::StateChecker.new.check(yielded)
+    assert_equal 'ERROR', result[:status]
+    assert_includes result[:errors].map { |error| error[:code] }, 'STATE_PUBLICATION'
+
+    alias_exposure = withdraw_source.sub(
+      /^(\s*)@balance = @balance - amount$/,
+      "\\1receiver = self\n\\1@balance = @balance - amount"
+    )
+    result = RubyVow::Verification::StateChecker.new.check(alias_exposure)
+    assert_equal 'ERROR', result[:status]
+    refute_includes result[:errors].map { |error| error[:code] }, 'STATE_PUBLICATION'
+
+    documented = withdraw_source.sub('verified class Account', "# receiver text: self is documented here\nverified class Account")
+    result = RubyVow::Verification::StateChecker.new.check(documented)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+  end
+
+  def test_exception_exit_rejects_a_changed_invalid_state
+    changed = exception_source.sub('raise InsufficientFunds', "@balance = -1\n          raise InsufficientFunds")
+    result = RubyVow::Verification::StateChecker.new.check(changed)
+    assert_equal 'REFUTED', result[:status], result.inspect
+    assert_includes result[:obligations].flat_map { |item| item[:reason_codes] || [] }, 'STATE_CHANGED_BEFORE_RAISE'
   end
 
   private

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'prism'
 
 module RubyVow
   module Verification
@@ -13,8 +14,6 @@ module RubyVow
 
       def check(source)
         lines = source.lines.map(&:strip)
-        return error('STATE_PUBLICATION', 'A mutable state receiver cannot be published before an invariant check') if lines.any? { |line| line.match?(/\b(?:yield\s+self|return\s+self)\b/) }
-
         class_matches = lines.each_index.select { |index| lines[index].match?(/\Averified\s+class\s+[A-Z]\w*(?:::[A-Z]\w*)*\z/) }
         return error('UNSUPPORTED_STATE_CLASS', 'Expected exactly one verified class') unless class_matches.length == 1
         class_index = class_matches.first
@@ -106,6 +105,11 @@ module RubyVow
             statements << line
           end
         end
+        publication = statements.map { |statement| receiver_publication?(statement) }
+        if publication.include?(true)
+          return { error: error('STATE_PUBLICATION', 'A mutable state receiver cannot be published before an invariant check') }
+        end
+        raise UnsupportedStateSyntax, 'State statement could not be parsed for receiver publication analysis' if publication.include?(:unsupported)
         { name: header[1], params: params, clauses: clauses, statements: statements,
           modifies: modifies, header_line: start + 1 }
       rescue UnsupportedStateSyntax => e
@@ -149,9 +153,6 @@ module RubyVow
 
       def check_operation(method, fields, invariants, source)
         ensure_parameter_names!(method[:params], fields)
-        if method[:statements].any? { |line| line.match?(/\b(?:yield\s+self|return\s+self)\b/) }
-          return error('STATE_PUBLICATION', 'A mutable state receiver cannot be published before the class invariant is checked')
-        end
         assignments = assignment_map(method[:statements], fields)
         frame_error = validate_modifies!(method, fields, assignments.keys)
         return frame_error if frame_error
@@ -272,6 +273,40 @@ module RubyVow
         undeclared = writes - method[:modifies]
         return error('MODIFIES_VIOLATION', "Writes outside modifies: #{undeclared.join(', ')}") unless undeclared.empty?
         nil
+      end
+
+      def receiver_publication?(source)
+        parsed = Prism.parse("def __rubyvow_state_probe;\n#{source}\nend\n")
+        return :unsupported unless parsed.success?
+        probe = parsed.value.statements.body.first
+        body = probe.is_a?(Prism::DefNode) ? probe.body&.body || [] : []
+        body.any? { |node| publication_node?(node, root: true) }
+      rescue StandardError
+        :unsupported
+      end
+
+      def publication_node?(node, root: false)
+        case node
+        when Prism::SelfNode
+          root
+        when Prism::ReturnNode
+          contains_self?(node.arguments)
+        when Prism::YieldNode
+          contains_self?(node.arguments)
+        when Prism::CallNode
+          Array(node.arguments&.arguments).any? { |argument| contains_self?(argument) } ||
+            (node.block && contains_self?(node.block))
+        when Prism::InstanceVariableWriteNode
+          contains_self?(node.value)
+        else
+          false
+        end
+      end
+
+      def contains_self?(node)
+        return false unless node
+        return true if node.is_a?(Prism::SelfNode)
+        node.respond_to?(:child_nodes) && node.child_nodes.compact.any? { |child| contains_self?(child) }
       end
 
       def ensure_parameter_names!(params, fields)
