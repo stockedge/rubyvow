@@ -261,7 +261,7 @@ module RubyVow
     end
 
     def self.validate_v41_report!(report, source_path)
-      fields = %w[run_id target status complete independent_checker policy_digest input_manifest expected_keys checked_keys goal_digest environment_digest checker_digest proof_ref replay_result tcb reason_codes obligations]
+      fields = %w[run_id target status complete independent_checker verification_backend policy_digest input_manifest expected_keys checked_keys goal_digest environment_digest checker_digest proof_ref replay_result tcb reason_codes obligations]
       missing = fields.reject { |field| report.key?(field) }
       raise "V41 checker report fields missing: #{missing.join(', ')}" unless missing.empty?
       raise "V41 checker run_id is invalid" unless report["run_id"].to_s.match?(/\A[0-9a-f]{24}\z/)
@@ -276,6 +276,9 @@ module RubyVow
       raise "V41 goal digest mismatch" unless report["goal_digest"] == expected_goal_digest
       raise "V41 replay result is not PROVED" unless report["replay_result"] == "PROVED"
       raise "V41 TCB is malformed" unless report["tcb"].is_a?(Array) && !report["tcb"].empty? && report["tcb"].all? { |item| item.is_a?(String) && !item.empty? } && report["tcb"].uniq.length == report["tcb"].length
+      required_tcb = ["Prism parser", "RubyVow source lowering", "Z3 executable", "CRuby parser correspondence"]
+      required_tcb << "Lean kernel" unless report["verification_backend"] == "smt"
+      raise "V41 TCB inventory is incomplete" unless (required_tcb - report["tcb"]).empty?
       raise "V41 reason codes are malformed" unless report["reason_codes"].is_a?(Array) && report["reason_codes"].all? { |item| item.is_a?(String) && !item.empty? } && report["reason_codes"].uniq.length == report["reason_codes"].length
       raise "V41 checker/environment/policy digest mismatch" unless ["checker_digest", "environment_digest", "policy_digest"].all? { |key| report[key].to_s.match?(/\A[0-9a-f]{64}\z/) }
       raise "V41 checker digest is stale" unless report["checker_digest"] == RubyVow::Core.checker_digest

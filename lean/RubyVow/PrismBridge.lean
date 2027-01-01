@@ -235,13 +235,14 @@ theorem fullK_accept_with_translation_sound
     (policy : _root_.RubyVow.Soundness.FullKPolicy)
     (contract : _root_.RubyVow.Soundness.FullKContract)
     (expectedTargets : List String)
+    (expectedSource : _root_.KExpr)
     (expectedContract : _root_.RubyVow.Soundness.FullKContract)
     (expectedShapes : List (String × _root_.RubyVow.Soundness.KShape))
     (expectedTotal : Bool)
     (certificate : _root_.RubyVow.Soundness.FullKCertificate functions policy
       translation.sourceK contract translation.outputIR)
     (accepted : _root_.RubyVow.Soundness.fullKAccept policy expectedTargets
-      translation.sourceK expectedContract expectedShapes expectedTotal
+      expectedSource expectedContract expectedShapes expectedTotal
       translation.sourceK contract translation.outputIR certificate = true) :
     _root_.RubyVow.Soundness.fullKCovers policy certificate ∧
     (∃ environment, policy.admitted environment ∧
@@ -268,7 +269,7 @@ theorem fullK_accept_with_translation_sound
       _ = translation.outputIR := translationValid.2.2.1
   have acceptedSound := _root_.RubyVow.Soundness.fullK_accept_three_way_observation_correspondence
     functions policy translation.sourceK contract translation.outputIR expectedTargets
-    translation.sourceK expectedContract expectedShapes expectedTotal certificate accepted
+    expectedSource expectedContract expectedShapes expectedTotal certificate accepted
   rcases acceptedSound with ⟨covered, nonVacuous, outcomes⟩
   refine ⟨covered, nonVacuous, ?_⟩
   intro environment admitted precondition

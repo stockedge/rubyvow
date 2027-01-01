@@ -44,6 +44,58 @@ module RubyVow
         normalized["errors"] = Array(normalized["errors"]) + identity_errors.map { |code| { "code" => code } }
         return { "report" => normalized, "required" => true, "valid" => false, "errors" => identity_errors }
       end
+      unsupported_scope = Array(normalized["obligations"]).any? do |item|
+        item.is_a?(Hash) && item["scope"].to_s.downcase.gsub(/[^a-z0-9]/, "") == "genericserviceinstantiation"
+      end
+      service_manifest = Array(normalized["input_manifest"]).any? do |item|
+        item.is_a?(Hash) && item["path"].to_s.match?(/\.services\.json\z/i)
+      end
+      if unsupported_scope || service_manifest
+        generic_rows = Array(normalized["obligations"]).select do |item|
+          item.is_a?(Hash) && (item["scope"].to_s.downcase.gsub(/[^a-z0-9]/, "") == "genericserviceinstantiation" ||
+            item["id"].to_s.include?("[generic:"))
+        end
+        bad_artifact = generic_rows.any? do |item|
+          evidence = item["evidence"]
+          source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
+          next false if source.nil? && !%w[PROVED REFUTED].include?(item["status"])
+          !source.is_a?(String) || item["artifact_digest"] != Digest::SHA256.hexdigest(source)
+        end
+        if bad_artifact
+          errors = ["PROOF_ARTIFACT_TAMPERED"]
+          normalized["status"] = "ERROR"
+          normalized["replay_result"] = "REJECTED"
+          normalized["independent_checker"] = true
+          normalized["complete"] = false
+          normalized["errors"] = Array(normalized["errors"]) + errors.map { |code| { "code" => code } }
+          return { "report" => normalized, "required" => true, "valid" => false,
+            "decision" => "REJECTED", "errors" => errors }
+        end
+        errors = ["INDEPENDENT_REPLAY_UNSUPPORTED_SCOPE"]
+        normalized["status"] = "UNKNOWN" if %w[PROVED REFUTED].include?(normalized["status"])
+        normalized["replay_result"] = "UNKNOWN"
+        normalized["independent_checker"] = false
+        normalized["complete"] = false
+        normalized["reason_codes"] = (Array(normalized["reason_codes"]) + errors).uniq
+        normalized["errors"] = Array(normalized["errors"]) + errors.map { |code| { "code" => code } }
+        return { "report" => normalized, "required" => true, "valid" => false,
+          "decision" => "UNKNOWN", "errors" => errors }
+      end
+      backend_unavailable = Array(normalized["reason_codes"]).include?("LEAN_BACKEND_UNAVAILABLE") ||
+        Array(normalized["obligations"]).any? do |item|
+          item.is_a?(Hash) && Array(item["reason_codes"]).include?("LEAN_BACKEND_UNAVAILABLE")
+        end
+      if backend_unavailable
+        errors = ["INDEPENDENT_REPLAY_BACKEND_UNAVAILABLE"]
+        normalized["status"] = "UNKNOWN" if normalized["status"] == "PROVED"
+        normalized["replay_result"] = "UNKNOWN"
+        normalized["independent_checker"] = false
+        normalized["complete"] = false
+        normalized["reason_codes"] = (Array(normalized["reason_codes"]) + errors).uniq
+        normalized["errors"] = Array(normalized["errors"]) + errors.map { |code| { "code" => code } }
+        return { "report" => normalized, "required" => true, "valid" => false,
+          "decision" => "UNKNOWN", "errors" => errors }
+      end
       input_snapshot = input_manifest_snapshot(normalized.fetch("input_manifest"))
       unless input_snapshot
         identity_errors = ["SCHEMA3_INPUT_MANIFEST_UNREADABLE"]
@@ -109,6 +161,9 @@ module RubyVow
       errors << "SCHEMA3_COMPLETENESS_INVALID" unless [true, false].include?(report["complete"]) && [true, false].include?(report["independent_checker"])
       errors << "SCHEMA3_REASON_CODES_INVALID" unless report["reason_codes"].is_a?(Array) && report["reason_codes"].all? { |code| code.is_a?(String) && !code.empty? } && report["reason_codes"].uniq.length == report["reason_codes"].length
       errors << "SCHEMA3_TCB_INVALID" unless report["tcb"].is_a?(Array) && !report["tcb"].empty? && report["tcb"].all? { |item| item.is_a?(String) && !item.empty? } && report["tcb"].uniq.length == report["tcb"].length
+      required_tcb = ["Prism parser", "RubyVow source lowering", "Z3 executable", "CRuby parser correspondence"]
+      required_tcb << "Lean kernel" unless report["verification_backend"] == "smt"
+      errors << "SCHEMA3_TCB_INCOMPLETE" unless report["tcb"].is_a?(Array) && (required_tcb - report["tcb"]).empty?
       obligations = report["obligations"]
       if obligations.is_a?(Array)
         ids = obligations.filter_map { |item| item.is_a?(Hash) ? item["id"] : nil }

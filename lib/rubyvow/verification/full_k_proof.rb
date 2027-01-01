@@ -6,6 +6,7 @@ require_relative '../frontend/source'
 require_relative '../ir/expression'
 require_relative '../ir/ruby_flow'
 require_relative 'k_correspondence'
+require_relative 'prism_bridge'
 require_relative 'lean'
 
 module RubyVow
@@ -688,7 +689,9 @@ module RubyVow
                   end
                 else
                   emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term,
-                    expected_source_term, expected_shapes_term, expected_total)
+                    expected_source_term, expected_shapes_term, expected_total,
+                    bridge_source_expression: bridge.fetch(:source_bridge_expression),
+                    bridge_output_expression: bridge.fetch(:output_bridge_expression))
                 end
         checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
@@ -1520,9 +1523,9 @@ module RubyVow
         [semantics, generated].join("\n")
       end
 
-      def emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil)
+      def emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term = nil, expected_source_term = nil, expected_shapes_term = nil, expected_total = nil, bridge_source_expression: nil, bridge_output_expression: nil)
         root = File.expand_path('../../..', __dir__)
-        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        semantics = full_k_bridge_semantics(root)
         params = method[:params].map { |item| item[:name] }
         requires = method[:clauses].select { |item| item[:kind] == 'requires' }.map { |item| item[:text] }
         ensures = method[:clauses].select { |item| item[:kind] == 'ensures' }.map { |item| item[:text] }
@@ -1622,7 +1625,48 @@ module RubyVow
 
           #{theorem_lines.map { |line| line.sub("(hpre : #{pre_prop})", "(hpre : #{parameter_pre_prop})") }.join("\n")}
         LEAN
+        if bridge_source_expression && bridge_output_expression
+          generated = append_translation_composition(generated, bridge_source_expression, bridge_output_expression)
+        end
         [semantics, generated].join("\n")
+      end
+
+      def full_k_bridge_semantics(root)
+        semantics = File.read(File.join(root, 'lean', 'RubyVow', 'KSemantics.lean'), encoding: 'UTF-8')
+        bridge = File.read(File.join(root, 'lean', 'RubyVow', 'PrismBridge.lean'), encoding: 'UTF-8')
+          .sub(/^import RubyVow\.KSemantics\s*/, '')
+        [semantics, bridge].join("\n")
+      end
+
+      def append_translation_composition(generated, source_expression, output_expression)
+        composition = <<~LEAN
+
+          open RubyVow.PrismBridge
+          def rubyvowBridgeSource : BridgeExpr := #{source_expression}
+          def rubyvowBridgeOutput : BridgeExpr := #{output_expression}
+          def rubyvowTranslation : TranslationCertificate := {
+            source := rubyvowBridgeSource, output := rubyvowBridgeOutput,
+            sourceK := sourceTerm, outputIR := outputTerm, rows := flatten rubyvowBridgeSource
+          }
+          theorem rubyvowTranslationValid : certificateValid rubyvowTranslation := by
+            simp [certificateValid, rubyvowTranslation, rubyvowBridgeSource, rubyvowBridgeOutput, sourceTerm, outputTerm,
+              toK, lower, flatten, flattenAt, rowAt]
+          theorem rubyvowFullKTranslationComposition :
+              fullKCovers policy certificate ∧
+              (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+              (∀ environment, policy.admitted environment → fullKPre functions contract environment →
+                (observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                 observationsIR functions environment outputTerm =
+                   observationsRuby functions environment (eraseIR outputTerm) ∧
+                 (∀ outcome, outcome ∈ observationsRuby functions environment (eraseIR outputTerm) →
+                   fullKAllowed functions contract environment outcome) ∧
+                 Outcome.invalid ∉ observationsRuby functions environment (eraseIR outputTerm) ∧
+                 (policy.requiresTotal = true → terminates functions environment outputTerm))) := by
+            exact fullK_accept_with_translation_sound rubyvowTranslation rubyvowTranslationValid
+              functions policy contract expectedTargets expectedSource expectedContract expectedShapes
+              expectedTotal certificate accepted
+        LEAN
+        generated + composition
       end
 
       def find_witness(params, requires)

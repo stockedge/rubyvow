@@ -1,0 +1,101 @@
+# Generic service instantiations
+
+`verify` accepts generic method instantiations from a sibling JSON manifest. For `orders.rbv`, the manifest path is `orders.services.json`. Its bytes are included in the report input manifest, so editing either file makes prior evidence stale.
+
+The supported service adapter currently covers an `Integer` implementation of a `compare` operation with explicit reflexivity and transitivity laws. The Ruby implementation must be a parsed, verified method with two integer parameters and a supported pure arithmetic expression. The source-to-Lean adapter currently handles subtraction and equivalent addition of a unary-negated second parameter, including renamed parameters. Other service shapes remain `UNKNOWN`.
+
+Example generic method:
+
+```ruby
+# rubyvow: 2.0
+verified def self.pick[T: ComparableService](left: T, right: T) -> T
+  pure
+  ensures result == left
+  left
+end
+
+verified def self.compare(left: Integer, right: Integer) -> Integer
+  pure
+  ensures result == left - right
+  left - right
+end
+```
+
+The manifest has schema 1 and one binding for each concrete constrained type:
+
+```json
+{
+  "schema": 1,
+  "bindings": [
+    {
+      "method_target": ".pick",
+      "type_parameter": "T",
+      "type": "Integer",
+      "service": {
+        "name": "ComparableService",
+        "operation": "compare",
+        "operations": {
+          "compare": {
+            "parameters": [
+              { "name": "left", "type": "T" },
+              { "name": "right", "type": "T" }
+            ],
+            "return_type": "Integer",
+            "requires": [],
+            "ensures": ["result == left - right"],
+            "effects": { "reads": [], "writes": [], "fails": [] }
+          }
+        },
+        "implementations": {
+          "Integer": {
+            "compare": {
+              "parameters": [
+                { "name": "left", "type": "Integer" },
+                { "name": "right", "type": "Integer" }
+              ],
+              "return_type": "Integer",
+              "requires": [],
+              "ensures": ["result == left - right"],
+              "effects": { "reads": [], "writes": [], "fails": [] },
+              "termination": "checked",
+              "source_binding": {
+                "target": ".compare",
+                "source_digest": "<SHA-256 of orders.rbv bytes>",
+                "body_digest": "<SHA-256 of parsed compare body>",
+                "contract_digest": "<SHA-256 of parsed compare contract>",
+                "source_body": "left - right",
+                "parameter_names": ["left", "right"]
+              },
+              "law_evidence": {
+                "laws": ["reflexivity", "transitivity"],
+                "lean_function": "rubyvow_compare_Integer",
+                "lean_source": "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := x - y\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by simp [rubyvow_compare_Integer]\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by unfold rubyvow_compare_Integer at *; omega"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+Generate `source_binding` from the source parsed by RubyVow; it binds the implementation target, source digest, body digest, contract digest, body expression, and parameter names:
+
+```ruby
+require 'digest'
+require 'json'
+require 'rubyvow/core'
+
+source = File.binread('orders.rbv')
+parsed = RubyVow::Frontend::Source.new('orders.rbv', source).parse
+implementation = parsed.methods.find { |method| method[:target] == '.compare' }
+binding = RubyVow::Core.generic_method_source_binding(
+  implementation,
+  Digest::SHA256.hexdigest(source)
+)
+```
+
+`verify orders.rbv` checks the instantiated method contract and service operation, compares the service operation contract and effects with the parsed concrete method, and replays Lean proofs for the exact source-derived operation expression, reflexivity, and transitivity. The service obligations remain `CONDITIONAL` because Ruby-to-Lean implementation correspondence is still an explicit trusted assumption. Missing evidence stays `UNKNOWN`; a mismatch or altered implementation binding is rejected.
+
+`check` remains solver-free. It performs frontend and static checks without asserting that the service laws have been proved. Independent report replay currently returns `UNKNOWN` for generic service scope, while preserving the source and manifest digests and all emitted obligations.

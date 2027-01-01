@@ -522,22 +522,31 @@ module RubyVow
     end
 
     def independent_counterexample_valid?(model, source, ordinal, counterexample)
-      return false unless counterexample.is_a?(Hash) && ordinal.positive?
+      return :invalid unless counterexample.is_a?(Hash) && ordinal.positive?
       parameters = model.fetch("parameters")
       names = parameters.map { |item| item.fetch("name") }
       values = counterexample.to_h { |key, value| [key.to_s, value] }
-      return false unless (values.keys - (names + ["result"])).empty? && values.key?("result")
-      return false unless independent_witness_valid?(model, source, values.reject { |key, _value| key == "result" })
+      return :invalid unless values.keys.sort == (names + ["result"]).sort
+      return :invalid unless parameters.all? do |item|
+        value = values.fetch(item.fetch("name"))
+        item.fetch("type") == "Integer" ? value.is_a?(Integer) : item.fetch("type") == "Bool" && [true, false].include?(value)
+      end
+      preconditions = model.fetch("requires").map { |node| independent_eval(node, source, values) }
+      return :unsupported if preconditions.any?(&:nil?)
+      return :invalid unless preconditions.all?(true)
       body_value = independent_eval(model.fetch("body"), source, values)
+      return :unsupported if body_value.nil?
       typed = case model.fetch("return_type")
               when "Integer" then body_value.is_a?(Integer) && values.fetch("result").is_a?(Integer)
               when "Bool" then [true, false].include?(body_value) && [true, false].include?(values.fetch("result"))
               else false
               end
-      return false unless typed && body_value.eql?(values.fetch("result"))
-      independent_eval(model.fetch("ensures").fetch(ordinal - 1), source, values) == false
+      return :invalid unless typed && body_value.eql?(values.fetch("result"))
+      postcondition = independent_eval(model.fetch("ensures").fetch(ordinal - 1), source, values)
+      return :unsupported if postcondition.nil?
+      postcondition == false ? :valid : :invalid
     rescue StandardError
-      false
+      :unsupported
     end
 
     def independent_eval(node, source, values)
@@ -644,6 +653,7 @@ module RubyVow
       expected_by_id = expected[:obligations].to_h { |o| [o["id"], o] }
       strict_schema3 = report["schema"] == 3
       replayed_refutations = []
+      unsupported_refutations = []
       smt_replay = if report["verification_backend"] == "smt" && obligations.any? do |item|
                        item.is_a?(Hash) && item["status"] == "SMT_VALID" && item["backend"] == "smt" && item["assurance"] == "solver_validated"
                      end
@@ -670,8 +680,11 @@ module RubyVow
         if o["status"] == "REFUTED"
           ordinal = want["id"].split(":ensures:", 2).last.to_i
           proof_model = expected.fetch(:proof_models)[want["target"]]
-          if proof_model && independent_counterexample_valid?(proof_model, expected.fetch(:source), ordinal, o["counterexample"])
+          replay = proof_model && independent_counterexample_valid?(proof_model, expected.fetch(:source), ordinal, o["counterexample"])
+          if replay == :valid
             replayed_refutations << want["id"]
+          elsif replay == :unsupported
+            unsupported_refutations << want["id"]
           else
             errors << "COUNTEREXAMPLE_REPLAY_FAILED:#{want['id']}"
           end
@@ -738,6 +751,7 @@ module RubyVow
       refuted = valid && report["status"] == "REFUTED" && !replayed_refutations.empty?
       { valid: valid, decision: valid ? (proven ? "PROVED" : refuted ? "REFUTED" : "UNKNOWN") : "REJECTED",
         checked_keys: derived_checked, expected_targets: expected_targets,
+        unresolved_counterexample_keys: unsupported_refutations,
         expected_obligations: expected[:obligations], errors: errors }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }

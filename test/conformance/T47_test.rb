@@ -2,6 +2,8 @@
 
 require 'minitest/autorun'
 require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/cli'
+require_relative '../../lib/rubyvow/verification/generic_service'
 
 class T47StackSequenceModelTest < Minitest::Test
   def setup
@@ -172,6 +174,202 @@ class T47StackSequenceModelTest < Minitest::Test
     assert_includes result.dig(:errors).map { |error| error[:code] }, 'STACK_SOURCE_STRUCTURE'
   end
 
+  def test_generic_method_service_contract_is_instantiated_and_replayed_per_concrete_type
+    parsed = RubyVow::Frontend::Source.new('generic.rbv', generic_method_source).parse
+    assert_empty parsed.errors
+    method = parsed.methods.fetch(0)
+    assert_equal [{ name: 'T', constraint: 'ComparableService' }], method[:type_parameters]
+    assert_equal ['ComparableService'], method[:service_constraints]
+
+    result = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: comparable_service,
+      source_binding: comparable_source_binding)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal %w[preconditions guarantees effects termination laws], result.dig(:evidence, :obligation_classes)
+    assert result.dig(:evidence, :lean_valid)
+    assert_equal 'Integer', result.dig(:evidence, :instantiated_contract, :return_type)
+
+    equivalent = Marshal.load(Marshal.dump(comparable_service))
+    equivalent_binding = equivalent[:implementations]['Integer']['compare'][:source_binding]
+    equivalent_binding[:source_body] = 'a + (-b)'
+    equivalent_binding[:parameter_names] = %w[a b]
+    equivalent[:implementations]['Integer']['compare'][:parameters] = [
+      { name: 'a', type: 'Integer' }, { name: 'b', type: 'Integer' }
+    ]
+    equivalent[:operations]['compare'][:parameters] = [{ name: 'a', type: 'T' }, { name: 'b', type: 'T' }]
+    equivalent_method = Marshal.load(Marshal.dump(method))
+    equivalent_method[:params] = [{ name: 'a', type: 'T' }, { name: 'b', type: 'T' }]
+    result = RubyVow::Verification::GenericService.new.check(method: equivalent_method,
+      instantiation: { type: 'Integer' }, service: equivalent, source_binding: equivalent_binding)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+  end
+
+  def test_generic_service_rejects_wrong_operation_or_effect_and_does_not_infer_missing_laws
+    method = RubyVow::Frontend::Source.new('generic.rbv', generic_method_source).parse.methods.fetch(0)
+    wrong_operation = Marshal.load(Marshal.dump(comparable_service))
+    wrong_operation[:implementations]['Integer']['compare'][:ensures] = ['result > 0']
+    rejected = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: wrong_operation,
+      source_binding: comparable_source_binding)
+    assert_equal 'ERROR', rejected[:status]
+    assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'GENERIC_SERVICE_CONTRACT_MISMATCH'
+
+    effectful = Marshal.load(Marshal.dump(comparable_service))
+    effectful[:implementations]['Integer']['compare'][:effects] = { writes: ['wall_time'] }
+    rejected = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: effectful,
+      source_binding: comparable_source_binding)
+    assert_equal 'ERROR', rejected[:status]
+    assert_includes rejected.dig(:errors).map { |error| error[:code] }, 'GENERIC_SERVICE_EFFECT_MISMATCH'
+
+    unproved = Marshal.load(Marshal.dump(comparable_service))
+    unproved[:implementations]['Integer']['compare'].delete(:law_evidence)
+    unknown = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: unproved,
+      source_binding: comparable_source_binding)
+    assert_equal 'UNKNOWN', unknown[:status]
+    assert_includes unknown.dig(:errors).map { |error| error[:code] }, 'GENERIC_SERVICE_LAWS_MISSING'
+
+    unrelated_model = Marshal.load(Marshal.dump(comparable_service))
+    unrelated_model[:implementations]['Integer']['compare'][:law_evidence][:lean_source] =
+      "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := 0\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by rfl\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by simp [rubyvow_compare_Integer]\n"
+    unknown = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: unrelated_model,
+      source_binding: comparable_source_binding)
+    assert_equal 'UNKNOWN', unknown[:status]
+    assert_includes unknown.dig(:errors).map { |error| error[:code] }, 'GENERIC_SERVICE_LAW_REPLAY_FAILED'
+
+    malformed = Marshal.load(Marshal.dump(comparable_service))
+    malformed[:implementations]['Integer']['compare'].delete(:requires)
+    invalid = RubyVow::Verification::GenericService.new.check(method: method,
+      instantiation: { type: 'Integer' }, service: malformed, source_binding: comparable_source_binding)
+    assert_equal 'ERROR', invalid[:status]
+    assert_includes invalid.dig(:errors).map { |error| error[:code] }, 'GENERIC_SERVICE_OPERATION_MALFORMED'
+  end
+
+  def test_cli_verifies_concrete_generic_instantiation_and_rejects_implementation_tampering
+    require 'tempfile'
+    require 'json'
+    source = generic_cli_source
+    with_generic_cli_source(source) do |path, manifest_path|
+      binding = generic_cli_service_binding(source)
+      File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [
+        { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer', 'service' => binding }
+      ]))
+      code, report = run_cli_verify(path)
+      assert_equal 3, code, report.inspect
+      generic = report['obligations'].select { |item| item['scope'] == 'generic service instantiation' }
+      classes = generic.map { |item| item['id'].split(':').last }.sort
+      assert_equal %w[effects guarantees laws preconditions termination], classes, report['errors'].inspect
+      assert generic.all? { |item| item['status'] == 'CONDITIONAL' }, generic.inspect
+      assert report['input_manifest'].any? { |item| item['path'] == manifest_path }
+
+      unrelated = generic_cli_service_binding(source)
+      unrelated.dig('implementations', 'Integer', 'compare', 'law_evidence')['lean_source'] =
+        "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := 0\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by rfl\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by simp [rubyvow_compare_Integer]\n"
+      File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [
+        { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer', 'service' => unrelated }
+      ]))
+      code, unrelated_report = run_cli_verify(path)
+      assert_equal 3, code, unrelated_report.inspect
+      assert_includes unrelated_report.dig('errors').map { |item| item['code'] }, 'GENERIC_SERVICE_LAW_REPLAY_FAILED'
+
+      File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [
+        { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer', 'service' => binding }
+      ]))
+      File.binwrite(path, source.sub("  left - right\nend", "  left + right\nend"))
+      raw = RubyVow::Core.check(path)
+      assert_includes raw.dig(:errors).map { |item| item[:code] }, 'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH'
+      code, tampered = run_cli_verify(path)
+      assert_equal 3, code, tampered.inspect
+      assert_equal false, tampered['independent_checker']
+      assert_equal 'UNKNOWN', tampered['replay_result']
+    end
+  end
+
+  def test_malformed_generic_binding_rows_are_input_errors_with_target_coverage
+    require 'json'
+    source = generic_cli_source
+    with_generic_cli_source(source) do |path, manifest_path|
+      malformed_rows = [nil, {},
+        { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer',
+          'service' => { 'name' => 'ComparableService', 'operations' => {}, 'implementations' => {} } }]
+      malformed_rows.each do |row|
+        File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [row]))
+        raw = RubyVow::Core.check(path)
+        assert_equal 'ERROR', raw[:status], raw.inspect
+        assert_includes raw.dig(:errors).map { |item| item[:code] }, 'GENERIC_SERVICE_BINDING_INVALID'
+        assert raw[:target].include?('.pick'), raw[:target].inspect
+        assert raw[:expected_keys].any? { |key| key.start_with?('.pick[') }, raw[:expected_keys].inspect
+
+        code, report = run_cli_verify(path)
+        assert_equal 2, code, report.inspect
+        assert_includes report.dig('errors').map { |item| item['code'] }, 'GENERIC_SERVICE_BINDING_INVALID'
+        assert report['target'].include?('.pick'), report['target'].inspect
+      end
+    end
+  end
+
+  def test_generic_variables_without_manifest_rows_keep_unknown_target_obligations
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def self.identity[T](value: T) -> T
+        ensures result == value
+        value
+      end
+    RBV
+    with_generic_cli_source(source) do |path, manifest_path|
+      File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => []))
+      report = RubyVow::Core.check(path)
+      assert_equal 'UNKNOWN', report[:status], report.inspect
+      assert report[:target].include?('.identity'), report[:target].inspect
+      assert report[:obligations].any? { |item| item[:id].start_with?('.identity[T]') }, report[:obligations].inspect
+      assert_equal report[:obligations].map { |item| item[:id] }.sort, report[:expected_keys].sort
+
+      code, cli_report = run_cli_verify(path)
+      assert_equal 3, code, cli_report.inspect
+      assert cli_report['target'].include?('.identity'), cli_report['target'].inspect
+      assert cli_report['expected_keys'].any? { |key| key.start_with?('.identity[T]') }, cli_report['expected_keys'].inspect
+    end
+  end
+
+  def test_generic_manifest_duplicate_json_keys_are_rejected
+    require 'tempfile'
+    with_generic_cli_source(generic_method_source) do |path, manifest_path|
+      malformed_documents = [
+        '{', '{}', 'null', '{"schema":1,"schema":1,"bindings":[]}'
+      ]
+      malformed_documents.each do |document|
+        File.write(manifest_path, document)
+        report = RubyVow::Core.check(path)
+        assert_equal 'ERROR', report[:status], report.inspect
+        assert_includes report.dig(:errors).map { |item| item[:code] }, 'GENERIC_SERVICE_MANIFEST_INVALID'
+        assert report[:target].include?('.pick'), report[:target].inspect
+        assert report[:expected_keys].any? { |key| key.start_with?('.pick[') }, report[:expected_keys].inspect
+        code, cli_report = run_cli_verify(path)
+        assert_equal 2, code, cli_report.inspect
+        assert_includes cli_report.dig('errors').map { |item| item['code'] }, 'GENERIC_SERVICE_MANIFEST_INVALID'
+      end
+    end
+  end
+
+  def test_duplicate_generic_binding_rows_are_input_error_with_target_coverage
+    require 'json'
+    source = generic_cli_source
+    with_generic_cli_source(source) do |path, manifest_path|
+      row = { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer', 'service' => generic_cli_service_binding(source) }
+      File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [row, row]))
+      report = RubyVow::Core.check(path)
+      assert_equal 'ERROR', report[:status], report.inspect
+      assert_includes report.dig(:errors).map { |item| item[:code] }, 'GENERIC_SERVICE_BINDING_DUPLICATE'
+      assert report[:target].include?('.pick'), report[:target].inspect
+      assert report[:expected_keys].any? { |key| key.start_with?('.pick[') }, report[:expected_keys].inspect
+      code, cli_report = run_cli_verify(path)
+      assert_equal 2, code, cli_report.inspect
+      assert_includes cli_report.dig('errors').map { |item| item['code'] }, 'GENERIC_SERVICE_BINDING_DUPLICATE'
+    end
+  end
+
   def test_surplus_models_and_mixed_representations_are_rejected_but_trailing_blanks_are_valid
     result = @checker.check(stack_source + "\n\n")
     assert_equal 'CONDITIONAL', result[:status], result.inspect
@@ -236,5 +434,87 @@ class T47StackSequenceModelTest < Minitest::Test
         end
       end
     RBV
+  end
+
+  def generic_method_source
+    <<~RBV
+      # rubyvow: 2.0
+      verified def self.pick[T: ComparableService](left: T, right: T) -> T
+        pure
+        ensures result == left
+        left
+      end
+    RBV
+  end
+
+  def comparable_service
+    contract = { parameters: [{ name: 'left', type: 'T' }, { name: 'right', type: 'T' }],
+      return_type: 'Integer', requires: [], ensures: ['result >= 0'], effects: { reads: [], writes: [] } }
+    operation = { parameters: [{ name: 'left', type: 'Integer' }, { name: 'right', type: 'Integer' }],
+      return_type: 'Integer', requires: [], ensures: ['result >= 0'], effects: { reads: [], writes: [] },
+      termination: 'checked', source_binding: comparable_source_binding,
+      law_evidence: { laws: ['reflexivity', 'transitivity'], lean_function: 'rubyvow_compare_Integer',
+        lean_source: "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := x - y\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by simp [rubyvow_compare_Integer]\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by unfold rubyvow_compare_Integer at *; omega\n" } }
+    { name: 'ComparableService', operation: 'compare', operations: { 'compare' => contract },
+      implementations: { 'Integer' => { 'compare' => operation } } }
+  end
+
+  def comparable_source_binding
+    { target: 'Integer#compare', source_digest: 'source-digest', body_digest: 'body-digest', contract_digest: 'contract-digest',
+      source_body: 'left - right', parameter_names: %w[left right] }
+  end
+
+  def generic_cli_source
+    <<~RBV
+      # rubyvow: 2.0
+      verified def self.pick[T: ComparableService](left: T, right: T) -> T
+        pure
+        ensures result == left
+        left
+      end
+      verified def self.compare(left: Integer, right: Integer) -> Integer
+        pure
+        ensures result == left - right
+        left - right
+      end
+    RBV
+  end
+
+  def generic_cli_service_binding(source)
+    parsed = RubyVow::Frontend::Source.new('generic.rbv', source).parse
+    implementation = parsed.methods.find { |method| method[:target] == '.compare' }
+    source_digest = Digest::SHA256.hexdigest(source.b)
+    operation = { 'parameters' => [{ 'name' => 'left', 'type' => 'Integer' }, { 'name' => 'right', 'type' => 'Integer' }],
+      'return_type' => 'Integer', 'requires' => [], 'ensures' => ['result == left - right'],
+      'effects' => { 'reads' => [], 'writes' => [], 'fails' => [] }, 'termination' => 'checked',
+      'source_binding' => RubyVow::Core.generic_method_source_binding(implementation, source_digest),
+      'law_evidence' => { 'laws' => ['reflexivity', 'transitivity'], 'lean_function' => 'rubyvow_compare_Integer',
+        'lean_source' => "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := x - y\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by simp [rubyvow_compare_Integer]\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by unfold rubyvow_compare_Integer at *; omega\n" } }
+    { 'name' => 'ComparableService', 'operation' => 'compare',
+      'operations' => { 'compare' => { 'parameters' => [{ 'name' => 'left', 'type' => 'T' }, { 'name' => 'right', 'type' => 'T' }],
+        'return_type' => 'Integer', 'requires' => [], 'ensures' => ['result == left - right'],
+        'effects' => { 'reads' => [], 'writes' => [], 'fails' => [] } } },
+      'implementations' => { 'Integer' => { 'compare' => operation } } }
+  end
+
+  def with_generic_cli_source(source)
+    Tempfile.create(['rubyvow-generic-', '.rbv']) do |file|
+      path = file.path
+      manifest_path = path.sub(/\.rbv\z/, '.services.json')
+      File.binwrite(path, source)
+      yield path, manifest_path
+    ensure
+      File.delete(manifest_path) if manifest_path && File.file?(manifest_path)
+    end
+  end
+
+  def run_cli_verify(path)
+    oldout = $stdout
+    sink = StringIO.new
+    $stdout = sink
+    code = RubyVow::CLI.run(['verify', path, '--format', 'json'])
+    [code, JSON.parse(sink.string)]
+  ensure
+    $stdout = oldout
   end
 end

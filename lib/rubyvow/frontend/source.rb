@@ -407,7 +407,7 @@ module RubyVow
       def frontend_method_body_lines(lines)
         body_lines = {}
         lines.each_with_index do |line, index|
-          next unless line.match?(/^\s*(?:verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?\s*\(/)
+          next unless line.match?(/^\s*(?:verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?(?:\[[^\]]+\])?\s*\(/)
           close = ((index + 1)...lines.length).find { |cursor| lines[cursor].strip == 'end' }
           next unless close
           ((index + 1)...close).each { |cursor| body_lines[cursor] = true }
@@ -418,7 +418,7 @@ module RubyVow
       def method_header_at(lines, start)
         first = lines[start].to_s
         start_column = first.bytesize - first.lstrip.bytesize
-        prefix = first.match(/^\s*(verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?\s*\(/)
+        prefix = first.match(/^\s*(verified|total)\s+def\s+(?:self\.)?[a-zA-Z_]\w*[!?=]?(?:\[[^\]]+\])?\s*\(/)
         return [nil, nil, nil] unless prefix || first.match?(/^\s*(verified|total)\s+def\b/)
 
         depth = 0
@@ -439,7 +439,7 @@ module RubyVow
               if depth.zero?
                 last = index
                 normalized = parts.join(' ')
-                match = normalized.match(/^\s*(verified|total)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?\[\], ]+)\s*$/)
+                match = normalized.match(/^\s*(?<mode>verified|total)\s+def\s+(?<singleton>self\.)?(?<name>[a-zA-Z_]\w*[!?=]?)(?:\[(?<generic_parameters>[^\]]+)\])?\((?<parameters>.*?)\)\s*->\s*(?<return_type>[\w:?\[\], ]+)\s*$/)
                 return [match, last, nil] if match
 
                 return [nil, nil, err('MALFORMED_METHOD_SIGNATURE', 'Expected a typed method signature with a return type on the closing parameter line', start, start_column)]
@@ -769,6 +769,18 @@ module RubyVow
         end
       end
 
+      def parse_generic_parameters(text, line_index)
+        return { parameters: [], error: nil } if text.nil?
+        parameters = split_type_list(text).map do |item|
+          match = item.strip.match(/\A([A-Z]\w*)(?:\s*:\s*([A-Z]\w*(?:::[A-Z]\w*)*))?\z/)
+          next nil unless match
+          next nil if %w[Integer Bool String Unit].include?(match[1])
+          { name: match[1], constraint: match[2] }
+        end
+        return { parameters: [], error: err('INVALID_GENERIC_PARAMETER', 'Expected method type parameters as T or T: Service', line_index, 0) } if parameters.empty? || parameters.any?(&:nil?)
+        { parameters: parameters, error: nil }
+      end
+
       # Symbol is admitted only as a scalar leaf in ownership graph types.
       # The expression proof backend does not assign Symbol an SMT sort, so
       # this must not widen ordinary verification's known scalar types.
@@ -809,7 +821,15 @@ module RubyVow
       end
 
       def read_method(lines, start, header, klass, header_end: start)
-        mode, singleton, name, params_text, return_type = header.captures
+        mode = header[:mode]
+        singleton = header[:singleton]
+        name = header[:name]
+        params_text = header[:parameters]
+        return_type = header[:return_type]
+        generic_result = parse_generic_parameters(header[:generic_parameters], start)
+        return [nil, start, generic_result[:error]] if generic_result[:error]
+        generic_parameters = generic_result[:parameters]
+        service_constraints = generic_parameters.filter_map { |parameter| parameter[:constraint] }.uniq
         params = parse_contract_parameters(params_text, allow_ownership: true)
         return [nil, start, err('UNSUPPORTED_PARAMETERS', 'Only required typed keyword parameters are supported', start, 0)] unless params.all?
         header_location = { line: start + 1, column: lines[start].bytesize - lines[start].lstrip.bytesize,
@@ -827,6 +847,7 @@ module RubyVow
         return [nil, start, err('INVALID_TYPE_ANNOTATION', 'Return type annotation is malformed', start, 0)] unless parsed_return
         known_types = (@types || {}).merge(@records || {})
         Array(@verified_class_names).each { |name| known_types[name] ||= { kind: 'class' } }
+        generic_parameters.each { |parameter| known_types[parameter[:name]] = { kind: 'typevar', constraint: parameter[:constraint] } }
         unknown_parameter = params.find do |parameter|
           known = if parameter[:ownership]
                     known_ownership_type?(parameter[:type], known_types)
@@ -926,6 +947,7 @@ module RubyVow
                       clauses: clauses, body: complete_body, body_line: body.first&.dig(:line),
                       header_line: start + 1, header_end_line: header_end + 1,
                       header_location: header_location, parameter_locations: parameter_locations,
+                      type_parameters: generic_parameters, service_constraints: service_constraints,
                       unsupported_body: true }, i, nil]
           end
           target = [klass, singleton ? '.' : '#', name].compact.join
@@ -934,6 +956,7 @@ module RubyVow
                      clauses: clauses, body: body.map { |part| part[:text] }.join("\n"), body_line: body.first&.dig(:line),
                      header_line: start + 1, header_end_line: header_end + 1,
                      header_location: header_location, parameter_locations: parameter_locations,
+                     type_parameters: generic_parameters, service_constraints: service_constraints,
                      unsupported_body: true }
           return [method, i, err('UNSUPPORTED_BODY', 'Expected one expression as the method body', start, 0)]
         end
@@ -950,7 +973,8 @@ module RubyVow
           { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
             params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1, header_end_line: header_end + 1,
-            header_location: header_location, parameter_locations: parameter_locations }, i, nil
+            header_location: header_location, parameter_locations: parameter_locations,
+            type_parameters: generic_parameters, service_constraints: service_constraints }, i, nil
         ]
       end
 

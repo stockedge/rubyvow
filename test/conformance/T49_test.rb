@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "tempfile"
 require_relative "../../lib/rubyvow/verification/lean"
+require_relative "../../lib/rubyvow/verification/full_k_proof"
 
 class T49IndependentLeanKernelTest < Minitest::Test
   def setup
@@ -53,6 +55,32 @@ class T49IndependentLeanKernelTest < Minitest::Test
     assert_includes result[:output], 'T49Bridge.positive_full_k_soundness'
     assert_includes result[:output], 'T49Bridge.mismatched_translation_is_rejected'
     assert_equal [], result[:used_axioms] - RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES.keys
+  end
+
+  def test_generated_withdraw_proof_composes_independent_translation_and_full_k_acceptance
+    source_path = File.expand_path("../../examples/verified_withdraw.rbv", __dir__)
+    proof = RubyVow::Verification::FullKProof.prove(source_path)
+
+    assert_equal "PROVED", proof[:status], proof[:errors].inspect
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal "PROVED", method[:status], method[:errors].inspect
+    assert_equal "KERNEL_CHECKED", method[:bridge_status]
+    assert_includes method.fetch(:proof), "def rubyvowBridgeSource : BridgeExpr"
+    assert_includes method.fetch(:proof), "def rubyvowBridgeOutput : BridgeExpr"
+    assert_includes method.fetch(:proof), "theorem rubyvowTranslationValid"
+    assert_includes method.fetch(:proof), "theorem rubyvowFullKTranslationComposition"
+    assert_includes method.fetch(:proof), "fullK_accept_with_translation_sound"
+    refute_includes method.fetch(:used_axioms), "sorryAx"
+
+    changed_source = File.read(source_path).sub("ensures result >= 0", "ensures result >= balance")
+    refute_equal File.read(source_path), changed_source
+    Tempfile.create(["t49-full-k-negative-", ".rbv"]) do |file|
+      file.write(changed_source)
+      file.flush
+      rejected = RubyVow::Verification::FullKProof.prove(file.path)
+      refute_equal "PROVED", rejected[:status]
+      assert_includes rejected.fetch(:methods).fetch(0).fetch(:errors), "LEAN_KERNEL_REJECTED"
+    end
   end
 
   def test_type_invalid_proof_cannot_pass_kernel_recheck
@@ -128,7 +156,8 @@ class T49IndependentLeanKernelTest < Minitest::Test
             Outcome.invalid ∉ observationsRuby functions environment (eraseIR translation.outputIR) ∧
             (policy.requiresTotal = true → terminates functions environment translation.outputIR)) := by
         exact fullK_accept_with_translation_sound translation translation_is_valid functions policy
-          contract ["Bridge.constant"] contract [] true generatedCertificate positive_full_k_acceptance
+          contract ["Bridge.constant"] translation.sourceK contract [] true generatedCertificate
+          positive_full_k_acceptance
 
       def mismatchedTranslation : TranslationCertificate := {
         source := .integer 7, output := .integer 8,

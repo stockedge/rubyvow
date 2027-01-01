@@ -40,6 +40,13 @@ module RubyVow
   module Core
     module_function
 
+    class UniqueJSONObject < Hash
+      def []=(key, value)
+        raise JSON::ParserError, "duplicate JSON object key #{key}" if key?(key)
+        super
+      end
+    end
+
     CHECKER_FILES = %w[
       lib/rubyvow/acceptance.rb lib/rubyvow/adapters/rubylemma.rb lib/rubyvow/build.rb lib/rubyvow/cli.rb
       lib/rubyvow/consumers.rb lib/rubyvow/core.rb lib/rubyvow/dependency_closure.rb
@@ -61,7 +68,7 @@ module RubyVow
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
       lib/rubyvow/verification/loop_checker.rb
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
-      lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
+      lib/rubyvow/verification/generic_service.rb lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb lib/rubyvow/verification/recovery.rb
@@ -164,6 +171,11 @@ module RubyVow
         implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
         source_parts << [File.expand_path(implementation), input.implementation_source] if input.implementation_source
       end
+      generic_manifest_path = path.sub(/\.(?:rbv|rbvs)\z/, '.services.json')
+      generic_manifest_source = if input.methods.any? { |method| Array(method[:type_parameters]).any? }
+                                  File.file?(generic_manifest_path) ? File.binread(generic_manifest_path) : nil
+                                end
+      source_parts << [File.expand_path(generic_manifest_path), generic_manifest_source] if generic_manifest_source
       digest = if source_parts.length == 1
                  Digest::SHA256.hexdigest(source_parts.first.last)
                else
@@ -241,11 +253,18 @@ module RubyVow
         next if state_class_source
         next if loop_source
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
+        next if Array(method[:type_parameters]).any?
         result = Verification::Checker.new(method, digest, path, transaction_model: transaction_model,
                                            transaction_input: transaction_input, source: checker_source, backend: backend).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
+      generic_result = generic_service_checks(input.methods, generic_manifest_source, digest, path,
+                                              source: source, checker_source: checker_source,
+                                              transaction_model: transaction_model,
+                                              transaction_input: transaction_input, backend: backend)
+      obligations.concat(generic_result[:obligations])
+      errors.concat(generic_result[:errors])
       # For RubyVow files, attach source-to-generated-Ruby correspondence
       # evidence for every target in the supported K subset. A target outside
       # K is recorded explicitly and never receives a translation proof.
@@ -385,6 +404,7 @@ module RubyVow
           (input.records.nil? || input.records.empty? ? [] : ['CRuby Data.define ordered immutable record semantics']),
         replay_result: 'not_applicable'
       }
+      report[:status] = 'ERROR' if generic_result[:input_invalid]
       if replay_candidate && File.extname(path) == '.rbv' && !state_result && !loop_result && errors.empty? &&
           status == 'SMT_VALID' && !obligations.empty? && obligations.all? { |item| item[:status] == 'SMT_VALID' && item.dig(:evidence, :lean_valid) == true }
         begin
@@ -406,6 +426,216 @@ module RubyVow
     # RV14 fetch-domain evidence is deliberately kept beside, not inside, the
     # method-contract obligations. A local key-membership proof cannot prove
     # the method's return value, effects, exceptions, or surrounding control flow.
+    def generic_service_checks(methods, manifest_source, source_digest, path, source:, checker_source:,
+                               transaction_model:, transaction_input:, backend:)
+      generic_methods = methods.select { |method| Array(method[:type_parameters]).any? }
+      return { obligations: [], errors: [] } if generic_methods.empty?
+      unless manifest_source
+        return { obligations: generic_methods.map do |method|
+          { id: "#{method[:target]}:generic_instantiation", claim: 'each constrained type variable is checked for every concrete instantiation',
+            status: 'UNKNOWN', scope: 'generic service instantiation', requested_scope: 'generic service instantiation', backend: 'none', assurance: 'unknown',
+            basis: nil, axioms: [], assumptions: [], trusted_components: [], dependency_ids: [],
+            source_digest: source_digest, evidence: nil, counterexample: nil,
+            reason_codes: ['GENERIC_SERVICE_MANIFEST_MISSING'] }
+        end, errors: [] }
+      end
+      begin
+        manifest = JSON.parse(manifest_source, object_class: UniqueJSONObject, allow_duplicate_key: false)
+      rescue JSON::ParserError => error
+        return generic_manifest_input_error(generic_methods, source_digest,
+          'GENERIC_SERVICE_MANIFEST_INVALID', error.message)
+      end
+      unless manifest.is_a?(Hash) && manifest['schema'] == 1 && manifest['bindings'].is_a?(Array)
+        return generic_manifest_input_error(generic_methods, source_digest,
+          'GENERIC_SERVICE_MANIFEST_INVALID', 'generic service manifest must be an object with schema 1 and a bindings array')
+      end
+
+      parsed = manifest['bindings']
+      malformed = parsed.each_with_index.find do |binding, _index|
+        next true unless binding.is_a?(Hash)
+        required_strings = %w[method_target type_parameter type]
+        next true unless required_strings.all? { |key| binding[key].is_a?(String) && !binding[key].empty? }
+        service = binding['service']
+        next true unless service.is_a?(Hash)
+        operation = service['operation']
+        operations = service['operations']
+        implementations = service['implementations']
+        operation_shape = lambda do |row|
+          row.is_a?(Hash) && row['parameters'].is_a?(Array) &&
+            row['parameters'].all? { |parameter| parameter.is_a?(Hash) && parameter['name'].is_a?(String) && parameter['type'].is_a?(String) } &&
+            row['return_type'].is_a?(String) && row['requires'].is_a?(Array) && row['requires'].all? { |clause| clause.is_a?(String) } &&
+            row['ensures'].is_a?(Array) && row['ensures'].all? { |clause| clause.is_a?(String) } && row['effects'].is_a?(Hash) &&
+            %w[reads writes fails].all? { |kind| row['effects'][kind].is_a?(Array) && row['effects'][kind].all? { |effect| effect.is_a?(String) } }
+        end
+        implementation_shape = implementations.is_a?(Hash) && implementations.all? do |type, rows|
+          type.is_a?(String) && rows.is_a?(Hash) && rows.all? do |name, row|
+            name.is_a?(String) && row.is_a?(Hash) && operation_shape.call(row) &&
+              (!row.key?('source_binding') || row['source_binding'].is_a?(Hash)) &&
+              (!row.key?('law_evidence') || (row['law_evidence'].is_a?(Hash) &&
+                (!row['law_evidence'].key?('lean_source') || row['law_evidence']['lean_source'].is_a?(String))))
+          end
+        end
+        !(service['name'].is_a?(String) && !service['name'].empty? &&
+          operation.is_a?(String) && !operation.empty? &&
+          operations.is_a?(Hash) && operations.key?(operation) && operation_shape.call(operations[operation]) &&
+          implementation_shape)
+      end
+      if malformed
+        index = malformed.last
+        error = Core.error('GENERIC_SERVICE_BINDING_INVALID',
+          "generic service binding row #{index + 1} must name a method target, type variable, concrete type, and complete service operation", nil, nil)
+        return generic_manifest_input_error(generic_methods, source_digest, error[:code], error[:message])
+      end
+      duplicates = parsed.group_by { |binding| [binding['method_target'], binding['type_parameter'], binding['type']] }.any? { |_key, rows| rows.length > 1 }
+      if duplicates
+        return generic_manifest_input_error(generic_methods, source_digest,
+          'GENERIC_SERVICE_BINDING_DUPLICATE', 'generic service manifest repeats an instantiation binding')
+      end
+      obligations = []
+      errors = []
+      seen = []
+      parsed.each do |binding|
+        unless binding.is_a?(Hash)
+          errors << Core.error('GENERIC_SERVICE_BINDING_INVALID', 'generic service binding must be an object', nil, nil)
+          next
+        end
+        method = generic_methods.find { |candidate| candidate[:target] == binding['method_target'] }
+        parameter_name = binding['type_parameter']
+        parameter = method && Array(method[:type_parameters]).find { |item| item[:name] == parameter_name }
+        type_name = binding['type']
+        service = deep_symbolize(binding['service'])
+        if !method || !parameter || parameter[:constraint].to_s != service&.dig(:name).to_s || !type_name.is_a?(String)
+          obligations << generic_unknown_obligation(binding['method_target'].to_s, type_name.to_s, source_digest,
+            'GENERIC_SERVICE_BINDING_MISMATCH', 'manifest binding does not match a method type variable and its declared service')
+          next
+        end
+        seen << [method[:target], parameter_name, type_name]
+        implementation_target = service.dig(:implementations, type_name.to_sym, service[:operation].to_sym, :source_binding, :target)
+        concrete_method = methods.find { |candidate| candidate[:target] == implementation_target && %w[verified total].include?(candidate[:mode]) }
+        unless concrete_method
+          obligations << generic_unknown_obligation(method[:target], type_name, source_digest,
+            'GENERIC_SERVICE_IMPLEMENTATION_MISSING', 'service implementation target must name a parsed verified or total method')
+          next
+        end
+        # Bind the implementation to the .rbv source bytes only. The manifest
+        # is separately included in the overall run digest, avoiding a
+        # self-referential digest that would make a manifest impossible to build.
+        implementation_source_digest = Digest::SHA256.hexdigest(source.to_s.b)
+        computed_binding = generic_method_source_binding(concrete_method, implementation_source_digest)
+        operation = service.dig(:implementations, type_name.to_sym, service[:operation].to_sym)
+        unless generic_service_operation_matches_source?(operation, concrete_method, parameter_name, type_name)
+          errors << Core.error('GENERIC_SERVICE_IMPLEMENTATION_CONTRACT_MISMATCH',
+            'service operation contract does not match the parsed concrete method contract', concrete_method[:header_line], 0)
+          obligations << generic_unknown_obligation(method[:target], type_name, source_digest,
+            'GENERIC_SERVICE_IMPLEMENTATION_CONTRACT_MISMATCH', 'service operation contract differs from concrete source contract')
+          next
+        end
+        instance_result = Verification::GenericService.new.check(method: method,
+          instantiation: { type: type_name }, service: service, source_binding: computed_binding)
+        service_obligations = Array(instance_result[:obligations]).map do |item|
+          item.merge(id: "#{method[:target]}[#{type_name}]:#{item[:class] || 'service'}",
+            claim: "#{parameter_name}=#{type_name} satisfies the #{service[:name]} #{item[:class] || 'service'} obligation",
+            scope: 'generic service instantiation', requested_scope: 'generic service instantiation', backend: 'lean', assurance: item[:status] == 'CONDITIONAL' ? 'kernel_checked_instantiated_service' : 'unknown',
+            axioms: Array(instance_result.dig(:evidence, :used_axioms)), assumptions: instance_result[:assumptions] || [],
+            trusted_components: ['RubyVow generic service adapter', 'parsed concrete implementation source', 'Lean kernel'],
+            dependency_ids: [], source_digest: source_digest, artifact_digest: instance_result.dig(:evidence, :artifact_digest),
+            evidence: instance_result[:evidence], counterexample: nil)
+        end
+        if instance_result[:status] == 'CONDITIONAL'
+          specialized = specialize_generic_method(method, parameter_name, type_name)
+          method_result = Verification::Checker.new(specialized, source_digest, path,
+            transaction_model: transaction_model, transaction_input: transaction_input,
+            source: checker_source, backend: backend).run
+          method_result[:obligations].each do |item|
+            item[:id] = "#{item[:id]}[generic:#{type_name}]"
+            item[:claim] = "#{parameter_name}=#{type_name}: #{item[:claim]}"
+            item[:source_digest] = source_digest
+          end
+          service_obligations.concat(method_result[:obligations])
+          errors.concat(method_result[:errors])
+        end
+        obligations.concat(service_obligations)
+        errors.concat(Array(instance_result[:errors]).map { |item| Core.error(item[:code], item[:message], nil, nil) })
+      end
+      generic_methods.each do |method|
+        Array(method[:type_parameters]).each do |parameter|
+          next if seen.any? { |target, name, _type| target == method[:target] && name == parameter[:name] }
+          obligations << generic_unknown_obligation(method[:target], parameter[:name], source_digest,
+            'GENERIC_SERVICE_INSTANTIATION_MISSING', 'type variable has no concrete service instantiation in the manifest')
+        end
+      end
+      { obligations: obligations, errors: errors }
+    rescue StandardError => error
+      { obligations: [], errors: [Core.error('GENERIC_SERVICE_CHECK_ERROR', "#{error.class}: #{error.message}", nil, nil)] }
+    end
+
+    def generic_manifest_input_error(generic_methods, source_digest, code, message)
+      obligations = Array(generic_methods).flat_map do |method|
+        Array(method[:type_parameters]).map do |parameter|
+          generic_unknown_obligation(method[:target], parameter[:name], source_digest,
+            code, 'generic service manifest is malformed')
+        end
+      end
+      { obligations: obligations, errors: [Core.error(code, message, nil, nil)], input_invalid: true }
+    end
+
+    def generic_method_source_binding(method, source_digest)
+      contract = { target: method[:target], params: method[:params], return_type: method[:return_type], clauses: method[:clauses] }
+      { target: method[:target], source_digest: source_digest,
+        body_digest: Digest::SHA256.hexdigest(method[:body].to_s.b),
+        contract_digest: Digest::SHA256.hexdigest(JSON.generate(contract)),
+        source_body: method[:body].to_s, parameter_names: method[:params].map { |parameter| parameter[:name] } }
+    end
+
+    def generic_service_operation_matches_source?(operation, method, variable, concrete_type)
+      return false unless operation.is_a?(Hash)
+      expected_parameters = method[:params].map { |parameter| { name: parameter[:name], type: parameter[:type] } }
+      declared_parameters = Array(operation[:parameters]).map do |parameter|
+        { name: parameter[:name], type: parameter[:type].to_s.gsub(/\b#{Regexp.escape(variable)}\b/, concrete_type) }
+      end
+      return false unless declared_parameters == expected_parameters
+      return false unless operation[:return_type].to_s.gsub(/\b#{Regexp.escape(variable)}\b/, concrete_type) == method[:return_type]
+      requires = Array(method[:clauses]).select { |clause| clause[:kind] == 'requires' }.map { |clause| clause[:text] }
+      ensures = Array(method[:clauses]).select { |clause| clause[:kind] == 'ensures' }.map { |clause| clause[:text] }
+      return false unless Array(operation[:requires]) == requires && Array(operation[:ensures]) == ensures
+      effects = { 'reads' => [], 'writes' => [], 'fails' => [] }
+      Array(method[:clauses]).each do |clause|
+        next unless effects.key?(clause[:kind])
+        effects[clause[:kind]] = clause[:text] == 'none' ? [] : clause[:text].to_s.split(',').map(&:strip).sort
+      end
+      declared_effects = operation[:effects].to_h { |key, value| [key.to_s, Array(value).map(&:to_s).sort] }
+      effects == declared_effects.sort.to_h
+    end
+
+    def deep_symbolize(value)
+      case value
+      when Hash then value.to_h { |key, item| [key.to_sym, deep_symbolize(item)] }
+      when Array then value.map { |item| deep_symbolize(item) }
+      else value
+      end
+    end
+
+    def specialize_generic_method(method, variable, concrete)
+      specialized = Marshal.load(Marshal.dump(method))
+      specialized[:target] = "#{method[:target]}[#{concrete}]"
+      specialized[:params].each { |parameter| parameter[:type] = parameter[:type].gsub(/\b#{Regexp.escape(variable)}\b/, concrete) }
+      specialized[:return_type] = specialized[:return_type].gsub(/\b#{Regexp.escape(variable)}\b/, concrete)
+      specialized[:clauses].each do |clause|
+        clause[:text] = clause[:text].gsub(/\b#{Regexp.escape(variable)}\b/, concrete) if clause[:text].is_a?(String)
+      end
+      specialized[:type_parameters] = []
+      specialized[:service_constraints] = []
+      specialized
+    end
+
+    def generic_unknown_obligation(target, instantiation, source_digest, code, message)
+      { id: "#{target}[#{instantiation}]:generic_service", claim: message, status: 'UNKNOWN',
+        scope: 'generic service instantiation', requested_scope: 'generic service instantiation', backend: 'none', assurance: 'unknown', basis: nil,
+        axioms: [], assumptions: [], trusted_components: [], dependency_ids: [], source_digest: source_digest,
+        evidence: nil, counterexample: nil, reason_codes: [code] }
+    end
+
+    # RV14 fetch-domain evidence is deliberately kept beside, not inside, the
     def source_fetch_domain_checks(methods, source, path, source_digest, backend: nil)
       return [] unless File.extname(path) == '.rbv'
       dialect = Frontend::Source.version_marker(source)&.dig(:version)

@@ -168,6 +168,7 @@ module RubyVow
         lean = Lean.new.check(source, timeout_seconds: timeout_seconds)
         return { status: 'KERNEL_CHECKED', valid: true, promotion_eligible: false,
           candidate_only: true, row_count: normalized.length,
+          source_bridge_expression: lean_expr(source_view), output_bridge_expression: lean_expr(output_view),
           source_ruby_digest: source_ruby && Digest::SHA256.hexdigest(source_ruby.to_s),
           emitted_ruby_digest: generated_ruby && Digest::SHA256.hexdigest(generated_ruby.to_s),
           bridge_model: 'Prism-supported normalized terms; source/output AST parsing is independently replayed in Ruby',

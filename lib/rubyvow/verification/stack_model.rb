@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require_relative 'generic_service'
 
 module RubyVow
   module Verification

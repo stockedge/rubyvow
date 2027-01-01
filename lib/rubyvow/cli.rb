@@ -429,7 +429,12 @@ module RubyVow
           # because it cannot satisfy the schema-3 gate.
           codes = Array(coverage["errors"])
           internal_failure = codes.include?("INDEPENDENT_CHECK_FAILED")
-          return emit(result, internal_failure ? 4 : 3, opts[:format])
+          malformed_identity = codes.any? { |code| code.to_s.match?(/\ASCHEMA3_.*(?:MISSING|INVALID)\z/) }
+          integrity_failure = codes.any? do |code|
+            code.to_s.match?(/\A(?:PROOF_(?:KERNEL_REPLAY_FAILED|ADMISSIBILITY_WITNESS_INVALID|REFERENCE_MISMATCH|ARTIFACT_TAMPERED|MODEL_MISMATCH)|COUNTEREXAMPLE_REPLAY_FAILED|CLAIM_MISMATCH|OBLIGATION_(?:DUPLICATE|SOURCE|SCOPE|DEPENDENCY|BASIS|AXIOMS)|SCHEMA3_(?:PROOF_REFS_MISMATCH|EXPECTED_KEYS_MISMATCH|CHECKED_KEYS_MISMATCH|OBLIGATION_IDS_INVALID|GOAL_DIGEST_MISMATCH|COMPLETENESS_INVALID))/)
+          end
+          integrity_failure = false if malformed_identity && !codes.any? { |code| code.to_s.start_with?("PROOF_KERNEL_REPLAY_FAILED", "COUNTEREXAMPLE_REPLAY_FAILED", "PROOF_ARTIFACT_TAMPERED") }
+          return emit(result, internal_failure || integrity_failure ? 4 : 3, opts[:format])
         end
         if opts[:backend] == "lean" && result["status"] == "PROVED" &&
             Array(result["obligations"]).all? { |obligation| obligation["status"] == "PROVED" }
