@@ -23,14 +23,28 @@ module RubyVow
         normalized = pairs.map { |name, value| [name.to_s, value] }
         raise LinearResourceError, 'source binding names collide after string normalization' if normalized.map(&:first).uniq.length != normalized.length
         @bindings = normalized.to_h
+        analysis.fetch('parameters').each do |name|
+          raise LinearResourceError, "source parameter binding #{name} is missing" unless @bindings.key?(name)
+        end
         @resources = {}
         owned_values = {}.compare_by_identity
+        linear_names = analysis.fetch('linear_locals')
         analysis.fetch('linear_locals').each do |name|
           raise LinearResourceError, "linear source binding #{name} is missing" unless @bindings.key?(name)
           value = @bindings.fetch(name)
-          raise LinearResourceError, 'one mutable object cannot back multiple linear locals' if !value.frozen? && owned_values.key?(value)
+          raise LinearResourceError, 'one object cannot back multiple linear locals' if owned_values.key?(value)
           owned_values[value] = name
           @resources[name] = { value: value, live: true, deferred: nil }
+        end
+        normalized.each do |name, value|
+          next if linear_names.include?(name)
+          owned_name = owned_values.keys.find { |owned| owned.equal?(value) }
+          if owned_name
+            raise LinearResourceError, "non-linear binding #{name} aliases linear resource #{owned_values.fetch(owned_name)}"
+          end
+          if contains_owned_reference?(value, owned_values, {}.compare_by_identity)
+            raise LinearResourceError, "non-linear binding #{name} contains a linear resource alias"
+          end
         end
         @deferred = []
         @primary_error = nil
@@ -38,6 +52,7 @@ module RubyVow
         begin
           analysis.fetch('runtime_program').each do |instruction|
             result = execute_instruction(instruction)
+            break if %w[return return_owned].include?(instruction.fetch('op'))
           end
         rescue Exception => error
           @primary_error = error
@@ -97,6 +112,10 @@ module RubyVow
         receiver = @bindings.fetch(call.fetch(:receiver)) do
           raise LinearResourceError, "unbound resource operation receiver #{call[:receiver]}"
         end
+        method = call.fetch(:method)
+        raise LinearResourceError, "allowed resource operation #{call[:receiver]}.#{method} is unavailable" unless receiver.respond_to?(method)
+        pending_moves = []
+        borrowed_records = []
         args = call.fetch(:args).map do |argument|
           case argument.fetch(:kind)
           when 'literal' then argument.fetch(:value)
@@ -107,21 +126,75 @@ module RubyVow
           when 'borrow'
             record = resource(argument.fetch(:name))
             raise LinearResourceError, "resource #{argument[:name]} was consumed" unless record[:live]
+            borrowed_records << record
             record[:value]
           when 'move'
             name = argument.fetch(:name)
             record = resource(name)
             raise LinearResourceError, "resource #{name} was consumed" unless record[:live]
             raise LinearResourceError, "resource #{name} is reserved by defer" if record[:deferred] && !cleanup
-            record[:live] = false
-            record[:deferred] = nil
+            pending_moves << record
             record[:value]
           else
             raise LinearSourceUnsupported, "unsupported argument kind #{argument[:kind].inspect}"
           end
         end
-        receiver.public_send(call.fetch(:method), *args)
+        pending_moves.each do |record|
+          record[:live] = false
+          record[:deferred] = nil
+        end
+        begin
+          result = receiver.public_send(method, *args)
+        rescue Exception => call_error
+          if borrowed_alias_visible?(borrowed_records, receiver, call_error)
+            record_borrow_alias_error(call_error, call[:receiver], method)
+          end
+          raise
+        end
+        if borrowed_alias_visible?(borrowed_records, receiver, result)
+          raise LinearResourceError, "allowed resource operation #{call[:receiver]}.#{method} retained a borrowed linear resource"
+        end
+        result
       end
+
+      def borrowed_alias_visible?(records, receiver, result = nil)
+        return false if records.empty?
+        borrowed_values = {}.compare_by_identity
+        records.each { |record| borrowed_values[record[:value]] = true }
+        return true if contains_owned_reference?(receiver, borrowed_values, {}.compare_by_identity)
+        return true if contains_owned_reference?(result, borrowed_values, {}.compare_by_identity)
+        @bindings.any? do |_name, value|
+          !borrowed_values.key?(value) &&
+            contains_owned_reference?(value, borrowed_values, {}.compare_by_identity)
+        end
+      end
+
+      def record_borrow_alias_error(primary, receiver, method)
+        failure = { 'name' => "#{receiver}.#{method} borrow", 'class' => LinearResourceError.name,
+          'message' => "allowed resource operation #{receiver}.#{method} retained a borrowed linear resource",
+          'exception' => LinearResourceError.new("allowed resource operation #{receiver}.#{method} retained a borrowed linear resource") }
+        ResourceScope.new([]).send(:record_release_errors, primary, [failure])
+      end
+
+      def contains_owned_reference?(value, owned_values, seen)
+        return true if owned_values.keys.any? { |owned| owned.equal?(value) }
+        return false if value.nil? || value.is_a?(Numeric) || value.is_a?(Symbol) || value.equal?(true) || value.equal?(false)
+        return false if seen.key?(value)
+        seen[value] = true
+        children = case value
+                   when Array then value
+                   when Hash then value.to_a.flatten
+                   when Struct then value.each_pair.map { |_name, item| item }
+                   else []
+                   end
+        instance_variables = Object.instance_method(:instance_variables).bind(value).call
+        instance_variable_get = Object.instance_method(:instance_variable_get)
+        children.concat(instance_variables.map { |name| instance_variable_get.bind(value).call(name) })
+        children.any? { |child| contains_owned_reference?(child, owned_values, seen) }
+      rescue TypeError
+        true
+      end
+      private :contains_owned_reference?
 
       def resolve_value(template)
         case template.fetch(:kind)

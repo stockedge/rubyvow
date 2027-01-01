@@ -136,12 +136,181 @@ class T42LinearCleanupTest < Minitest::Test
       Runtime::LinearScope.new.execute_source(source, bindings: { left: shared, right: shared },
         target: "write", allowed_operations: ["Handles.close"])
     end
-    assert_match(/one mutable object/, error.message)
+    assert_match(/one object cannot back multiple linear locals/, error.message)
     collision = assert_raises(Runtime::LinearResourceError) do
       Runtime::LinearScope.new.execute_source(source, bindings: { left: shared, "left" => Object.new, right: Object.new },
         target: "write", allowed_operations: ["Handles.close"])
     end
     assert_match(/collide after string normalization/, collision.message)
+
+    frozen = Object.new.freeze
+    frozen_alias = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(source, bindings: { left: frozen, right: frozen },
+        target: "write", allowed_operations: ["Handles.close"])
+    end
+    assert_match(/one object cannot back multiple linear locals/, frozen_alias.message)
+
+    single = "# rubyvow: 2.0\nverified def close(handle: linear Handle) -> Bool\n  defer Handles.close(move(handle))\n  true\nend\n"
+    alias_error = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(single, bindings: { handle: shared, alias: shared, Handles: Object.new },
+        target: "close", allowed_operations: ["Handles.close"])
+    end
+    assert_match(/non-linear binding alias aliases linear resource handle/, alias_error.message)
+
+    nested_error = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(single, bindings: { handle: shared, aliases: [shared], Handles: Object.new },
+        target: "close", allowed_operations: ["Handles.close"])
+    end
+    assert_match(/contains a linear resource alias/, nested_error.message)
+  end
+
+  def test_allowlisted_call_cannot_leave_a_borrowed_resource_in_receiver_state
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def write(handle: linear Handle, payload: String) -> Bool
+        defer Handles.close(move(handle))
+        Handles.write(borrow(handle), payload)
+        true
+      end
+    RBV
+    handles = Object.new
+    handles.define_singleton_method(:write) { |resource, _payload| @saved = resource; true }
+    handles.define_singleton_method(:close) { |_resource| true }
+    resource = Object.new
+    error = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: resource, payload: "data", Handles: handles },
+        target: "write", allowed_operations: %w[Handles.write Handles.close])
+    end
+    assert_match(/retained a borrowed linear resource/, error.message)
+    assert_same resource, handles.instance_variable_get(:@saved)
+
+    returning = Object.new
+    returning.define_singleton_method(:write) { |borrowed, _payload| borrowed }
+    returning.define_singleton_method(:close) { |_resource| true }
+    returned_resource = Object.new
+    return_error = assert_raises(Runtime::LinearResourceError) do
+      Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: returned_resource, payload: "data", Handles: returning },
+        target: "write", allowed_operations: %w[Handles.write Handles.close])
+    end
+    assert_match(/retained a borrowed linear resource/, return_error.message)
+
+    raising = Object.new
+    raising.define_singleton_method(:write) do |borrowed, _payload|
+      failure = RuntimeError.new("original write failure")
+      failure.instance_variable_set(:@borrowed, borrowed)
+      raise failure
+    end
+    raising.define_singleton_method(:close) { |_resource| true }
+    raised_resource = Object.new
+    raised = assert_raises(RuntimeError) do
+      Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: raised_resource, payload: "data", Handles: raising },
+        target: "write", allowed_operations: %w[Handles.write Handles.close])
+    end
+    assert_equal "original write failure", raised.message
+    failures = Runtime::ResourceScope.new([]).release_errors_for(raised)
+    assert_equal 1, failures.length
+    assert_match(/retained a borrowed linear resource/, failures.first.fetch("message"))
+    assert_same raised_resource, raised.instance_variable_get(:@borrowed)
+  end
+
+  def test_allowlisted_calls_have_implicit_exception_paths_before_later_errdefer
+    unsafe_order = <<~RBV
+      # rubyvow: 2.0
+      verified def write(handle: linear Handle, payload: String) -> Bool
+        Handles.write(borrow(handle), payload)
+        errdefer Handles.close(move(handle))
+        raise "later failure"
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(unsafe_order,
+      allowed_operations: %w[Handles.write Handles.close])
+    assert_equal "REFUTED", report.fetch("status"), report.inspect
+    assert_includes report.fetch("errors").map { |item| item.fetch("code") }, "RESOURCE_LEAK"
+
+    safe_order = <<~RBV
+      # rubyvow: 2.0
+      verified def write(handle: linear Handle, payload: String) -> Bool
+        defer Handles.close(move(handle))
+        Handles.write(borrow(handle), payload)
+        true
+      end
+    RBV
+    safe = RubyVow::Analysis::LinearResources.analyze_source(safe_order,
+      allowed_operations: %w[Handles.write Handles.close])
+    assert_equal "TESTED", safe.fetch("status"), safe.inspect
+    assert_equal %w[exception normal], safe.fetch("resource_cleanup_order").map { |path| path.first.fetch("outcome") }
+
+    calls = []
+    handles = Object.new
+    handles.define_singleton_method(:write) { |_received, _payload| calls << :write; raise "write failed" }
+    handles.define_singleton_method(:close) { |received| calls << [:close, received] }
+    handle = Object.new
+    error = assert_raises(RuntimeError) do
+      Runtime::LinearScope.new.execute_source(safe_order,
+        bindings: { handle: handle, payload: "data", Handles: handles }, target: "write",
+        allowed_operations: %w[Handles.write Handles.close])
+    end
+    assert_equal "write failed", error.message
+    assert_equal [:write, [:close, handle]], calls
+  end
+
+  def test_linear_source_assignment_alias_is_rejected_and_return_stops_later_instructions
+    alias_source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        alias_value = handle
+        defer Handles.close(move(handle))
+        true
+      end
+    RBV
+    alias_report = RubyVow::Analysis::LinearResources.analyze_source(alias_source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", alias_report.fetch("status")
+    assert_equal "LINEAR_SOURCE_ALIAS", alias_report.fetch("errors").first.fetch("code")
+
+    return_source = <<~RBV
+      # rubyvow: 2.0
+      verified def transfer(handle: linear Handle) -> Handle
+        return move(handle)
+        Handles.close(move(handle))
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(return_source, target: "transfer")
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    assert_equal ["return_owned"], report.fetch("runtime_program").map { |instruction| instruction.fetch("op") }
+    handle = Object.new
+    assert_same handle, Runtime::LinearScope.new.execute_source(return_source, bindings: { handle: handle },
+      target: "transfer")
+  end
+
+  def test_deferred_linear_values_cannot_be_moved_or_returned_again
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        defer Handles.close(move(handle))
+        Handles.close(move(handle))
+        true
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source, allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", report.fetch("status")
+    assert_equal "LINEAR_SOURCE_MOVE_AFTER_DEFER", report.fetch("errors").first.fetch("code")
+
+    unmodeled_call = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        hidden_cleanup
+        defer Handles.close(move(handle))
+        true
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(unmodeled_call,
+      allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", report.fetch("status")
+    assert_equal "LINEAR_SOURCE_CALL", report.fetch("errors").first.fetch("code")
   end
 
   def test_source_errdefer_runs_only_for_explicit_exception_exit

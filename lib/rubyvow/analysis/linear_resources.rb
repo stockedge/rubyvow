@@ -14,9 +14,10 @@ module RubyVow
     module LinearResources
       module_function
 
-      def lower(body, linear_locals: [], allowed_operations: [])
+      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [])
         source = body.to_s
-        parsed = Prism.parse("def __rubyvow_linear_probe;\n#{source}\nend\n")
+        source_locals = Array(local_names || linear_locals).map(&:to_s)
+        parsed = Prism.parse("def __rubyvow_linear_probe(#{source_locals.join(', ')});\n#{source}\nend\n")
         return failure('LINEAR_SOURCE_PARSE', parsed.errors.first.message) unless parsed.success?
         top_level = parsed.value.statements&.body
         return failure('LINEAR_SOURCE_SHAPE', 'lowered source must contain exactly one synthetic method definition') unless
@@ -28,8 +29,11 @@ module RubyVow
         return failure('LINEAR_SOURCE_EMPTY', 'resource source body is empty') if nodes.empty?
         events = Array(linear_locals).map { |name| { 'op' => 'acquire', 'name' => name.to_s } }
         instructions = []
+        exception_paths = []
         outcome = 'normal'
         linear = Array(linear_locals).map(&:to_s).to_set
+        locals = source_locals.to_set
+        deferred = Set.new
         nodes.each do |node|
           if node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::CaseNode) ||
               node.is_a?(Prism::BeginNode) || node.is_a?(Prism::WhileNode) || node.is_a?(Prism::UntilNode) ||
@@ -41,6 +45,7 @@ module RubyVow
             value = node.arguments&.arguments&.first
             if value.is_a?(Prism::CallNode) && value.name == :move && local_argument(value)
               name = local_argument(value)
+              return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', "deferred linear resource #{name} cannot be returned by move") if deferred.include?(name)
               events << { 'op' => 'return_owned', 'name' => name }
               instructions << { 'op' => 'return_owned', 'name' => name }
             elsif value.is_a?(Prism::LocalVariableReadNode) && linear.include?(value.name.to_s)
@@ -51,12 +56,13 @@ module RubyVow
               return failure('LINEAR_SOURCE_RETURN', 'return may only return a non-linear value or move an owned linear value')
             end
             outcome = 'return'
-            next
+            break
           end
           if node.is_a?(Prism::LocalVariableWriteNode)
             if linear.include?(node.name.to_s) && node.value.is_a?(Prism::CallNode) && node.value.name == :move
               source_name = local_argument(node.value)
               return failure('LINEAR_SOURCE_MOVE', 'move assignment needs a linear local source') unless source_name && linear.include?(source_name)
+              return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', "deferred linear resource #{source_name} cannot be moved") if deferred.include?(source_name)
               events << { 'op' => 'move', 'name' => source_name, 'target' => node.name.to_s }
               instructions << { 'op' => 'move', 'name' => source_name, 'target' => node.name.to_s }
               linear << node.name.to_s
@@ -66,7 +72,12 @@ module RubyVow
             else
               template = value_template(node.value, linear)
               return failure('LINEAR_SOURCE_EXPRESSION', 'unsupported assignment expression') unless template
+              return failure('LINEAR_SOURCE_ALIAS', 'linear resource aliases require an explicit move') if
+                template[:kind] == 'local' && linear.include?(template[:name])
+              return failure('LINEAR_SOURCE_LOCAL', "assignment reads undeclared local #{template[:name]}") if
+                template[:kind] == 'local' && !locals.include?(template[:name])
               instructions << { 'op' => 'assign', 'name' => node.name.to_s, 'value' => template }
+              locals << node.name.to_s
             end
             next
           end
@@ -76,7 +87,11 @@ module RubyVow
             lowered_call = operation_template(inner, linear, allowed_operations)
             return failure('LINEAR_SOURCE_DEFER', 'defer target must consume exactly one moved linear local') unless
               lowered_call && lowered_call[:args].count { |arg| arg[:kind] == 'move' } == 1
+            return failure('LINEAR_SOURCE_LOCAL', 'deferred operation reads an undeclared local') if
+              lowered_call[:args].any? { |arg| arg[:kind] == 'local' && !locals.include?(arg[:name]) }
             name = lowered_call[:args].find { |arg| arg[:kind] == 'move' }.fetch(:name)
+            return failure('LINEAR_SOURCE_DEFER', "#{name} already has a deferred action") if deferred.include?(name)
+            deferred << name
             events << { 'op' => node.name.to_s, 'name' => name }
             instructions << { 'op' => node.name.to_s, 'name' => name, 'call' => lowered_call }
             next
@@ -87,19 +102,27 @@ module RubyVow
             return failure('LINEAR_SOURCE_RAISE', 'dynamic exception expression is unsupported') unless arg
             instructions << { 'op' => 'raise', 'value' => arg }
             outcome = 'exception'
-            next
+            break
           end
           if node.is_a?(Prism::CallNode)
             call = operation_template(node, linear, allowed_operations)
             return failure('LINEAR_SOURCE_CALL', 'resource calls need a static constant receiver and supported arguments') unless call
+            return failure('LINEAR_SOURCE_LOCAL', 'resource operation reads an undeclared local') if
+              call[:args].any? { |arg| arg[:kind] == 'local' && !locals.include?(arg[:name]) }
             moved = call[:args].select { |arg| arg[:kind] == 'move' }
             borrowed = call[:args].select { |arg| arg[:kind] == 'borrow' }
             return failure('LINEAR_SOURCE_MOVE_ARITY', 'one operation may move at most one linear resource') if moved.length > 1
+            return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', 'deferred linear resource can only be borrowed before scope exit') if
+              moved.any? { |arg| deferred.include?(arg[:name]) }
             moved.each { |arg| events << { 'op' => 'release', 'name' => arg.fetch(:name) } }
             borrowed.each { |arg| events << { 'op' => 'borrow', 'name' => arg.fetch(:name) } }
             call[:args].select { |arg| arg[:kind] == 'local' && linear.include?(arg[:name]) }.each do |arg|
               events << { 'op' => 'escape', 'name' => arg.fetch(:name) }
             end
+            # Every external operation may raise unless a separate effect
+            # contract proves otherwise. Capture its exception exit before
+            # later source statements can register cleanup.
+            exception_paths << { 'outcome' => 'exception', 'events' => events.dup + [{ 'op' => 'scope_exit' }] }
             instructions << { 'op' => 'call', 'call' => call }
             next
           end
@@ -107,7 +130,10 @@ module RubyVow
             events << { 'op' => 'escape', 'name' => node.name.to_s }
             instructions << { 'op' => 'return', 'name' => node.name.to_s }
             outcome = 'return'
-            next
+            break
+          end
+          if node.is_a?(Prism::LocalVariableReadNode) && !locals.include?(node.name.to_s)
+            return failure('LINEAR_SOURCE_LOCAL', "read of undeclared local #{node.name}")
           end
           template = value_template(node, linear)
           return failure('LINEAR_SOURCE_NODE', "unsupported linear source node #{node.class}") unless template
@@ -115,6 +141,7 @@ module RubyVow
         end
         events << { 'op' => 'scope_exit' }
         { status: 'TESTED', path: { 'outcome' => outcome, 'events' => events },
+          paths: exception_paths + [{ 'outcome' => outcome, 'events' => events }],
           instructions: instructions, linear_locals: Array(linear_locals).map(&:to_s) }
       rescue StandardError => error
         failure('LINEAR_SOURCE_LOWERING', "#{error.class}: #{error.message}")
@@ -123,8 +150,6 @@ module RubyVow
       def value_template(node, linear)
         case node
         when Prism::LocalVariableReadNode then { kind: 'local', name: node.name.to_s }
-        when Prism::CallNode
-          node.receiver.nil? && node.arguments.nil? ? { kind: 'local', name: node.name.to_s } : nil
         when Prism::IntegerNode then { kind: 'literal', value: node.value }
         when Prism::StringNode then { kind: 'literal', value: node.unescaped }
         when Prism::TrueNode then { kind: 'literal', value: true }
@@ -186,24 +211,52 @@ module RubyVow
         return [nil, nil] unless finish
         return [nil, nil] unless lines[0...start].all? { |line| line.strip.empty? || line.lstrip.start_with?('#') }
         return [nil, nil] unless lines[(finish + 1)..].to_a.all? { |line| line.strip.empty? || line.lstrip.start_with?('#') }
-        linear = header[2].scan(/(?:\A|,)\s*([a-z_]\w*)\s*:\s*linear\s+[A-Z]\w*/).flatten
+        params = split_parameters(header[2])
+        return [nil, nil] unless params
+        parsed_params = params.map { |text| text.match(/\A\s*([a-z_]\w*)\s*:\s*(.+?)\s*\z/) }
+        return [nil, nil] unless parsed_params.all?
+        names = parsed_params.map { |match| match[1] }
+        return [nil, nil] unless names.uniq.length == names.length
+        linear = parsed_params.filter_map do |match|
+          match[1] if match[2].match?(/\Alinear\s+[A-Z]\w*\z/)
+        end
         body = lines[(start + 1)...finish].reject do |line|
           line.strip.empty? || line.lstrip.start_with?('#') || line.match?(/\A\s*(?:requires|ensures|fails|ensures_on|pure|modifies)\b/)
         end.join
-        [{ name: header[1], params: linear.map { |name| { name: name, linear: true } } }, body]
+        [{ name: header[1], params: linear.map { |name| { name: name, linear: true } }, local_names: names }, body]
       end
       private_class_method :one_method
+
+      def split_parameters(text)
+        parts = []
+        start = 0
+        depth = 0
+        text.to_s.each_char.with_index do |char, index|
+          depth += 1 if char == '['
+          depth -= 1 if char == ']'
+          return nil if depth.negative?
+          if char == ',' && depth.zero?
+            parts << text[start...index].strip
+            start = index + 1
+          end
+        end
+        return nil unless depth.zero?
+        remainder = text[start..].to_s.strip
+        parts << remainder unless remainder.empty?
+        parts.empty? && text.to_s.strip.empty? ? [] : parts
+      end
+      private_class_method :split_parameters
 
       def analyze_source(source, target: nil, allowed_operations: [])
         header, body = one_method(source.to_s)
         return unknown('LINEAR_SOURCE_METHOD', 'expected exactly one supported verified method') unless header
         return unknown('LINEAR_SOURCE_TARGET', 'requested resource method does not match source') if target && target.to_s != header[:name]
-        lowered = lower(body, linear_locals: header[:params].map { |param| param[:name] },
+        lowered = lower(body, linear_locals: header[:params].map { |param| param[:name] }, local_names: header[:local_names],
                         allowed_operations: allowed_operations)
         return unknown(lowered[:code], lowered[:message], source: source) unless lowered[:status] == 'TESTED'
-        Services.analyze('resource_paths' => [lowered[:path]]).merge(
+        Services.analyze('resource_paths' => lowered.fetch(:paths)).merge(
           'source_derived' => true, 'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
-          'target' => header[:name], 'runtime_program' => lowered[:instructions],
+          'target' => header[:name], 'runtime_program' => lowered[:instructions], 'parameters' => header[:local_names],
           'linear_locals' => lowered[:linear_locals]
         )
       rescue StandardError => error
