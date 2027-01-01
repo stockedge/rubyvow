@@ -259,8 +259,40 @@ module RubyVow
             clauses = statements.select { |statement| statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name) }
             body = statements.reverse.find { |statement| !clauses.include?(statement) }
             bodies[target] = body ? slice(source, body.location) : nil
+            executable_statements = statements.reject do |statement|
+              statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name)
+            end
             proof_models[target] = { "parameters" => parameters, "requires" => requires, "ensures" => ensures,
-              "body" => body, "return_type" => meta["return_type"] }
+              "body" => body, "body_statement_count" => executable_statements.length,
+              "pure" => clauses.any? { |clause| clause.name == :pure }, "return_type" => meta["return_type"] }
+            if meta["generic"] && generic_parameters.fetch(target).all? { |parameter| parameter["constraint"].nil? }
+              type_parameters = generic_parameters.fetch(target)
+              projected_name = if body.is_a?(Prism::LocalVariableReadNode)
+                                 body.name.to_s
+                               elsif body&.type == :call_node && body.receiver.nil? && body.arguments.nil? && body.opening_loc.nil? && body.block.nil?
+                                 body.name.to_s
+                               end
+              pure = clauses.any? { |clause| clause.name == :pure }
+              supported_projection = type_parameters.length == 1 && type_parameters.first["constraint"].nil? &&
+                executable_statements.length == 1 &&
+                parameters.any? && parameters.all? { |parameter| parameter["type"] == type_parameters.first["name"] } &&
+                meta["return_type"] == type_parameters.first["name"] && pure && projected_name &&
+                requires.all? { |expression| expression.type == :true_node } && !ensures.empty? &&
+                ensures.all? { |expression| prism_projection_postcondition?(expression, projected_name) }
+              if supported_projection
+                ensures.each_with_index do |_expression, index|
+                  found << { "target" => target, "id" => "#{target}:ensures:#{index + 1}[parametric]",
+                    "claim" => "for all #{type_parameters.first['name']}, result == #{projected_name}",
+                    "scope" => "generic parametric", "requested_scope" => "generic parametric", "dependency_ids" => [] }
+                end
+              else
+                type_label = type_parameters.first&.fetch("name", nil)
+                suffix = type_label ? "[#{type_label}]" : ""
+                found << { "target" => target, "id" => "#{target}#{suffix}:generic_parametric",
+                  "claim" => "generic projection is valid for every type and input", "scope" => "generic parametric",
+                  "requested_scope" => "generic parametric", "dependency_ids" => [] }
+              end
+            end
             return
           end
         end
@@ -270,6 +302,17 @@ module RubyVow
       { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts,
         bodies: bodies, proof_models: proof_models, generic_targets: targets.uniq, generic_parameters: generic_parameters,
         coverage_inventory: expected_coverage_inventory(source) }
+    end
+
+    def prism_projection_postcondition?(node, projected_name)
+      return false unless node.is_a?(Prism::CallNode) && node.name == :== && node.receiver && node.arguments&.arguments&.length == 1 && node.block.nil?
+      left = node.receiver
+      right = node.arguments.arguments.first
+      result_left = left.is_a?(Prism::CallNode) && left.receiver.nil? && left.arguments.nil? && left.name == :result
+      result_right = right.is_a?(Prism::CallNode) && right.receiver.nil? && right.arguments.nil? && right.name == :result
+      projection_left = left.is_a?(Prism::CallNode) && left.receiver.nil? && left.arguments.nil? && left.name.to_s == projected_name
+      projection_right = right.is_a?(Prism::CallNode) && right.receiver.nil? && right.arguments.nil? && right.name.to_s == projected_name
+      (result_left && projection_right) || (result_right && projection_left)
     end
 
     # Re-derive the release coverage ledger with a separate Prism walk. The
@@ -699,14 +742,24 @@ module RubyVow
       expected = expected_from_source(path)
       errors = []
       generic_check = nil
+      parametric_check = nil
       generic_specialized_expected = []
       generic_present = Array(report["obligations"]).any? do |item|
-        item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["id"].to_s.include?("[generic:"))
+        item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["scope"] == "generic parametric" || item["id"].to_s.include?("[generic:"))
       end || Array(report["input_manifest"]).any? do |item|
         item.is_a?(Hash) && item["path"].to_s.match?(/\.services\.json\z/i)
       end
       if generic_present
-        generic_check = Verification::GenericServiceReplay.verify(path: path, report: report)
+        service_present = Array(report["obligations"]).any? do |item|
+          item.is_a?(Hash) && item["scope"] == "generic service instantiation"
+        end || Array(report["input_manifest"]).any? do |item|
+          item.is_a?(Hash) && item["path"].to_s.match?(/\.services\.json\z/i)
+        end
+        if service_present
+          generic_check = Verification::GenericServiceReplay.verify(path: path, report: report)
+        else
+          generic_check = { decision: "UNKNOWN", expected_obligations: [], checked_keys: [], errors: [] }
+        end
         if generic_check[:decision] == "REJECTED"
           return { valid: false, decision: "REJECTED", expected_targets: [], expected_obligations: [],
             checked_keys: [], errors: Array(generic_check[:errors]) }
@@ -720,27 +773,57 @@ module RubyVow
             checked_keys: [], errors: Array(specialized_check[:errors]) }
         end
         generic_specialized_expected = Array(specialized_check[:expected_obligations])
-        generic_expected = Array(generic_check[:expected_obligations]).select do |item|
+        service_expected_rows = Array(generic_check[:expected_obligations]).select do |item|
           item["scope"] == "generic service instantiation"
-        end + generic_specialized_expected
+        end
+        parametric_check = verify_generic_parametric_rows(report, expected, lean_timeout)
+        unless parametric_check[:valid]
+          return { valid: false, decision: "REJECTED", expected_targets: [], expected_obligations: [],
+            checked_keys: [], errors: Array(parametric_check[:errors]) }
+        end
+        parametric_expected_rows = Array(parametric_check[:expected_obligations])
+        generic_expected = service_expected_rows + generic_specialized_expected + parametric_expected_rows
         generic_ids = generic_expected.map { |item| item.fetch("id") }
-        ordinary_expected = expected.fetch(:obligations)
+        ordinary_expected = expected.fetch(:obligations).reject { |item| item["scope"] == "generic parametric" }
+        ordinary_expected.group_by { |item| item.fetch("target") }.each do |target, source_rows|
+          fallback_id = "#{target}:verification"
+          fallback = Array(report["obligations"]).find { |item| item.is_a?(Hash) && item["id"] == fallback_id }
+          actual_target_ids = Array(report["obligations"]).select do |item|
+            item.is_a?(Hash) && item["id"].to_s.start_with?("#{target}:") &&
+              item["scope"] != "generic service instantiation" && item["scope"] != "generic parametric"
+          end.map { |item| item["id"] }
+          proof_model = expected.fetch(:proof_models)[target]
+          if fallback && fallback["status"] == "UNKNOWN" && source_rows.any? &&
+             Array(proof_model && proof_model["ensures"]).any? && actual_target_ids == [fallback_id]
+            ordinary_expected.reject! { |item| item.fetch("target") == target }
+            ordinary_expected << { "target" => target, "id" => fallback_id, "claim" => "all declared ensures hold",
+              "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [], "aggregate_fallback" => true }
+          end
+        end
         ordinary_ids = ordinary_expected.map { |item| item.fetch("id") }
         full_ids = (ordinary_ids + generic_ids).sort
         errors << "GENERIC_EXPECTED_KEYS_MISMATCH" unless Array(report["expected_keys"]).sort == full_ids
         original_obligations = Array(report["obligations"])
         ordinary_actual = original_obligations.reject do |item|
-          item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["id"].to_s.include?("[generic:"))
+          item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["scope"] == "generic parametric" || item["id"].to_s.include?("[generic:"))
         end
         errors << "GENERIC_ORDINARY_COVERAGE_MISMATCH" unless ordinary_actual.map { |item| item["id"] }.sort == ordinary_ids.sort
         ordinary_by_id = ordinary_expected.to_h { |item| [item.fetch("id"), item] }
         ordinary_actual.each do |item|
           want = ordinary_by_id[item["id"]]
           next unless want
-          errors << "CLAIM_MISMATCH:#{want['id']}" unless item["claim"] == "requires -> #{want['claim']}"
+          expected_claim = want["aggregate_fallback"] ? want["claim"] : "requires -> #{want['claim']}"
+          errors << "CLAIM_MISMATCH:#{want['id']}" unless item["claim"] == expected_claim
           errors << "OBLIGATION_SOURCE_MISMATCH:#{want['id']}" unless item["source_digest"] == report["policy_digest"]
           errors << "OBLIGATION_SCOPE_MISMATCH:#{want['id']}" unless
             item["scope"] == want["scope"] && item["requested_scope"] == want["requested_scope"]
+          if want["aggregate_fallback"]
+            errors << "OBLIGATION_UNKNOWN_FALLBACK_MISMATCH:#{want['id']}" unless
+              item["status"] == "UNKNOWN" && item["backend"] == "none" && item["assurance"] == "unknown" &&
+              item["basis"].nil? && item["artifact_digest"].nil? && item["evidence"].nil? &&
+              Array(item["axioms"]).empty? && Array(item["assumptions"]).empty? &&
+              Array(item["reason_codes"]).include?("ENTRY_DOMAIN_UNKNOWN")
+          end
         end
         expected_original_refs = original_obligations.map do |item|
           item.is_a?(Hash) ? { "obligation_id" => item["id"], "artifact_digest" => item["artifact_digest"] } : nil
@@ -749,10 +832,10 @@ module RubyVow
         original_checked = original_obligations.reject { |item| item["status"] == "UNKNOWN" }.map { |item| item["id"] }.sort
         errors << "CHECKED_KEYS_MISMATCH" unless Array(report["checked_keys"]).sort == original_checked
         goal_material = {
-          "targets" => expected.fetch(:obligations).map { |item| item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "") } +
+          "targets" => ordinary_expected.map { |item| item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "") } +
             generic_expected.map { |item| item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "") },
-          "goals" => expected.fetch(:obligations).map do |item|
-            { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}" }
+          "goals" => ordinary_expected.map do |item|
+            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
           end + generic_expected.map { |item| { "id" => item.fetch("id"), "claim" => item.fetch("claim") } }
         }
         goal_material["targets"] = goal_material["targets"].uniq.sort
@@ -764,7 +847,7 @@ module RubyVow
 
         ordinary_report = stringify(report)
         ordinary_report["obligations"] = Array(report["obligations"]).reject do |item|
-          item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["id"].to_s.include?("[generic:"))
+          item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["scope"] == "generic parametric" || item["id"].to_s.include?("[generic:"))
         end
         ordinary_report["policy_digest"] = expected.fetch(:digest)
         ordinary_report["obligations"].each { |item| item["source_digest"] = expected.fetch(:digest) }
@@ -774,11 +857,11 @@ module RubyVow
           { "obligation_id" => item["id"], "artifact_digest" => item["artifact_digest"] }
         end
         ordinary_goal = {
-          "targets" => expected.fetch(:obligations).map do |item|
+          "targets" => ordinary_expected.map do |item|
             item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
           end.uniq.sort,
-          "goals" => expected.fetch(:obligations).map do |item|
-            { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}" }
+          "goals" => ordinary_expected.map do |item|
+            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
           end.sort_by { |item| item.fetch("id") }
         }
         ordinary_report["goal_digest"] = Digest::SHA256.hexdigest(JSON.generate(ordinary_goal))
@@ -795,15 +878,16 @@ module RubyVow
           full_k['source_coverage_inventory'], full_k['source_coverage_digest'])
         errors.concat(coverage_check.fetch(:errors))
       end
-      expected_ids = expected[:obligations].map { |o| o["id"] }
+      effective_expected = generic_present ? ordinary_expected : expected[:obligations].reject { |item| item["scope"] == "generic parametric" }
+      expected_ids = effective_expected.map { |o| o["id"] }
       expected_targets = expected[:generic_targets] || expected.fetch(:coverage_inventory).fetch('rows').select { |row| row['kind'] == 'method' }.map { |row| row['target'] }.uniq
       if report["schema"] == 3
         goal_material = {
-          "targets" => expected[:obligations].map do |item|
+          "targets" => effective_expected.map do |item|
             item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
           end.uniq.sort,
-          "goals" => expected[:obligations].map do |item|
-            { "id" => item.fetch("id"), "claim" => "requires -> #{item.fetch('claim')}" }
+          "goals" => effective_expected.map do |item|
+            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
           end.sort_by { |item| item.fetch("id") }
         }
         expected_goal_digest = Digest::SHA256.hexdigest(JSON.generate(goal_material))
@@ -838,7 +922,7 @@ module RubyVow
       actual_ids = obligations.map { |o| o["id"].to_s }
       errors << "OBLIGATION_DUPLICATE" unless actual_ids.uniq.length == actual_ids.length
       errors << "OBLIGATION_COVERAGE_MISMATCH" unless actual_ids.sort == expected_ids.sort
-      expected_by_id = expected[:obligations].to_h { |o| [o["id"], o] }
+      expected_by_id = effective_expected.to_h { |o| [o["id"], o] }
       strict_schema3 = report["schema"] == 3
       replayed_refutations = []
       unsupported_refutations = []
@@ -868,7 +952,8 @@ module RubyVow
                            "relative_to_tcb"
                          end
         errors << "OBLIGATION_BASIS_MISMATCH:#{want['id']}" if strict_schema3 && o["basis"] != expected_basis
-        next if generic_check && (o["scope"] == "generic service instantiation" || o["id"].to_s.include?("[generic:"))
+        next if want["aggregate_fallback"]
+        next if generic_present && (o["scope"] == "generic service instantiation" || o["scope"] == "generic parametric" || o["id"].to_s.include?("[generic:"))
         evidence = o["evidence"]
         if o["status"] == "REFUTED"
           ordinal = want["id"].split(":ensures:", 2).last.to_i
@@ -942,11 +1027,12 @@ module RubyVow
             item["assurance"] == "kernel_checked" && item["assumptions"] == []
         end
       refuted = valid && report["status"] == "REFUTED" && !replayed_refutations.empty?
-      generic_expected = generic_check ? Array(generic_check[:expected_obligations]) : []
-      generic_expected = generic_expected.select { |item| item["scope"] == "generic service instantiation" } if generic_check
+      generic_expected = generic_check ? Array(generic_check[:expected_obligations]).select { |item| item["scope"] == "generic service instantiation" } : []
+      generic_expected += Array(parametric_check&.dig(:expected_obligations))
       generic_checked = generic_check ? Array(generic_check[:checked_keys]) & generic_expected.map { |item| item["id"] } : []
       generic_checked.concat(generic_specialized_expected.select { |item| item["status"] != "UNKNOWN" }.map { |item| item["id"] })
-      decision = valid ? (generic_check ? "UNKNOWN" : proven ? "PROVED" : refuted ? "REFUTED" : "UNKNOWN") : "REJECTED"
+      generic_checked.concat(Array(parametric_check&.dig(:expected_obligations)).select { |item| item["status"] != "UNKNOWN" }.map { |item| item["id"] })
+      decision = valid ? (service_present ? "UNKNOWN" : proven ? "PROVED" : refuted ? "REFUTED" : "UNKNOWN") : "REJECTED"
       { valid: valid, decision: decision,
         checked_keys: (derived_checked + generic_checked).uniq.sort, expected_targets: expected_targets,
         unresolved_counterexample_keys: unsupported_refutations,
@@ -954,6 +1040,110 @@ module RubyVow
         generic_service: generic_check, errors: errors + (generic_check ? Array(generic_check[:errors]) : []) }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
+    end
+
+    def verify_generic_parametric_rows(report, expected, lean_timeout)
+      rows = Array(report["obligations"]).select do |item|
+        item.is_a?(Hash) && item["scope"] == "generic parametric"
+      end
+      generic_targets = Array(expected[:generic_targets])
+      derived = []
+      generic_targets.each do |target|
+        parameters = Array(expected.fetch(:generic_parameters)[target])
+        model = expected.fetch(:proof_models)[target]
+        next unless parameters.any? && model
+        next unless parameters.all? { |parameter| parameter["constraint"].nil? }
+        type_name = parameters.length == 1 ? parameters.first["name"].to_s : nil
+        projected_name = model["body"]&.then do |body|
+          if body.is_a?(Prism::LocalVariableReadNode)
+            body.name.to_s
+          elsif body.is_a?(Prism::CallNode) && body.receiver.nil? && body.arguments.nil? &&
+              body.opening_loc.nil? && body.block.nil?
+            body.name.to_s
+          end
+        end
+        method_parameters = Array(model["parameters"])
+        clauses_supported = parameters.length == 1 && parameters.first["constraint"].nil? &&
+          !method_parameters.empty? && method_parameters.all? { |item| item["type"] == type_name } &&
+          model["return_type"] == type_name && model["pure"] && model["body_statement_count"] == 1 && projected_name &&
+          Array(model["requires"]).all? { |node| node.type == :true_node } &&
+          !Array(model["ensures"]).empty? && Array(model["ensures"]).all? do |node|
+            prism_projection_postcondition?(node, projected_name)
+          end
+        if clauses_supported
+          Array(model["ensures"]).each_with_index do |_node, index|
+            derived << { "id" => "#{target}:ensures:#{index + 1}[parametric]",
+              "claim" => "for all #{type_name}, result == #{projected_name}", "target" => target,
+              "status" => "PROVED", "type_name" => type_name, "projected_name" => projected_name,
+              "parameters" => method_parameters, "model" => model }
+          end
+        else
+          type_label = parameters.first&.fetch("name", nil)
+          suffix = type_label ? "[#{type_label}]" : ""
+          derived << { "id" => "#{target}#{suffix}:generic_parametric",
+            "claim" => "generic projection is valid for every type and input", "target" => target,
+            "status" => "UNKNOWN", "model" => model }
+        end
+      end
+      return generic_parametric_failure("GENERIC_PARAMETRIC_COVERAGE_MISMATCH") unless rows.map { |item| item["id"] }.sort == derived.map { |item| item["id"] }.sort
+
+      derived.each do |want|
+        item = rows.find { |candidate| candidate["id"] == want["id"] }
+        return generic_parametric_failure("GENERIC_PARAMETRIC_CLAIM_MISMATCH:#{want['id']}") unless
+          item["claim"] == want["claim"] && item["scope"] == "generic parametric" &&
+          item["requested_scope"] == "generic parametric" && item["source_digest"] == report["policy_digest"] &&
+          Array(item["dependency_ids"]).empty?
+        if want["status"] == "UNKNOWN"
+          return generic_parametric_failure("GENERIC_PARAMETRIC_UNSUPPORTED_PROMOTED:#{want['id']}") unless
+            item["status"] == "UNKNOWN" && item["backend"] == "none" && item["assurance"] == "unknown" &&
+            item["basis"].nil? && item["artifact_digest"].nil? && item["evidence"].nil? &&
+            Array(item["axioms"]).empty? && Array(item["assumptions"]).empty? &&
+            Array(item["reason_codes"]).any? { |code| code.to_s.start_with?("GENERIC_PARAMETRIC_") }
+          want["status"] = "UNKNOWN"
+          next
+        end
+        return generic_parametric_failure("GENERIC_PARAMETRIC_STATUS_INVALID:#{want['id']}") unless
+          item["status"] == "PROVED" && item["backend"] == "lean" && item["assurance"] == "kernel_checked" &&
+          item["basis"] == "relative_to_tcb" && Array(item["assumptions"]).empty?
+        evidence = item["evidence"]
+        source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
+        return generic_parametric_failure("GENERIC_PARAMETRIC_ARTIFACT_INVALID:#{want['id']}") unless
+          source.is_a?(String) && item["artifact_digest"] == Digest::SHA256.hexdigest(source.b)
+        names = want.fetch("parameters").map { |parameter| parameter.fetch("name") }
+        return generic_parametric_failure("GENERIC_PARAMETRIC_BINDER_UNSUPPORTED:#{want['id']}") unless
+          names.all? { |name| name.match?(/\A[a-z_]\w*\z/) }
+        binders = names.map { |name| "(#{name} : α)" }.join(" ")
+        expected_source = "universe u\n" + (1..Array(want.fetch("model").fetch("ensures")).length).map do |index|
+          "theorem rubyvow_generic_post_#{index} {α : Type u} #{binders} (hpre : True) : #{want.fetch('projected_name')} = #{want.fetch('projected_name')} := by rfl"
+        end.join("\n") + "\n"
+        return generic_parametric_failure("GENERIC_PARAMETRIC_THEOREM_MISMATCH:#{want['id']}") unless source == expected_source
+        return generic_parametric_failure("GENERIC_PARAMETRIC_EVIDENCE_MISMATCH:#{want['id']}") unless
+          evidence["projection"] == want.fetch("projected_name") && evidence["type_variable"] == want.fetch("type_name") &&
+          evidence["postcondition"] == slice(expected.fetch(:source), want.fetch("model").fetch("ensures")[want.fetch("id").split(":ensures:", 2).last.to_i - 1].location)
+        checked = Verification::Lean.new.check(expected_source, timeout_seconds: lean_timeout || 90)
+        return generic_parametric_failure("GENERIC_PARAMETRIC_KERNEL_REPLAY_FAILED:#{want['id']}") unless checked[:valid]
+        return generic_parametric_failure("GENERIC_PARAMETRIC_AXIOMS_MISMATCH:#{want['id']}") unless
+          Array(item["axioms"]) == Array(checked[:used_axioms])
+        want["status"] = "PROVED"
+      end
+      { valid: true, expected_obligations: derived }
+    rescue StandardError => error
+      generic_parametric_failure("GENERIC_PARAMETRIC_REPLAY_FAILED:#{error.class}")
+    end
+
+    def prism_projection_postcondition?(node, projected_name)
+      return false unless node.is_a?(Prism::CallNode) && node.name == :== && node.receiver && node.arguments&.arguments&.length == 1 && node.block.nil?
+      left = node.receiver
+      right = node.arguments.arguments.first
+      left_name = left.is_a?(Prism::LocalVariableReadNode) ? left.name.to_s :
+        (left.is_a?(Prism::CallNode) && left.receiver.nil? && left.arguments.nil? && left.opening_loc.nil? ? left.name.to_s : nil)
+      right_name = right.is_a?(Prism::LocalVariableReadNode) ? right.name.to_s :
+        (right.is_a?(Prism::CallNode) && right.receiver.nil? && right.arguments.nil? && right.opening_loc.nil? ? right.name.to_s : nil)
+      (left_name == "result" && right_name == projected_name) || (right_name == "result" && left_name == projected_name)
+    end
+
+    def generic_parametric_failure(code)
+      { valid: false, expected_obligations: [], errors: [code] }
     end
 
     def verify_generic_specialized_rows(path, report, expected, lean_timeout, service_expected = [])
@@ -985,10 +1175,22 @@ module RubyVow
           claim = slice(source, expression.location)
           derived << { "id" => "#{target}[#{concrete}]:ensures:#{index + 1}[generic:#{concrete}]",
             "claim" => "#{variable}=#{concrete}: requires -> #{claim}", "model" => model,
-            "variable" => variable, "concrete" => concrete, "ordinal" => index + 1 }
+            "target" => target, "variable" => variable, "concrete" => concrete, "ordinal" => index + 1 }
         end
       end
       actual = Array(report["obligations"]).select { |item| item.is_a?(Hash) && item["id"].to_s.include?("[generic:") }
+      derived_targets = derived.map { |item| [item.fetch("target"), item.fetch("variable"), item.fetch("concrete")] }.uniq
+      derived_targets.each do |target, variable, concrete|
+        fallback_id = "#{target}[#{concrete}]:verification[generic:#{concrete}]"
+        fallback = actual.find { |item| item["id"] == fallback_id }
+        target_rows = actual.select { |item| item["id"].to_s.start_with?("#{target}[#{concrete}]") }
+        expected_ensure_ids = derived.select { |item| item["id"].start_with?("#{target}[#{concrete}]:ensures:") }.map { |item| item["id"] }
+        if fallback && target_rows.map { |item| item["id"] } == [fallback_id] && expected_ensure_ids.any?
+          derived.reject! { |item| expected_ensure_ids.include?(item["id"]) }
+          derived << { "id" => fallback_id, "claim" => "#{variable}=#{concrete}: all declared ensures hold",
+            "status" => "UNKNOWN", "fallback" => true, "target" => target }
+        end
+      end
       expected_ids = derived.map { |item| item.fetch("id") }.sort
       return generic_specialized_failure("GENERIC_METHOD_OBLIGATION_COVERAGE") unless actual.map { |item| item["id"] }.sort == expected_ids
 
@@ -997,6 +1199,15 @@ module RubyVow
         return generic_specialized_failure("GENERIC_METHOD_CLAIM_MISMATCH:#{want['id']}") unless
           item["claim"] == want["claim"] && item["scope"] == "ir" && item["requested_scope"] == "ir" &&
           item["source_digest"] == report["policy_digest"] && Array(item["dependency_ids"]).empty?
+        if want["fallback"]
+          return generic_specialized_failure("GENERIC_METHOD_FALLBACK_PROMOTED:#{want['id']}") unless
+            item["status"] == "UNKNOWN" && item["backend"] == "none" && item["assurance"] == "unknown" &&
+            item["basis"].nil? && item["artifact_digest"].nil? && item["evidence"].nil? &&
+            Array(item["axioms"]).empty? && Array(item["assumptions"]).empty? &&
+            Array(item["reason_codes"]).any?
+          want["status"] = "UNKNOWN"
+          next
+        end
         return generic_specialized_failure("GENERIC_METHOD_STATUS_INVALID:#{want['id']}") unless
           %w[UNKNOWN PROVED SMT_VALID REFUTED].include?(item["status"])
         expected_backend = report["verification_backend"] == "lean" ? "lean" : "smt"

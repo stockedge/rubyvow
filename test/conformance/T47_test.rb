@@ -400,6 +400,141 @@ class T47StackSequenceModelTest < Minitest::Test
     end
   end
 
+  def test_unconstrained_parametric_projection_is_kernel_checked_and_replayed_from_source
+    require 'json'
+    identity = <<~RBV
+      # rubyvow: 1
+      verified def self.identity[T](value: T) -> T
+        pure
+        ensures result == value
+        value
+      end
+    RBV
+    renamed = <<~RBV
+      # rubyvow: 1
+      verified def self.choose_right[Element](left: Element, right: Element) -> Element
+        pure
+        requires true
+        ensures right == result
+        right
+      end
+    RBV
+    with_generic_cli_source(identity) do |path, _manifest_path|
+      raw = RubyVow::Core.check(path)
+      obligation = raw.fetch(:obligations).fetch(0)
+      assert_equal '.identity:ensures:1[parametric]', obligation.fetch(:id)
+      assert_equal 'PROVED', obligation.fetch(:status)
+      assert_equal 'lean', obligation.fetch(:backend)
+      assert_equal 'kernel_checked', obligation.fetch(:assurance)
+      assert_empty obligation.fetch(:axioms)
+
+      replay = RubyVow::EvidenceChecker.verify_isolated(path, raw)
+      assert replay.fetch(:valid), replay.inspect
+      assert_equal 'UNKNOWN', replay.fetch(:decision)
+      assert_includes replay.fetch(:checked_keys), obligation.fetch(:id)
+
+      consumed = RubyVow::Consumers.verify_source_report(path, raw)
+      assert consumed.fetch('valid'), consumed.inspect
+      assert_equal 'UNKNOWN', consumed.fetch('decision')
+      assert_equal true, consumed.dig('report', 'independent_checker')
+      assert_equal false, consumed.dig('report', 'complete')
+      code, cli_report = run_cli_verify(path)
+      assert_equal 3, code, cli_report.inspect
+      assert_equal 'CONDITIONAL', cli_report.fetch('status')
+      assert_equal 'PROVED', cli_report.fetch('obligations').fetch(0).fetch('status')
+      assert_equal true, cli_report.fetch('independent_checker')
+      assert_equal 'UNKNOWN', cli_report.fetch('replay_result')
+
+      tampered = JSON.parse(JSON.generate(raw))
+      proof = tampered.fetch('obligations').fetch(0)
+      source = proof.dig('evidence', 'lean_source')
+      changed = source.sub('(hpre : True)', '(hpre : False)')
+      refute_equal source, changed
+      proof.dig('evidence')['lean_source'] = changed
+      proof['artifact_digest'] = Digest::SHA256.hexdigest(changed.b)
+      tampered.fetch('proof_ref').fetch(0)['artifact_digest'] = proof['artifact_digest']
+      rejected = RubyVow::EvidenceChecker.verify_isolated(path, tampered)
+      refute rejected.fetch(:valid), rejected.inspect
+      assert_equal 'REJECTED', rejected.fetch(:decision)
+      assert rejected.fetch(:errors).any? { |error| error.include?('GENERIC_PARAMETRIC_THEOREM_MISMATCH') }, rejected.inspect
+    end
+
+    with_generic_cli_source(renamed) do |path, _manifest_path|
+      raw = RubyVow::Core.check(path)
+      assert_equal 'PROVED', raw.fetch(:obligations).fetch(0).fetch(:status), raw.inspect
+      replay = RubyVow::EvidenceChecker.verify_isolated(path, raw)
+      assert replay.fetch(:valid), replay.inspect
+      assert_equal 'UNKNOWN', replay.fetch(:decision)
+    end
+  end
+
+  def test_unconstrained_parametric_projection_rejects_calls_operations_and_malformed_types
+    examples = {
+      'called body' => <<~RBV,
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value
+          value()
+        end
+      RBV
+      'called postcondition' => <<~RBV,
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value()
+          value
+        end
+      RBV
+      'block call body' => <<~RBV,
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value
+          value { false }
+        end
+      RBV
+      'extra postcondition expression' => <<~RBV,
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value; false
+          value
+        end
+      RBV
+      'operation body' => <<~RBV,
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value
+          value + value
+        end
+      RBV
+      'mismatched return type' => <<~RBV,
+        verified def self.identity[T](value: T) -> Integer
+          pure
+          ensures result == value
+          value
+        end
+      RBV
+      'block body' => <<~RBV
+        verified def self.identity[T](value: T) -> T
+          pure
+          ensures result == value
+          [value].map { |item| item }.first
+        end
+      RBV
+    }
+    examples.each do |label, method|
+      source = "# rubyvow: 1\n#{method}"
+      with_generic_cli_source(source) do |path, _manifest_path|
+        raw = RubyVow::Core.check(path)
+        row = raw.fetch(:obligations).find { |item| item[:scope] == 'generic parametric' }
+        assert row, "#{label}: #{raw.inspect}"
+        assert_equal 'UNKNOWN', row.fetch(:status), "#{label}: #{row.inspect}"
+        replay = RubyVow::EvidenceChecker.verify_isolated(path, raw)
+        assert replay.fetch(:valid), "#{label}: #{replay.inspect}"
+        assert_equal 'UNKNOWN', replay.fetch(:decision)
+        refute replay.fetch(:checked_keys).include?(row.fetch(:id))
+      end
+    end
+  end
+
   def test_surplus_models_and_mixed_representations_are_rejected_but_trailing_blanks_are_valid
     result = @checker.check(stack_source + "\n\n")
     assert_equal 'CONDITIONAL', result[:status], result.inspect

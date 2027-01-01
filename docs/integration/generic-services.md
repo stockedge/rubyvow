@@ -100,4 +100,17 @@ binding = RubyVow::Core.generic_method_source_binding(
 
 The isolated EvidenceChecker process runs generic service replay from the `.rbv` source and sibling manifest. It reconstructs each service obligation and reruns each specialized generic method check; it compares the full row set, input and artifact digests, evidence fields, and proof references. A report cannot omit generic rows or attach evidence to an unknown row. The replay result for valid generic service evidence remains `UNKNOWN` overall because the service-to-Ruby correspondence and service assumptions are conditional, even when the Lean artifacts pass kernel replay.
 
+Unconstrained type variables have a separate small proof path. A pure method with one unconstrained type variable, all parameters and the return type equal to that variable, a body that returns one parameter directly, and postconditions that equate the result to that parameter can receive a polymorphic Lean proof:
+
+```ruby
+# rubyvow: 1
+verified def self.identity[T](value: T) -> T
+  pure
+  ensures result == value
+  value
+end
+```
+
+The proof quantifies over the type and values, so it does not depend on an integer instantiation. Isolated replay derives the projection and theorem from the source, checks the exact theorem with Lean, and verifies artifact references. Calls such as `value()`, arithmetic, blocks, constrained variables, mismatched types, or other postcondition forms stay `UNKNOWN`. A valid row is kernel checked; a whole report can still remain `CONDITIONAL` when separate source translation obligations are outside the checked subset.
+
 `check` remains solver-free. It performs frontend and static checks without asserting that the service laws have been proved. Missing instantiations and unsupported service shapes remain `UNKNOWN`; they do not become proof claims. The deterministic acceptance `t47` suite runs both the generic service conformance tests and the independent replay regressions, and is included in `--all`.

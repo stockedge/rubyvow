@@ -19,6 +19,7 @@ require_relative 'verification/checker'
 require_relative 'verification/termination'
 require_relative 'verification/guarantees'
 require_relative 'verification/stack_model'
+require_relative 'verification/generic_parametric'
 require_relative 'dependency_closure'
 require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
@@ -72,6 +73,7 @@ module RubyVow
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
       lib/rubyvow/verification/generic_service.rb lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
       lib/rubyvow/verification/generic_service_replay.rb
+      lib/rubyvow/verification/generic_parametric.rb
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb lib/rubyvow/verification/recovery.rb
@@ -176,7 +178,9 @@ module RubyVow
       end
       generic_manifest_path = path.sub(/\.(?:rbv|rbvs)\z/, '.services.json')
       generic_manifest_source = if input.methods.any? { |method| Array(method[:type_parameters]).any? }
+                                  if input.methods.any? { |method| Array(method[:type_parameters]).any? { |parameter| parameter[:constraint] } }
                                   File.file?(generic_manifest_path) ? File.binread(generic_manifest_path) : nil
+                                  end
                                 end
       source_parts << [File.expand_path(generic_manifest_path), generic_manifest_source] if generic_manifest_source
       digest = if source_parts.length == 1
@@ -268,6 +272,12 @@ module RubyVow
                                               transaction_input: transaction_input, backend: backend)
       obligations.concat(generic_result[:obligations])
       errors.concat(generic_result[:errors])
+      parametric_obligations = input.methods.flat_map do |method|
+        type_parameters = Array(method[:type_parameters])
+        next [] unless !type_parameters.empty? && type_parameters.all? { |parameter| parameter[:constraint].nil? }
+        Verification::GenericParametric.new.check(method: method, source_digest: digest)
+      end
+      obligations.concat(parametric_obligations)
       # For RubyVow files, attach source-to-generated-Ruby correspondence
       # evidence for every target in the supported K subset. A target outside
       # K is recorded explicitly and never receives a translation proof.
@@ -431,7 +441,9 @@ module RubyVow
     # the method's return value, effects, exceptions, or surrounding control flow.
     def generic_service_checks(methods, manifest_source, source_digest, path, source:, checker_source:,
                                transaction_model:, transaction_input:, backend:)
-      generic_methods = methods.select { |method| Array(method[:type_parameters]).any? }
+      generic_methods = methods.select do |method|
+        Array(method[:type_parameters]).any? { |parameter| parameter[:constraint] }
+      end
       return { obligations: [], errors: [] } if generic_methods.empty?
       unless manifest_source
         return { obligations: generic_methods.map do |method|
@@ -568,7 +580,7 @@ module RubyVow
         errors.concat(Array(instance_result[:errors]).map { |item| Core.error(item[:code], item[:message], nil, nil) })
       end
       generic_methods.each do |method|
-        Array(method[:type_parameters]).each do |parameter|
+        Array(method[:type_parameters]).select { |parameter| parameter[:constraint] }.each do |parameter|
           next if seen.any? { |target, name, _type| target == method[:target] && name == parameter[:name] }
           obligations << generic_unknown_obligation(method[:target], parameter[:name], source_digest,
             'GENERIC_SERVICE_INSTANTIATION_MISSING', 'type variable has no concrete service instantiation in the manifest')
@@ -581,7 +593,7 @@ module RubyVow
 
     def generic_manifest_input_error(generic_methods, source_digest, code, message)
       obligations = Array(generic_methods).flat_map do |method|
-        Array(method[:type_parameters]).map do |parameter|
+        Array(method[:type_parameters]).select { |parameter| parameter[:constraint] }.map do |parameter|
           generic_unknown_obligation(method[:target], parameter[:name], source_digest,
             code, 'generic service manifest is malformed')
         end
