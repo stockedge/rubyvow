@@ -1440,6 +1440,54 @@ theorem fullK_accept_sound
     · intro _
       exact certificate.totality environment hadmitted hpre
 
+/-- Every accepted full-K certificate has one concrete observation, and the
+    K, lowered IR, and erased Ruby observation sets are the same.  The
+    accepted contract permits every such outcome and rules out model-invalid
+    exits; required totality is preserved as well. -/
+theorem fullK_accept_three_way_observation_correspondence
+    (functions : StaticCall) (policy : FullKPolicy) (source : KExpr)
+    (contract : FullKContract) (body : IRExpr)
+    (expectedTargets : List String) (expectedSource : KExpr) (expectedContract : FullKContract)
+    (expectedShapes : List (String × KShape)) (expectedTotal : Bool)
+    (certificate : FullKCertificate functions policy source contract body)
+    (haccepted : fullKAccept policy expectedTargets expectedSource expectedContract expectedShapes expectedTotal source contract body certificate = true) :
+    fullKCovers policy certificate ∧
+    (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+    (∀ environment, policy.admitted environment → fullKPre functions contract environment →
+      (observationsK functions environment source = observationsIR functions environment body ∧
+       observationsIR functions environment body =
+         observationsRuby functions environment (eraseIR (lower source)) ∧
+       (∃ outcome, outcome ∈ observationsK functions environment source ∧
+         ∀ other, other ∈ observationsK functions environment source → other = outcome) ∧
+       (∃ outcome, outcome ∈ observationsIR functions environment body ∧
+         ∀ other, other ∈ observationsIR functions environment body → other = outcome) ∧
+       (∃ outcome, outcome ∈ observationsRuby functions environment (eraseIR (lower source)) ∧
+         ∀ other, other ∈ observationsRuby functions environment (eraseIR (lower source)) → other = outcome) ∧
+       (∀ outcome, outcome ∈ observationsK functions environment source →
+         fullKAllowed functions contract environment outcome) ∧
+       Outcome.invalid ∉ observationsK functions environment source ∧
+       (policy.requiresTotal = true → terminates functions environment body))) := by
+  have hs := fullK_accept_sound functions policy source contract body expectedTargets expectedSource
+    expectedContract expectedShapes expectedTotal certificate haccepted
+  refine ⟨hs.1, hs.2.1, ?_⟩
+  intro environment hadmitted hpre
+  have hbase := hs.2.2 environment hadmitted hpre
+  have hkir : observationsK functions environment source = observationsIR functions environment body := hbase.1
+  have hiruby : observationsIR functions environment body =
+      observationsRuby functions environment (eraseIR (lower source)) := by
+    rw [← hkir]
+    exact k_ruby_observations_correspond functions environment source
+  have hkUnique := k_observations_total_unique functions environment source
+  have hiUnique := ir_observations_total_unique functions environment body
+  have hrUnique := ruby_observations_total_unique functions environment (eraseIR (lower source))
+  refine ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, ?_, ?_, ?_⟩
+  · intro outcome observed
+    exact hbase.2.1 outcome (by rw [← hkir]; exact observed)
+  · intro invalidObserved
+    have allowedInvalid := hbase.2.1 Outcome.invalid (by rw [← hkir]; exact invalidObserved)
+    simp [fullKAllowed] at allowedInvalid
+  · exact hbase.2.2
+
 def withdrawPositiveEnvironment : Environment :=
   [("balance", .integer 2), ("amount", .integer 1)]
 

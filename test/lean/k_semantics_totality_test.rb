@@ -17,6 +17,7 @@ class KSemanticsTotalityTest < Minitest::Test
       RubyVow.Soundness.k_ruby_observations_correspond RubyVow.Soundness.invalid_is_still_a_unique_observation
       RubyVow.Soundness.typed_k_ir_outcome_correspond
       RubyVow.Soundness.typed_bind_raised_propagates RubyVow.Soundness.typed_call_argument_raised_propagates
+      RubyVow.Soundness.fullK_accept_three_way_observation_correspondence
       RubyVow.Soundness.typed_k_evaluation_is_normal RubyVow.Soundness.typed_integer_example_has_a_normal_observation
       RubyVow.Soundness.ill_typed_integer_add_has_no_derivation].each do |name|
       assert_match(/#{Regexp.escape(name)}['`]?(?: does not depend on any axioms| depends on axioms:)/i,

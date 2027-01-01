@@ -287,6 +287,126 @@ class T35KCorrespondenceTest < Minitest::Test
     assert_equal 'FRONTEND_UNKNOWN_TYPE', rejected_record.dig(:errors, 0, :code)
   end
 
+  def test_frontend_k_replays_build_erasure_and_rejects_competing_or_dynamic_definitions
+    source = <<~RBV
+      # rubyvow: 1
+      class Rule
+        verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
+          ensures result == balance - amount
+          balance - amount
+        end
+      end
+    RBV
+    valid = K.new.check_frontend(source, target: 'Rule.withdraw')
+    assert_equal 'CONDITIONAL', valid[:status], valid.inspect
+    assert valid.dig(:obligations, 0, :evidence, :lean_valid)
+
+    competing_method = source.sub(/\nend\n\z/, "\n  def self.withdraw(balance, amount); 0; end\nend\n")
+    duplicate = K.new.check_frontend(competing_method, target: 'Rule.withdraw')
+    assert_equal 'UNKNOWN', duplicate[:status], duplicate.inspect
+    assert_includes duplicate[:reason_codes], 'K_UNSUPPORTED'
+
+    dynamic_method = source.sub(/\nend\n\z/, "\n  self.define_singleton_method(:withdraw) { |balance, amount| 0 }\nend\n")
+    dynamic = K.new.check_frontend(dynamic_method, target: 'Rule.withdraw')
+    assert_equal 'UNKNOWN', dynamic[:status], dynamic.inspect
+    assert_includes dynamic[:reason_codes], 'K_UNSUPPORTED'
+  end
+
+  def test_build_erasure_lowers_calls_to_typed_static_keyword_abi
+    source = <<~RBV
+      # rubyvow: 1
+      class Rule
+        verified def self.bump(value: Integer) -> Integer
+          ensures result == value + 1
+          value + 1
+        end
+        def self.apply(x)
+          bump(x)
+        end
+      end
+    RBV
+    erased, = RubyVow::Build.erase('input.rbv', source, 'input.rb')
+    assert_includes erased, 'bump(value: x)'
+    runtime = Module.new
+    runtime.module_eval(erased, 'rubyvow-t35-keyword-call.rb', 1)
+    assert_equal 4, runtime.const_get(:Rule).apply(3)
+
+    nested = <<~RBV
+      # rubyvow: 1
+      class NestedRule
+        verified def self.bump(value: Integer) -> Integer
+          ensures result == value + 1
+          value + 1
+        end
+        def self.apply(x)
+          bump(bump(x))
+        end
+        def bump(value)
+          value
+        end
+      end
+    RBV
+    nested_erased, = RubyVow::Build.erase('nested.rbv', nested, 'nested.rb')
+    assert_includes nested_erased, 'bump(value: bump(value: x))'
+    assert_includes nested_erased, "def bump(value)"
+  end
+
+  def test_frontend_rejects_misordered_static_keyword_labels
+    source = <<~RUBY
+      class Rule
+        def self.combine(first:, second:)
+          first + second
+        end
+        def self.apply(x, y)
+          combine(second: x, first: y)
+        end
+      end
+    RUBY
+    result = K.new.check(source, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', result[:status], result.inspect
+    assert_includes result[:reason_codes], 'K_UNSUPPORTED'
+  end
+
+  def test_zero_parameter_frontend_target_records_no_parameter_kind
+    source = <<~RBV
+      # rubyvow: 1
+      class Rule
+        verified def self.constant() -> Integer
+          ensures result == 7
+          7
+        end
+      end
+    RBV
+    result = K.new.check_frontend(source, target: 'Rule.constant')
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal 'none', result.dig(:obligations, 0, :evidence, :emitted_target, :parameter_kind)
+  end
+
+  def test_static_helper_calls_must_match_keyword_or_positional_parameter_kind
+    keyword_helper = <<~RUBY
+      class Rule
+        def self.combine(first:, second:)
+          first + second
+        end
+        def self.apply(x, y)
+          combine(first: x, second: y)
+        end
+      end
+    RUBY
+    valid = K.new.check(keyword_helper, target: 'Rule.apply')
+    assert_equal 'CONDITIONAL', valid[:status], valid.inspect
+
+    positional_to_keyword = keyword_helper.sub('combine(first: x, second: y)', 'combine(x, y)')
+    rejected_positional = K.new.check(positional_to_keyword, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected_positional[:status], rejected_positional.inspect
+    assert_includes rejected_positional[:reason_codes], 'K_UNSUPPORTED'
+
+    positional_helper = keyword_helper.sub('first:, second:', 'first, second').sub('combine(first: x, second: y)', 'combine(first: x, second: y)')
+    rejected_keywords = K.new.check(positional_helper, target: 'Rule.apply')
+    assert_equal 'UNKNOWN', rejected_keywords[:status], rejected_keywords.inspect
+    assert_includes rejected_keywords[:reason_codes], 'K_UNSUPPORTED'
+  end
+
   def test_static_nonrecursive_helper_is_inlined_into_independent_k_and_ir_terms
     source = <<~RUBY
       class Rule
@@ -664,7 +784,7 @@ class T35KCorrespondenceTest < Minitest::Test
       correspondence = report.dig(:translation_checks, 0, :obligations, 0)
       assert_equal 'CONDITIONAL', correspondence[:status]
       assert_equal true, correspondence.dig(:evidence, :emitted_ruby_reparsed)
-      assert_equal({ class_name: 'Rule', method_name: 'apply', singleton: true, parameters: ['x'] }, correspondence.dig(:evidence, :emitted_target))
+      assert_equal({ class_name: 'Rule', method_name: 'apply', singleton: true, parameters: ['x'], parameter_kind: 'keywords' }, correspondence.dig(:evidence, :emitted_target))
       node_rows = correspondence.dig(:evidence, :translation_node_certificate)
       assert_equal 'add', node_rows.first['ast_tag']
       assert_equal '+', node_rows.first['payload']
@@ -682,7 +802,7 @@ class T35KCorrespondenceTest < Minitest::Test
       assert_match(/\A[0-9a-f]{64}\z/, coverage.fetch('emitted_prism_inventory_digest'))
       refute_equal coverage.fetch('source_prism_inventory'), coverage.fetch('emitted_prism_inventory'),
         'source and erased artifact must each keep their own exact syntax denominator'
-      assert_match(/class Rule\s+def self\.apply\(x\)/, correspondence.dig(:evidence, :emitted_ruby))
+      assert_match(/class Rule\s+def self\.apply\(x:\)/, correspondence.dig(:evidence, :emitted_ruby))
       assert_includes correspondence.dig(:evidence, :translation_source_ruby), 'record = x + 1'
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_body_digest))
       assert_match(/\A[0-9a-f]{64}\z/, correspondence.dig(:evidence, :source_k_ast_digest))

@@ -26,6 +26,8 @@ class FullKProofTest < Minitest::Test
     assert_match(/\A[0-9a-f]{64}\z/, method[:proof_digest])
     refute_includes method[:used_axioms], 'sorryAx'
     assert_includes method.fetch(:proof), 'def expectedContract : FullKContract'
+    assert_includes method.fetch(:proof), 'have hthreeWay := fullK_accept_three_way_observation_correspondence'
+    assert_includes method.fetch(:proof), 'have hbase := fullK_accept_sound'
     refute_includes method.fetch(:proof), 'allowed :=', 'accepted contract is represented as data, not a caller predicate'
 
     substituted_contract = method.fetch(:proof).sub(
@@ -120,7 +122,6 @@ class FullKProofTest < Minitest::Test
       exception RejectionError
       class ExceptionalPolicy
         verified def self.reject(value: Integer) -> Integer
-          pure
           requires value >= 0
           fails RejectionError
           ensures_on RejectionError, true
@@ -148,6 +149,35 @@ class FullKProofTest < Minitest::Test
     extra_outcome[:clauses].find { |clause| clause[:kind] == 'fails' }[:text] = 'RejectionError, TypeError'
     extra_outcome[:clauses] << { kind: 'ensures_on', exception: 'TypeError', text: 'true' }
     assert_equal 'EXCEPTION_OUTCOME_SET_MISMATCH', RubyVow::Verification::FullKProof.validate_exception_method(extra_outcome)
+
+    undeclared = Marshal.load(Marshal.dump(method))
+    undeclared[:clauses].find { |clause| clause[:kind] == 'fails' }[:text] = 'RejectionError, UndeclaredError'
+    undeclared[:clauses] << { kind: 'ensures_on', exception: 'UndeclaredError', text: 'true' }
+    assert_equal 'UNDECLARED_EXCEPTION', RubyVow::Verification::FullKProof.validate_exception_method(undeclared)
+  end
+
+  def test_pure_rejects_a_declared_exception_effect
+    source = <<~RBV
+      # rubyvow: 1
+      exception RejectionError
+      class ExceptionalPolicy
+        verified def self.reject(value: Integer) -> Integer
+          requires value >= 0
+          fails RejectionError
+          ensures_on RejectionError, true
+          raise RejectionError
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('exception-contract.rbv', source).parse
+    assert_empty parsed.errors
+    method = parsed.methods.fetch(0)
+    method[:clauses] << { kind: 'pure', text: '', line: 6 }
+    assert_equal 'CONTRADICTORY_PURE_EFFECT', RubyVow::Verification::FullKProof.validate_exception_method(method)
+
+    contradictory = source.sub('requires value >= 0', "pure\n          requires value >= 0")
+    rejected = RubyVow::Frontend::Source.new('pure-exception.rbv', contradictory).parse
+    assert_includes rejected.errors.map { |item| item[:code] }, 'CONTRADICTORY_PURE_EFFECT'
   end
 
   def test_exception_runtime_lowering_is_canonical_and_collision_checked
@@ -280,7 +310,6 @@ class FullKProofTest < Minitest::Test
       exception RejectionError
       class ExceptionRelease
         verified def self.reject(value: Integer) -> Integer
-          pure
           requires value >= 0
           fails RejectionError
           ensures_on RejectionError, value >= 0
@@ -305,7 +334,6 @@ class FullKProofTest < Minitest::Test
       exception RejectionError
       class ExceptionRelease
         verified def self.reject(value: Integer) -> Integer
-          pure
           requires value >= 0
           fails RejectionError
           ensures_on RejectionError, value < 0
@@ -548,6 +576,22 @@ class FullKProofTest < Minitest::Test
     end
   end
 
+  def test_rejects_unverified_singleton_method_that_shadows_a_verified_target
+    source = File.read(SOURCE, encoding: 'UTF-8')
+    injections = [
+      "  def self.withdraw(balance, amount); 0; end\n",
+      "  self.define_singleton_method(:withdraw) { |a,b| 0 }\n"
+    ]
+
+    injections.each do |injection|
+      changed = source.sub(/end\n\z/, injection + "end\n")
+      refute_equal source, changed
+      proof = prove_changed_source(changed)
+      assert_equal 'REJECTED', proof[:status]
+      assert_equal 'PRISM_SPEC_MISMATCH', proof.dig(:errors, 0, :code)
+    end
+  end
+
   def test_proves_a_valid_source_contract_change_with_its_new_digest
     original = File.read(SOURCE, encoding: 'UTF-8')
     changed = original.sub('requires amount > 0', 'requires amount >= 0')
@@ -742,7 +786,6 @@ class FullKProofTest < Minitest::Test
       exception RejectionError
       class MixedOutcome
         verified def self.increment(value: Integer) -> Integer
-          pure
           requires true
           ensures result == value + 1
           fails RejectionError

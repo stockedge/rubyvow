@@ -13,7 +13,7 @@ module RubyVow
     # Independent, bounded proof producer for the total integer expression K
     # subset. It reparses the contract, asks KCorrespondence to reconstruct the
     # source/IR/Ruby terms, and emits a Lean certificate consumed by
-    # fullK_accept_sound. A successful result is a proof result only; it does
+    # fullK_accept_sound and fullK_accept_three_way_observation_correspondence. A successful result is a proof result only; it does
     # not carry approval or release-promotion authority.
     module FullKProof
       module_function
@@ -740,6 +740,8 @@ module RubyVow
       end
 
       def validate_exception_method(method)
+        return 'CONTRADICTORY_PURE_EFFECT' if method[:clauses].any? { |item| item[:kind] == 'pure' } &&
+          method[:clauses].any? { |item| item[:kind] == 'fails' && item[:text] != 'none' }
         return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
         return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
         return 'INTEGER_PARAMETER_REQUIRED' if method[:params].empty?
@@ -775,6 +777,8 @@ module RubyVow
       end
 
       def validate_mixed_exception_method(method)
+        return 'CONTRADICTORY_PURE_EFFECT' if method[:clauses].any? { |item| item[:kind] == 'pure' } &&
+          method[:clauses].any? { |item| item[:kind] == 'fails' && item[:text] != 'none' }
         return 'INTEGER_RETURN_REQUIRED' unless method[:return_type] == 'Integer'
         return 'INTEGER_PARAMETERS_REQUIRED' unless method[:params].all? { |item| item[:type] == 'Integer' }
         return 'INTEGER_PARAMETER_REQUIRED' if method[:params].empty?
@@ -1074,7 +1078,21 @@ module RubyVow
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
                 (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hbase := fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hthreeWay := fullK_accept_three_way_observation_correspondence functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            rcases hbase with ⟨hcovered, hnonvacuous, hbaseCorrespondence⟩
+            rcases hthreeWay with ⟨_hthreeCovered, _hthreeNonvacuous, hcorrespondence⟩
+            refine ⟨hcovered, hnonvacuous, ?_⟩
+            intro environment hadmitted hpre
+            have hbaseObservations := hbaseCorrespondence environment hadmitted hpre
+            have hobservations := hcorrespondence environment hadmitted hpre
+            rcases hobservations with ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, hallowed, hinvalid, htotality⟩
+            refine ⟨hbaseObservations.1, ?_, ?_⟩
+            · intro outcome observed
+              exact hallowed outcome (by rw [hbaseObservations.1]; exact observed)
+            · intro htotal
+              exact htotality htotal
+
         LEAN
         [semantics, generated].join("\n")
       end
@@ -1178,7 +1196,21 @@ module RubyVow
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
                 (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hbase := fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hthreeWay := fullK_accept_three_way_observation_correspondence functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            rcases hbase with ⟨hcovered, hnonvacuous, hbaseCorrespondence⟩
+            rcases hthreeWay with ⟨_hthreeCovered, _hthreeNonvacuous, hcorrespondence⟩
+            refine ⟨hcovered, hnonvacuous, ?_⟩
+            intro environment hadmitted hpre
+            have hbaseObservations := hbaseCorrespondence environment hadmitted hpre
+            have hobservations := hcorrespondence environment hadmitted hpre
+            rcases hobservations with ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, hallowed, hinvalid, htotality⟩
+            refine ⟨hbaseObservations.1, ?_, ?_⟩
+            · intro outcome observed
+              exact hallowed outcome (by rw [hbaseObservations.1]; exact observed)
+            · intro htotal
+              exact htotality htotal
+
         LEAN
         [semantics, generated].join("\n")
       end
@@ -1321,7 +1353,21 @@ module RubyVow
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
                 (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hbase := fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hthreeWay := fullK_accept_three_way_observation_correspondence functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            rcases hbase with ⟨hcovered, hnonvacuous, hbaseCorrespondence⟩
+            rcases hthreeWay with ⟨_hthreeCovered, _hthreeNonvacuous, hcorrespondence⟩
+            refine ⟨hcovered, hnonvacuous, ?_⟩
+            intro environment hadmitted hpre
+            have hbaseObservations := hbaseCorrespondence environment hadmitted hpre
+            have hobservations := hcorrespondence environment hadmitted hpre
+            rcases hobservations with ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, hallowed, hinvalid, htotality⟩
+            refine ⟨hbaseObservations.1, ?_, ?_⟩
+            · intro outcome observed
+              exact hallowed outcome (by rw [hbaseObservations.1]; exact observed)
+            · intro htotal
+              exact htotality htotal
+
         LEAN
         [semantics, generated].join("\n")
       end
@@ -1455,7 +1501,21 @@ module RubyVow
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
                 (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hbase := fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hthreeWay := fullK_accept_three_way_observation_correspondence functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            rcases hbase with ⟨hcovered, hnonvacuous, hbaseCorrespondence⟩
+            rcases hthreeWay with ⟨_hthreeCovered, _hthreeNonvacuous, hcorrespondence⟩
+            refine ⟨hcovered, hnonvacuous, ?_⟩
+            intro environment hadmitted hpre
+            have hbaseObservations := hbaseCorrespondence environment hadmitted hpre
+            have hobservations := hcorrespondence environment hadmitted hpre
+            rcases hobservations with ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, hallowed, hinvalid, htotality⟩
+            refine ⟨hbaseObservations.1, ?_, ?_⟩
+            · intro outcome observed
+              exact hallowed outcome (by rw [hbaseObservations.1]; exact observed)
+            · intro htotal
+              exact htotality htotal
+
         LEAN
         [semantics, generated].join("\n")
       end
@@ -1545,7 +1605,21 @@ module RubyVow
                 observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
                 (∀ outcome, outcome ∈ observationsIR functions environment outputTerm → contractAllowed environment outcome) ∧
                 (policy.requiresTotal = true → terminates functions environment outputTerm)) := by
-            exact fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hbase := fullK_accept_sound functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            have hthreeWay := fullK_accept_three_way_observation_correspondence functions policy sourceTerm contract outputTerm expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+            rcases hbase with ⟨hcovered, hnonvacuous, hbaseCorrespondence⟩
+            rcases hthreeWay with ⟨_hthreeCovered, _hthreeNonvacuous, hcorrespondence⟩
+            refine ⟨hcovered, hnonvacuous, ?_⟩
+            intro environment hadmitted hpre
+            have hbaseObservations := hbaseCorrespondence environment hadmitted hpre
+            have hobservations := hcorrespondence environment hadmitted hpre
+            rcases hobservations with ⟨hkir, hiruby, hkUnique, hiUnique, hrUnique, hallowed, hinvalid, htotality⟩
+            refine ⟨hbaseObservations.1, ?_, ?_⟩
+            · intro outcome observed
+              exact hallowed outcome (by rw [hbaseObservations.1]; exact observed)
+            · intro htotal
+              exact htotality htotal
+
           #{theorem_lines.map { |line| line.sub("(hpre : #{pre_prop})", "(hpre : #{parameter_pre_prop})") }.join("\n")}
         LEAN
         [semantics, generated].join("\n")

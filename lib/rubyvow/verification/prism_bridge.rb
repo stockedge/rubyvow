@@ -41,10 +41,15 @@ module RubyVow
         source_tree = selected_body(source_ruby, target)
         output_tree = selected_body(generated_ruby, target)
         if target.is_a?(Hash)
-          expected_parameters = Array(stringify(target).fetch('parameters')).map(&:to_s)
+          target_metadata = stringify(target)
+          expected_parameters = Array(target_metadata.fetch('parameters')).map(&:to_s)
           return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'target metadata parameters differ from reparsed source') unless source_tree[1] == expected_parameters
+          expected_kind = target_metadata['parameter_kind']&.to_s
+          return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'target metadata parameter kind differs from reparsed source') if
+            expected_kind && source_tree[4] != expected_kind
         end
-        return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'source and generated target parameters differ') unless source_tree[1] == output_tree[1]
+        return rejected('PRISM_TARGET_SIGNATURE_MISMATCH', 'source and generated target parameter labels or kinds differ') unless
+          source_tree[1] == output_tree[1] && source_tree[4] == output_tree[4]
         validate_record_runtime!(source_ruby, generated_ruby, record_declarations)
         validate_exception_runtime!(source_ruby, generated_ruby, declared_exceptions)
         source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
@@ -95,6 +100,9 @@ module RubyVow
                                    record_declarations: {}, declared_exceptions: [], parameter_types: {})
         source_tree = selected_body(source_ruby, target)
         output_tree = selected_body(emitted_ruby, target)
+
+        raise ArgumentError, 'coverage source and emitted target signatures differ' unless
+          source_tree[1] == output_tree[1] && source_tree[4] == output_tree[4]
         source_view = normalize_prism_body(source_tree[0], context: normalization_context(source_tree[2], source_ruby,
           record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
         output_view = normalize_prism_body(output_tree[0], context: normalization_context(output_tree[2], emitted_ruby,
@@ -108,7 +116,7 @@ module RubyVow
         source_contract = source_rubyv && contract_metadata_from_rubyv(source_rubyv, target,
           record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
         metadata = {
-          'target' => canonical_target(target, source_tree[1]),
+          'target' => canonical_target(target, source_tree[1], parameter_kind: source_tree[4]),
           'record_declarations' => normalize_record_declarations(record_declarations),
           'declared_exceptions' => Array(declared_exceptions).map(&:to_s),
           'parameter_types' => parameter_types.to_h.transform_keys(&:to_s).transform_values(&:to_s).sort.to_h,
@@ -116,8 +124,9 @@ module RubyVow
         }
         {
           'schema' => 1,
-          'target' => canonical_target(target, source_tree[1]),
+          'target' => canonical_target(target, source_tree[1], parameter_kind: source_tree[4]),
           'source_parameters' => source_tree[1], 'emitted_parameters' => output_tree[1],
+          'source_parameter_kind' => source_tree[4], 'emitted_parameter_kind' => output_tree[4],
           'source_prism_node_count' => prism_node_count(source_tree[0]),
           'emitted_prism_node_count' => prism_node_count(output_tree[0]),
           'source_prism_inventory_digest' => Digest::SHA256.hexdigest(canonical_json(source_prism_rows)),
@@ -405,8 +414,22 @@ module RubyVow
           node.type == :def_node && node.name.to_s == method_name && node.receiver&.type == :self_node
         end
         raise ArgumentError, "target singleton method #{target} is missing" unless method
-        params = Array(method.parameters&.requireds).map { |param| param.name.to_s }
-        [method.body, params, class_node, bytes]
+        parameters = method.parameters
+        requireds = Array(parameters&.requireds)
+        keywords = Array(parameters&.keywords)
+        valid_signature = parameters.nil? || (Array(parameters.optionals).empty? && Array(parameters.posts).empty? &&
+          parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil? &&
+          !(requireds.any? && keywords.any?) && keywords.none? { |parameter| !parameter.is_a?(Prism::RequiredKeywordParameterNode) })
+        raise ArgumentError, 'target method must use required positional or required keyword parameters only' unless valid_signature
+        kind = if keywords.any?
+                 'keywords'
+               elsif requireds.any?
+                 'positional'
+               else
+                 'none'
+               end
+        params = (keywords.any? ? keywords : requireds).map { |param| param.name.to_s }
+        [method.body, params, class_node, bytes, kind]
       end
 
       def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [], parameter_types: {})
@@ -740,10 +763,10 @@ module RubyVow
         [parts.first, parts.last]
       end
 
-      def canonical_target(target, parameters)
+      def canonical_target(target, parameters, parameter_kind: nil)
         class_name, method_name = target_parts(target)
         { 'class_name' => class_name, 'method_name' => method_name, 'singleton' => true,
-          'parameters' => Array(parameters).map(&:to_s) }
+          'parameters' => Array(parameters).map(&:to_s), 'parameter_kind' => parameter_kind.to_s }
       end
 
       def normalize_record_declarations(declarations)

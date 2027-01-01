@@ -49,6 +49,60 @@ class PrismBridgeTest < Minitest::Test
     assert_equal "PRISM_TARGET_SIGNATURE_MISMATCH", rejected.dig(:errors, 0, :code)
   end
 
+  def test_required_keyword_abi_binds_exact_labels_and_kind
+    source = <<~RUBY
+      class KeywordCase
+        def self.add(left:, right:)
+          left + right
+        end
+      end
+    RUBY
+    target = { class_name: 'KeywordCase', method_name: 'add', singleton: true,
+      parameters: %w[left right], parameter_kind: 'keywords' }
+    k = [:expr, [:binary, '+', [:var, 'left'], [:var, 'right']]]
+    ir = [:expr, [:binary, '+', [:variable, 'left'], [:variable, 'right']]]
+    types = { 'left' => 'Integer', 'right' => 'Integer' }
+    selected = Bridge.selected_body(source, target)
+    assert_equal %w[left right], selected.fetch(1)
+    assert_equal 'keywords', selected.fetch(4)
+    rows = Bridge.rows_for(selected, parameter_types: types)
+    coverage = Bridge.coverage_certificate_for(source_ruby: source, emitted_ruby: source,
+      target: target, rows: rows, parameter_types: types)
+    source_rubyv = <<~RBV
+      # rubyvow: 1
+      class KeywordCase
+        verified def self.add(left: Integer, right: Integer) -> Integer
+          pure
+          requires left >= 0
+          ensures result == left + right
+          left + right
+        end
+      end
+    RBV
+    typed_coverage = Bridge.coverage_certificate_for(source_ruby: source, emitted_ruby: source,
+      target: target, rows: rows, source_rubyv: source_rubyv, parameter_types: types)
+    refute_empty typed_coverage.fetch('metadata').fetch('source_contract').fetch('parameters')
+    assert_raises(ArgumentError) do
+      Bridge.coverage_certificate_for(source_ruby: source, emitted_ruby: source, target: target,
+        rows: rows, source_rubyv: source_rubyv, parameter_types: { 'left' => 'Bool', 'right' => 'Integer' })
+    end
+    accepted = Bridge.check_artifacts(source_ruby: source, generated_ruby: source,
+      emitted_target: target, translation_node_certificate: rows, source_k_tree: k,
+      reparsed_ir_tree: ir, coverage_certificate: coverage, parameter_types: types)
+    assert_equal 'KERNEL_CHECKED', accepted.fetch(:status), accepted.inspect
+
+    wrong_labels = target.merge(parameters: %w[left other])
+    rejected_labels = Bridge.check_artifacts(source_ruby: source, generated_ruby: source,
+      emitted_target: wrong_labels, translation_node_certificate: rows, source_k_tree: k,
+      reparsed_ir_tree: ir, coverage_certificate: coverage, parameter_types: types)
+    assert_equal 'PRISM_TARGET_SIGNATURE_MISMATCH', rejected_labels.dig(:errors, 0, :code)
+
+    wrong_kind = target.merge(parameter_kind: 'positional')
+    rejected_kind = Bridge.check_artifacts(source_ruby: source, generated_ruby: source,
+      emitted_target: wrong_kind, translation_node_certificate: rows, source_k_tree: k,
+      reparsed_ir_tree: ir, coverage_certificate: coverage, parameter_types: types)
+    assert_equal 'PRISM_TARGET_SIGNATURE_MISMATCH', rejected_kind.dig(:errors, 0, :code)
+  end
   def test_changed_payload_or_output_tag_is_rejected_before_lean
     changed_payload = Marshal.load(Marshal.dump(ROWS))
     changed_payload[2][:payload] = "2"

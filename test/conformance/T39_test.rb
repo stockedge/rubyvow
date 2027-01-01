@@ -247,11 +247,27 @@ class T39InstalledCLITest < Minitest::Test
         source = File.join(root, "sample.rb")
         File.write(source, "class Sample; def self.call(x); x + 1; end; end\n")
 
-        [["init"]].each do |arguments|
-          stdout, stderr, process = invoke.call(*arguments, "--format", "json")
-          assert_equal 3, process.exitstatus, "#{arguments.first}: #{stderr} #{stdout}"
-          assert_equal "UNSUPPORTED", JSON.parse(stdout).fetch("status")
-        end
+        init_root = File.join(root, "initialized")
+        Dir.mkdir(init_root)
+        init_stdout, init_stderr, init_process = invoke.call("init", init_root, "--format", "json")
+        assert_equal 0, init_process.exitstatus, init_stderr
+        init_report = JSON.parse(init_stdout)
+        assert_equal "CREATED", init_report.fetch("status")
+        assert_equal "init", init_report.fetch("command")
+        assert_equal ["rubyvow_example.rbv"], init_report.fetch("files")
+        initialized_source = File.read(File.join(init_root, "rubyvow_example.rbv"))
+        assert_equal <<~RBV, initialized_source
+          # rubyvow: 1
+          class AccountMath
+            verified def self.withdraw(balance: Integer, amount: Integer) -> Integer
+              pure
+              requires balance >= 0 && amount > 0 && amount <= balance
+              ensures result == balance - amount
+              ensures result >= 0
+              balance - amount
+            end
+          end
+        RBV
 
         built_root = File.join(root, "built")
         build_out, build_error, build_process = invoke.call("build", source, "--output", built_root, "--format", "json")

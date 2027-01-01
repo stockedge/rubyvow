@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'prism_bridge'
+require_relative '../build'
 
 module RubyVow
   module Verification
@@ -29,7 +30,22 @@ module RubyVow
           return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_SOURCE_CLASS_SCOPE', message: 'K source normalization accepts exactly the target class and rejects extra or competing class declarations' }], reason_codes: ['K_UNSUPPORTED'] }
         end
 
-        ruby = erase_frontend_syntax(frontend.methods, class_name)
+        # The frontend's method records are useful for declarations and types,
+        # but must not be the source of the K term: rebuilding a method from
+        # them can silently omit Ruby statements the frontend did not retain.
+        # Use the same byte-preserving erasure path as build, then let `check`
+        # independently parse and validate the complete class and method AST.
+        # This binds K to what build actually emits, including ordinary Ruby
+        # statements surrounding RubyVow clauses.
+        begin
+          ruby, = Build.erase(path, source, File.basename(path.to_s).sub(/\.rbv\z/, '.rb'))
+        rescue StandardError => error
+          return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_BUILD_ERASURE_REJECTED', message: error.message }], reason_codes: ['K_UNSUPPORTED'] }
+        end
+        ruby = frontend_k_class_source(ruby, class_name, frontend)
+        unless ruby
+          return { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_BUILD_ERASURE_SCOPE', message: 'Build output contains competing or noncanonical top-level definitions outside the target class' }], reason_codes: ['K_UNSUPPORTED'] }
+        end
         exceptions = method[:clauses].select { |clause| clause[:kind] == 'fails' }.flat_map { |clause| clause[:text].split(',').map(&:strip) }
         builtin_exceptions = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
         missing_exceptions = exceptions - frontend.exceptions.keys - builtin_exceptions
@@ -48,6 +64,47 @@ module RubyVow
         result
       rescue StandardError => error
         { status: 'UNKNOWN', obligations: [], errors: [{ code: 'K_FRONTEND_LOWERING_FAILED', message: error.message }], reason_codes: ['K_UNSUPPORTED'] }
+      end
+
+      # K checks the target class in isolation, but only after independently
+      # parsing the complete Build output and accounting for every top-level
+      # generated declaration. This keeps Build's canonical record/exception
+      # support while rejecting any extra executable statement or class.
+      def frontend_k_class_source(ruby, class_name, frontend)
+        parsed = Prism.parse(ruby)
+        return nil unless parsed.success?
+        nodes = parsed.value.statements&.body || []
+        classes = nodes.select { |node| node.is_a?(Prism::ClassNode) }
+        target = classes.select do |node|
+          node.constant_path.is_a?(Prism::ConstantReadNode) && node.constant_path.name.to_s == class_name
+        end
+        return nil unless target.length == 1
+
+        allowed_records = frontend.records.to_h do |name, fields|
+          expected = "#{name} = Data.define(#{fields.map { |field| ":#{field[:name]}" }.join(', ')})"
+          [name, expected]
+        end
+        builtin_exceptions = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+        allowed_exceptions = frontend.exceptions.keys.reject { |name| builtin_exceptions.include?(name) }.to_h do |name|
+          [name, "class #{name} < StandardError\nend"]
+        end
+        nodes.each do |node|
+          next if node.equal?(target.first)
+          text = node.location.slice.strip
+          if node.is_a?(Prism::ConstantWriteNode)
+            name = node.name.to_s
+            return nil unless allowed_records.delete(name) == text
+          elsif node.is_a?(Prism::ClassNode) && node.constant_path.is_a?(Prism::ConstantReadNode)
+            name = node.constant_path.name.to_s
+            return nil unless allowed_exceptions.delete(name) == text
+          else
+            return nil
+          end
+        end
+        return nil unless allowed_records.empty? && allowed_exceptions.empty?
+        "#{target.first.location.slice}\n"
+      rescue StandardError
+        nil
       end
 
       def check(source, target:, parameter_types: {}, ir_override: nil, declared_exceptions: [], record_declarations: {}, record_field_types: {}, source_rubyv: nil, lean_timeout_seconds: nil)
@@ -84,8 +141,11 @@ module RubyVow
         method = find_method(parsed.value, original_method.name.to_s)
         @target_name = method.name.to_s
         parameters = method.parameters
-        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
-          raise ArgumentError, 'target method must use required positional parameters only'
+        unless parameters.nil? || (parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? &&
+                                   parameters.keyword_rest.nil? && parameters.block.nil? &&
+                                   !(parameters.requireds.any? && parameters.keywords.any?) &&
+                                   parameters.keywords.none? { |keyword| keyword.is_a?(Prism::OptionalKeywordParameterNode) })
+          raise ArgumentError, 'target method must use required positional or required keyword parameters only'
         end
         @static_methods = collect_static_methods(parsed.value, @target_class_name)
         @active_method_name = @target_name
@@ -112,7 +172,12 @@ module RubyVow
         source_tree = compile_sequence(method.body, nil)
         reset_inline_names
         ir_tree = compile_ir_sequence(method.body, nil)
-        params = method.parameters ? method.parameters.requireds.map { |p| p.name.to_s } : []
+        params = if method.parameters
+                   method.parameters.requireds.map { |parameter| parameter.name.to_s } +
+                     method.parameters.keywords.map { |parameter| parameter.name.to_s }
+                 else
+                   []
+                 end
         source_term = emit_source(source_tree)
         reset_inline_names if ir_override
         target_ir_tree = ir_override ? [:expr, ir_override_tree(ir_override, params: params)] : ir_tree
@@ -121,7 +186,9 @@ module RubyVow
         artifact_type = infer_ir_type(target_ir_tree, environment_types)
         raise ArgumentError, 'source and emitted Ruby artifact have incompatible K types' unless compatible_k_types?(source_type, artifact_type)
         target_term = emit_ir_ast(target_ir_tree)
-        emitted_method = "  def self.#{@target_name}(#{params.join(', ')})\n    #{emit_ruby_ast(target_ir_tree)}\n  end"
+        keyword_parameters = method.parameters && method.parameters.keywords.any?
+        emitted_parameters = params.map { |name| keyword_parameters ? "#{name}:" : name }.join(', ')
+        emitted_method = "  def self.#{@target_name}(#{emitted_parameters})\n    #{emit_ruby_ast(target_ir_tree)}\n  end"
         emitted_class = "class #{@target_class_name}\n#{emitted_method}\nend"
         emitted_ruby = [@record_runtime_source, @exception_runtime_source, emitted_class].reject(&:empty?).join("\n") + "\n"
         reparsed_ruby = Prism.parse(emitted_ruby)
@@ -144,7 +211,9 @@ module RubyVow
                       end
         lean = Lean.new.check(lean_source, timeout_seconds: lean_timeout_seconds)
         if lean[:valid]
-          emitted_target = { class_name: @target_class_name, method_name: @target_name, singleton: true, parameters: params }
+          emitted_target = { class_name: @target_class_name, method_name: @target_name, singleton: true,
+                             parameters: params,
+                             parameter_kind: params.empty? ? 'none' : (keyword_parameters ? 'keywords' : 'positional') }
           node_certificate = begin
             PrismBridge.rows_for(PrismBridge.selected_body(augmented_source, emitted_target),
               record_declarations: @record_declarations, declared_exceptions: @declared_exceptions,
@@ -608,10 +677,15 @@ module RubyVow
         raise ArgumentError, "call #{name} is not a same-class static method" unless method
         raise ArgumentError, "recursive static call #{name} is unsupported" if @static_stack.include?(name)
         parameters = method.parameters
-        unless parameters.nil? || (parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?)
-          raise ArgumentError, "static helper #{name} must use required positional parameters only"
+        unless parameters.nil? || (parameters.optionals.empty? && parameters.posts.empty? && parameters.rest.nil? &&
+                                   parameters.keyword_rest.nil? && parameters.block.nil? &&
+                                   !(parameters.requireds.any? && parameters.keywords.any?) &&
+                                   parameters.keywords.none? { |keyword| keyword.is_a?(Prism::OptionalKeywordParameterNode) })
+          raise ArgumentError, "static helper #{name} must use required positional or required keyword parameters only"
         end
-        requireds = parameters ? parameters.requireds : []
+        requireds = parameters ? parameters.requireds + parameters.keywords : []
+        keyword_only = parameters && parameters.keywords.any?
+        argument_nodes = normalize_static_call_arguments(argument_nodes, requireds, keyword_only: keyword_only)
         raise ArgumentError, "static helper #{name} arity mismatch" unless argument_nodes.length == requireds.length
         raise ArgumentError, "static helper #{name} must have a body" unless method.body
         @static_stack << name
@@ -657,6 +731,19 @@ module RubyVow
           @active_method_name = previous_scope
           @static_stack.pop
         end
+      end
+
+      def normalize_static_call_arguments(argument_nodes, requireds, keyword_only:)
+        keyword_call = argument_nodes.length == 1 && argument_nodes.first.is_a?(Prism::KeywordHashNode)
+        raise ArgumentError, 'static keyword helper requires keyword-labeled arguments' if keyword_only && !keyword_call && !requireds.empty?
+        raise ArgumentError, 'static positional helper does not accept keyword arguments' if !keyword_only && keyword_call
+        return argument_nodes unless keyword_call
+        associations = argument_nodes.first.elements
+        return argument_nodes unless associations.all? { |element| element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode) }
+        labels = associations.map { |element| element.key.value.to_s }
+        expected = requireds.map { |parameter| parameter.name.to_s }
+        raise ArgumentError, 'static keyword call labels do not match declared parameter order' unless labels == expected
+        associations.map(&:value)
       end
 
       def compile_sequence(node, continuation, renames = {})

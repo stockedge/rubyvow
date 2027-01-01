@@ -104,6 +104,8 @@ module RubyVow
       scope_by_line = scope_context_by_line(lines.length, token_by_line)
       remove = {}
       replace = {}
+      record_declarations = []
+      exception_declarations = []
       diagnostics = []
       lines.each_with_index do |line, zero_index|
         line_number = zero_index + 1
@@ -121,8 +123,47 @@ module RubyVow
         text = line.strip
         if first.type == :IDENTIFIER && %w[verified total typed checked].include?(first.value)
           match = text.match(/\A(verified|total|typed|checked)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\((.*?)\)\s*->\s*([\w:?|\[\], ]+)\s*\z/)
+          multiline_match = text.match(/\A(verified|total|typed|checked)\s+def\s+(self\.)?([a-zA-Z_]\w*[!?=]?)\(\s*\z/)
           class_match = text.match(/\Averified\s+class\s+([A-Z]\w*(?:::[A-Z]\w*)*)(?:\[[^\]]+\])?\s*\z/)
-          if match && match[1] == first.value
+          if multiline_match && multiline_match[1] == first.value
+            newline = line.end_with?("\r\n") ? "\r\n" : "\n"
+            indent = line[0...line.index(/\S/)]
+            receiver = multiline_match[2] ? "self." : ""
+            replace[line_number] = "#{indent}def #{receiver}#{multiline_match[3]}(#{newline}"
+            signature_end = zero_index + 1
+            closed = false
+            while signature_end < lines.length
+              signature_line = lines[signature_end]
+              signature_number = signature_end + 1
+              stripped_signature = signature_line.strip
+              if (closing = stripped_signature.match(/\A\)\s*->\s*[^#]+?\s*(?:#.*)?\z/))
+                closing_indent = signature_line[0...signature_line.index(/\S/)]
+                replace[signature_number] = "#{closing_indent})#{signature_line.end_with?("\r\n") ? "\r\n" : "\n"}"
+                closed = true
+                break
+              end
+              if stripped_signature.empty? || stripped_signature.start_with?("#")
+                signature_end += 1
+                next
+              end
+              code, comment = signature_line.chomp.split(/(?=\s+#)/, 2)
+              parameter = code.match(/\A(\s*)([a-z_]\w*)\s*:\s*(.+)\z/)
+              raise ArgumentError, "unsupported multiline typed parameter at line #{signature_number}" unless parameter
+              type_text = parameter[3].strip
+              comma = type_text.end_with?(",")
+              type_text = type_text.delete_suffix(",").strip
+              raise ArgumentError, "unsupported multiline typed parameter at line #{signature_number}" if type_text.empty?
+              suffix = comma ? "," : ""
+              ending = signature_line.end_with?("\r\n") ? "\r\n" : (signature_line.end_with?("\n") ? "\n" : "")
+              rendered = "#{parameter[1]}#{parameter[2]}:#{suffix}#{comment}#{ending}"
+              replace[signature_number] = rendered
+              signature_end += 1
+            end
+            raise ArgumentError, "unterminated multiline typed signature at line #{line_number}" unless closed
+            cursor = signature_end + 1
+            cursor = erase_method_clauses(lines, token_by_line, cursor, remove, line_number)
+            raise ArgumentError, "method at line #{line_number} has no closing end" if cursor >= lines.length
+          elsif match && match[1] == first.value
             params = match[4].split(",").reject { |item| item.strip.empty? }.map do |item|
               parameter = item.strip.match(/\A([a-z_]\w*)\s*:\s*.+\z/) or raise ArgumentError, "unsupported typed parameter at line #{line_number}"
               "#{parameter[1]}:"
@@ -130,39 +171,7 @@ module RubyVow
             receiver = match[2] ? "self." : ""
             newline = line.end_with?("\r\n") ? "\r\n" : "\n"
             replace[line_number] = "#{line[0...line.index(/\S/)]}def #{receiver}#{match[3]}(#{params.join(', ')})#{newline}"
-            cursor = zero_index + 1
-            while cursor < lines.length && lines[cursor].strip != "end"
-              clause_text = lines[cursor].strip
-              if clause_text.empty? || clause_text.start_with?("#")
-                cursor += 1
-                next
-              end
-              clause_word = clause_text[/\A[a-z_]+/]
-              clause_tokens = Array(token_by_line[cursor + 1]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
-              if Frontend::Source.effect_row_directive?(clause_text) && clause_tokens.first&.type == :IDENTIFIER &&
-                 %w[needs reads writes fails nondeterministic yields].include?(clause_tokens.first.value)
-                unless effect_clause?(clause_word, clause_text)
-                  raise ArgumentError, "malformed #{clause_word} effect clause at line #{cursor + 1}"
-                end
-                remove[cursor + 1] = true
-                cursor += 1
-                next
-              end
-              directive_shape = if %w[pure no_raise].include?(clause_word)
-                                  clause_tokens.length == 1
-                                else
-                                  clause_tokens.length > 1 && !%i[EQUAL LPAREN DOT].include?(clause_tokens[1].type)
-                                end
-              if %w[pure requires ensures ensures_commit ensures_rollback decreases ensures_on no_raise proof modifies assume].include?(clause_word) &&
-                 clause_tokens.first&.type == :IDENTIFIER && clause_tokens.first.value == clause_word && directive_shape
-                remove[cursor + 1] = true
-                cursor += 1
-              else
-                # Extension clauses precede the Ruby body. Once executable Ruby
-                # starts, keyword-like identifiers belong to that body.
-                break
-              end
-            end
+            cursor = erase_method_clauses(lines, token_by_line, zero_index + 1, remove, line_number)
             raise ArgumentError, "method at line #{line_number} has no closing end" if cursor >= lines.length
           elsif class_match
             newline = line.end_with?("\r\n") ? "\r\n" : "\n"
@@ -176,6 +185,24 @@ module RubyVow
               text.match?(/\A(?:invariant\s+.+|model\s+[a-z_]\w*\s*->\s*.+?\s*=\s*.+)\z/)
           remove[line_number] = true
         elsif scope.empty? && declaration_line?(first.value, text)
+          if first.value == "record"
+            match = text.sub(/\s+#.*\z/, "").match(/\Arecord\s+([A-Z]\w*)\s*\((.*)\)\z/)
+            raise ArgumentError, "malformed record declaration at line #{line_number}" unless match
+            fields = match[2].split(",", -1).map do |field|
+              field_match = field.strip.match(/\A([a-z_]\w*)\s*:\s*\S(?:.*\S)?\z/)
+              raise ArgumentError, "malformed record field at line #{line_number}" unless field_match
+              field_match[1]
+            end
+            name = match[1]
+            reserved = %w[BasicObject Class Data Exception FalseClass Float Hash Integer Kernel Module NilClass Object Regexp StandardError String Symbol TrueClass]
+            raise ArgumentError, "record #{name} conflicts with a Ruby core constant" if reserved.include?(name)
+            raise ArgumentError, "record #{name} has duplicate fields" unless fields.uniq.length == fields.length
+            record_declarations << { name: name, fields: fields, line: line_number }
+          elsif first.value == "exception"
+            match = text.sub(/\s+#.*\z/, "").match(/\Aexception\s+([A-Z]\w*(?:::[A-Z]\w*)*)\z/)
+            raise ArgumentError, "malformed exception declaration at line #{line_number}" unless match
+            exception_declarations << { name: match[1], line: line_number }
+          end
           remove[line_number] = true
         end
       end
@@ -190,6 +217,7 @@ module RubyVow
         line_map << { "generated_line" => output_lines.length, "source_line" => number }
       end
       output = output_lines.join
+      output = rewrite_typed_static_calls(output, source) if marker
       output = rewrite_unchecked_blocks(output) if rewrite_unchecked
       parsed_output = Prism.parse(output)
       unless parsed_output.success?
@@ -199,8 +227,154 @@ module RubyVow
       if (hole = implementation_hole(parsed_output.value))
         raise ArgumentError, "IMPLEMENT_HOLE at #{hole.location.start_line}:#{hole.location.start_column}: unimplemented hole is not executable"
       end
+      unless record_declarations.empty? && exception_declarations.empty?
+        output, line_map = prepend_declared_runtime(output, line_map, record_declarations, exception_declarations,
+                                                     class_names(parsed_output.value).map(&:first))
+      end
       diagnostics.concat(location_diagnostic(output))
       [output, line_map, diagnostics]
+    end
+
+    def erase_method_clauses(lines, token_by_line, cursor, remove, header_line)
+      while cursor < lines.length && lines[cursor].strip != "end"
+        clause_text = lines[cursor].strip
+        if clause_text.empty? || clause_text.start_with?("#")
+          cursor += 1
+          next
+        end
+        clause_word = clause_text[/\A[a-z_]+/]
+        clause_tokens = Array(token_by_line[cursor + 1]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+        if Frontend::Source.effect_row_directive?(clause_text) && clause_tokens.first&.type == :IDENTIFIER &&
+           %w[needs reads writes fails nondeterministic yields].include?(clause_tokens.first.value)
+          unless effect_clause?(clause_word, clause_text)
+            raise ArgumentError, "malformed #{clause_word} effect clause at line #{cursor + 1}"
+          end
+          remove[cursor + 1] = true
+          cursor += 1
+          next
+        end
+        directive_shape = if %w[pure no_raise].include?(clause_word)
+                            clause_tokens.length == 1
+                          else
+                            clause_tokens.length > 1 && !%i[EQUAL LPAREN DOT].include?(clause_tokens[1].type)
+                          end
+        if %w[pure requires ensures ensures_commit ensures_rollback decreases ensures_on no_raise proof modifies assume].include?(clause_word) &&
+           clause_tokens.first&.type == :IDENTIFIER && clause_tokens.first.value == clause_word && directive_shape
+          remove[cursor + 1] = true
+          cursor += 1
+        else
+          # Extension clauses precede the Ruby body. Once executable Ruby
+          # starts, keyword-like identifiers belong to that body.
+          break
+        end
+      end
+      raise ArgumentError, "method at line #{header_line} has no closing end" if cursor >= lines.length
+      cursor
+    end
+
+    # Runtime implementations for top-level RubyVow declarations. Every
+    # generated line maps back to the source declaration that requested it.
+    def prepend_declared_runtime(output, line_map, records, exceptions, existing_constants)
+      duplicate_record = records.group_by { |declaration| declaration.fetch(:name) }.find { |_name, entries| entries.length > 1 }
+      raise ArgumentError, "duplicate record declaration #{duplicate_record.first}" if duplicate_record
+      duplicate_exception = exceptions.group_by { |declaration| declaration.fetch(:name) }.find { |_name, entries| entries.length > 1 }
+      raise ArgumentError, "duplicate exception declaration #{duplicate_exception.first}" if duplicate_exception
+
+      record_names = records.map { |declaration| declaration.fetch(:name) }
+      exception_names = exceptions.map { |declaration| declaration.fetch(:name) }
+      unless records.empty? || (defined?(Data) && Data.respond_to?(:define))
+        raise ArgumentError, "CRuby Data.define is unavailable for immutable RubyVow records"
+      end
+      collision = (record_names + exception_names).find { |name| existing_constants.include?(name) }
+      raise ArgumentError, "declared runtime constant #{collision} collides with a Ruby class or module" if collision
+      collision = record_names.find { |name| exception_names.include?(name) }
+      raise ArgumentError, "record #{collision} collides with a declared exception" if collision
+
+      builtins = %w[ArgumentError TypeError RangeError RuntimeError StandardError NoMethodError ZeroDivisionError]
+      custom_exceptions = exception_names.reject { |name| builtins.include?(name) }
+      invalid = custom_exceptions.find { |name| !name.match?(/\A[A-Z]\w*\z/) }
+      raise ArgumentError, "custom exception #{invalid.inspect} is outside the simple declared-exception runtime subset" if invalid
+      builtin_collision = (record_names + custom_exceptions).find { |name| Object.const_defined?(name, false) }
+      raise ArgumentError, "declared runtime constant #{builtin_collision} collides with an existing Ruby constant" if builtin_collision
+
+      mapped_lines = []
+      records.sort_by { |declaration| declaration.fetch(:name) }.each do |declaration|
+        runtime = "#{declaration.fetch(:name)} = Data.define(#{declaration.fetch(:fields).map { |field| ":#{field}" }.join(', ')})"
+        mapped_lines << [runtime, declaration.fetch(:line)]
+      end
+      exceptions.sort_by { |declaration| declaration.fetch(:name) }.each do |declaration|
+        next if builtins.include?(declaration.fetch(:name))
+        mapped_lines << ["class #{declaration.fetch(:name)} < StandardError", declaration.fetch(:line)]
+        mapped_lines << ["end", declaration.fetch(:line)]
+      end
+      return [output, line_map] if mapped_lines.empty?
+
+      offset = mapped_lines.length
+      newline = output.include?("\r\n") ? "\r\n" : "\n"
+      runtime = mapped_lines.map(&:first).join(newline) + newline
+      output_lines = output.lines
+      header_count = output_lines.take_while { |line| line.strip.empty? || line.lstrip.start_with?("#") }.length
+      header = output_lines.first(header_count).join
+      body = output_lines.drop(header_count).join
+      separator = !header.empty? && !header.end_with?("\n", "\r")
+      runtime_start_line = header.count("\n") + (separator ? 2 : 1)
+      insertion = (separator ? newline : "") + runtime
+      runtime_map = mapped_lines.each_with_index.map do |(_text, source_line), index|
+        { "generated_line" => runtime_start_line + index, "source_line" => source_line }
+      end
+      shifted_map = line_map.map do |entry|
+        generated_line = entry.fetch("generated_line")
+        generated_line += offset if generated_line >= runtime_start_line
+        entry.merge("generated_line" => generated_line)
+      end
+      [header + insertion + body, (runtime_map + shifted_map).sort_by { |entry| entry.fetch("generated_line") }]
+    end
+
+    # Typed RubyVow method headers declare keyword parameters, while the
+    # dialect body commonly uses the concise positional form for same-class
+    # calls (for example `bump(x)`). Convert only calls that resolve to a
+    # declared static method in the same class. Public method definitions keep
+    # their keyword ABI, and unrelated/dynamic Ruby calls remain untouched.
+    def rewrite_typed_static_calls(output, source)
+      frontend = Frontend::Source.new('build.rbv', source).parse
+      return output unless frontend.errors.empty?
+      signatures = frontend.methods.select { |method| method[:singleton] }.group_by do |method|
+        [method[:class_name], method[:name]]
+      end
+      return output if signatures.empty?
+
+      parsed = Prism.parse(output)
+      return output unless parsed.success?
+      replacements = []
+      walk = lambda do |node, current_class, singleton_scope|
+        if node.is_a?(Prism::ClassNode) && node.constant_path.is_a?(Prism::ConstantReadNode)
+          current_class = node.constant_path.name.to_s
+          singleton_scope = false
+        elsif node.is_a?(Prism::DefNode)
+          singleton_scope = node.receiver.is_a?(Prism::SelfNode)
+        elsif node.is_a?(Prism::CallNode) && singleton_scope && current_class &&
+              (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode) ||
+               node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver.name.to_s == current_class)
+          candidates = signatures[[current_class, node.name.to_s]]
+          args = node.arguments&.arguments || []
+          if candidates && candidates.length == 1 && args.length == candidates.first[:params].length &&
+             args.none? { |argument| argument.is_a?(Prism::SplatNode) || argument.is_a?(Prism::KeywordHashNode) }
+            params = candidates.first[:params].map { |parameter| parameter[:name] }
+            next unless params.length == args.length
+            params.zip(args).each do |name, argument|
+              replacements << [argument.location.start_offset, "#{name}: "]
+            end
+          end
+        end
+        node.child_nodes.compact.each { |child| walk.call(child, current_class, singleton_scope) } if node.respond_to?(:child_nodes)
+      end
+      walk.call(parsed.value, nil, false)
+      return output if replacements.empty?
+      bytes = output.b
+      replacements.sort_by(&:first).reverse_each do |start_offset, rendered|
+        bytes[start_offset...start_offset] = rendered.b
+      end
+      bytes.force_encoding(output.encoding)
     end
 
     # `unchecked do` is a dialect marker. `nil.then` yields exactly one nil,

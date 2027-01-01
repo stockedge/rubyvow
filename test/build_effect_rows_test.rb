@@ -6,6 +6,101 @@ require "json"
 require_relative "../lib/rubyvow/build"
 
 class RubyVowBuildEffectRowsTest < Minitest::Test
+  def test_build_emits_record_and_exception_runtime_declarations
+    Dir.mktmpdir("rubyvow-build-runtime-declarations") do |root|
+      input = File.join(root, "runtime.rbv")
+      output = File.join(root, "out")
+      File.write(input, <<~'RBV')
+        #!/usr/bin/env ruby
+        # frozen_string_literal: true
+        # rubyvow: 2.0
+        record Point(x: Integer, y: Integer)
+        exception RejectionError
+        class RuntimeDeclarations
+          def self.point
+            Point.new(2, 3)
+          end
+          def self.reject
+            raise RejectionError
+          end
+          def self.literal_is_frozen
+            "sample".frozen?
+          end
+        end
+      RBV
+
+      RubyVow::Build.build(inputs: [input], output: output)
+      generated_path = File.join(output, "runtime.rb")
+      generated = File.read(generated_path)
+      assert_equal "#!/usr/bin/env ruby\n", generated.lines[0]
+      assert_equal "# frozen_string_literal: true\n", generated.lines[1]
+      assert_includes generated, "Point = Data.define(:x, :y)"
+      assert_includes generated, "class RejectionError < StandardError\nend"
+      load generated_path
+      point = RuntimeDeclarations.point
+      assert_equal [2, 3], [point.x, point.y]
+      assert RuntimeDeclarations.literal_is_frozen
+      error = assert_raises(RejectionError) { RuntimeDeclarations.reject }
+      assert_instance_of RejectionError, error
+
+      map = JSON.parse(File.read(File.join(output, "rubyvow-map.json")))
+      line_map = map.dig("files", 0, "line_map")
+      assert_equal [[1, 1], [2, 2], [3, 4], [4, 5], [5, 5]],
+        line_map.first(5).map { |entry| [entry.fetch("generated_line"), entry.fetch("source_line")] }
+    end
+  end
+
+  def test_erase_multiline_typed_signature_keeps_keyword_abi_and_locations
+    Dir.mktmpdir("rubyvow-build-multiline-signature") do |root|
+      input = File.join(root, "multiline.rbv")
+      source = <<~'RBV'
+        # rubyvow: 1
+        class MultilineBuildGenerated
+          verified def self.sum(
+            left: Integer,
+            right: Integer
+          ) -> Integer
+            ensures result == left + right
+            left + right
+          end
+        end
+      RBV
+      File.write(input, source)
+
+      generated, line_map, = RubyVow::Build.erase(input, source, "multiline.rb")
+      assert Prism.parse(generated).success?
+      assert_includes generated, "def self.sum(\n    left:,\n    right:\n  )"
+      assert_equal [2, 3, 4, 5, 6, 8, 9, 10], line_map.map { |entry| entry.fetch("source_line") }
+      assert_equal (1..8).to_a, line_map.map { |entry| entry.fetch("generated_line") }
+
+      generated_path = File.join(root, "multiline.rb")
+      File.write(generated_path, generated)
+      load generated_path
+      assert_equal 9, MultilineBuildGenerated.sum(left: 4, right: 5)
+      assert_raises(ArgumentError) { MultilineBuildGenerated.sum(4, 5) }
+    end
+  end
+
+  def test_build_rejects_runtime_constant_collisions_and_duplicate_declarations
+    cases = {
+      "record String(value: Integer)" => /conflicts with a Ruby core constant/,
+      "exception Object" => /collides with an existing Ruby constant/,
+      "record Duplicate(value: Integer)\nrecord Duplicate(value: Integer)" => /duplicate record declaration/,
+      "record Duplicate(value: Integer, value: String)" => /duplicate fields/,
+      "exception DuplicateError\nexception DuplicateError" => /duplicate exception declaration/
+    }
+    cases.each do |declarations, expected_error|
+      Dir.mktmpdir("rubyvow-build-invalid-runtime") do |root|
+        input = File.join(root, "bad.rbv")
+        output = File.join(root, "out")
+        File.write(input, "# rubyvow: 2.0\n#{declarations}\nclass InvalidRuntime; end\n")
+        error = assert_raises(ArgumentError, declarations) { RubyVow::Build.build(inputs: [input], output: output) }
+        assert_match(expected_error, error.message, declarations)
+        refute File.exist?(output)
+      end
+    end
+  end
+
   def test_build_erases_static_effect_rows_and_preserves_runtime_operations
     Dir.mktmpdir("rubyvow-build-effect-rows") do |root|
       input = File.join(root, "effects.rbv")

@@ -189,7 +189,6 @@ class T52ClosedProofAndFeasibilityTest < Minitest::Test
       # rubyvow: 1
       class T52ExternalExit
         verified def self.fail_if_called(n: Integer) -> Integer
-          pure
           requires n >= 0
           fails ArgumentError
           ensures_on ArgumentError, n >= 0
