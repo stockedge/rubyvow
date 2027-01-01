@@ -140,6 +140,42 @@ def toK : BridgeExpr → _root_.KExpr
   | .raise exception => .raise exception
   | .return value => .return (toK value)
 
+/-- Structural interpretation of the independently reparsed generated AST in
+    the closed Ruby expression model. This map is intentionally exhaustive over
+    BridgeExpr; unsupported Prism syntax never reaches this datatype. -/
+def toRuby : BridgeExpr → _root_.RubyExpr
+  | .integer value => .integer value
+  | .boolean value => .boolean value
+  | .nil => .nil
+  | .variable name => .variable name
+  | .sequence name value body => .bind name (toRuby value) (toRuby body)
+  | .add left right => .add (toRuby left) (toRuby right)
+  | .subtract left right => .subtract (toRuby left) (toRuby right)
+  | .multiply left right => .multiply (toRuby left) (toRuby right)
+  | .negate value => .negate (toRuby value)
+  | .equal left right => .equal (toRuby left) (toRuby right)
+  | .notEqual left right => .notEqual (toRuby left) (toRuby right)
+  | .less left right => .less (toRuby left) (toRuby right)
+  | .lessEqual left right => .lessEqual (toRuby left) (toRuby right)
+  | .greater left right => .greater (toRuby left) (toRuby right)
+  | .greaterEqual left right => .greaterEqual (toRuby left) (toRuby right)
+  | .not value => .not (toRuby value)
+  | .andThen left right => .andThen (toRuby left) (toRuby right)
+  | .orElse left right => .orElse (toRuby left) (toRuby right)
+  | .branch condition yes no => .branch (toRuby condition) (toRuby yes) (toRuby no)
+  | .first value => .first (toRuby value)
+  | .second value => .second (toRuby value)
+  | .pair left right => .pair (toRuby left) (toRuby right)
+  | .call name argument => .call name (toRuby argument)
+  | .raise exception => .raise exception
+  | .return value => .return (toRuby value)
+
+/-- The K lowering and IR erasure agree structurally with the direct generated
+    AST interpretation for every admitted BridgeExpr constructor. -/
+theorem erased_lower_toRuby (expression : BridgeExpr) :
+    _root_.eraseIR (_root_.lower (toK expression)) = toRuby expression := by
+  induction expression <;> simp [toK, toRuby, _root_.lower, _root_.eraseIR, *]
+
 structure NodeRow where
   path : List Nat
   childPaths : List (List Nat)
@@ -222,6 +258,34 @@ theorem translation_certificate_sound (certificate : TranslationCertificate)
   · rw [← sourceK, ← outputIR, same]
     exact _root_.eval_preserved functions environment (toK certificate.output)
   · exact _root_.erased_preserved functions environment certificate.outputIR
+
+/-- The independently represented source and generated-AST terms have the same
+    modeled observation after the checked source-to-K and generated-AST-to-IR
+    derivations are composed. `evalRuby` is RubyVow's closed erased-IR model;
+    this theorem does not establish correspondence with arbitrary CRuby code. -/
+theorem translation_certificate_source_generated_ast_observations
+    (certificate : TranslationCertificate)
+    (hvalid : certificateValid certificate) (functions : _root_.StaticCall)
+    (environment : _root_.Environment) :
+    _root_.RubyVow.Soundness.observationsK functions environment certificate.sourceK =
+      _root_.RubyVow.Soundness.observationsRuby functions environment (toRuby certificate.output) := by
+  rcases translation_certificate_sound certificate hvalid functions environment with
+    ⟨sourceToIR, irToErasure⟩
+  have lowered : _root_.lower (toK certificate.output) = certificate.outputIR := hvalid.2.2.1
+  have erasureIsGeneratedAst : _root_.eraseIR certificate.outputIR = toRuby certificate.output := by
+    rw [← lowered]
+    exact erased_lower_toRuby certificate.output
+  have sourceToGeneratedAst :
+      _root_.evalK functions environment certificate.sourceK =
+        _root_.evalRuby functions environment (toRuby certificate.output) := by
+    calc
+      _root_.evalK functions environment certificate.sourceK =
+          _root_.evalIR functions environment certificate.outputIR := sourceToIR
+      _ = _root_.evalRuby functions environment (_root_.eraseIR certificate.outputIR) := irToErasure
+      _ = _root_.evalRuby functions environment (toRuby certificate.output) :=
+          congrArg (_root_.evalRuby functions environment) erasureIsGeneratedAst
+  unfold _root_.RubyVow.Soundness.observationsK _root_.RubyVow.Soundness.observationsRuby
+  exact congrArg (fun outcome => [outcome]) sourceToGeneratedAst
 
 /-- Compose the independent AST translation certificate with the full-K
     acceptance theorem.  This closes the boundary from the checked K source
@@ -306,5 +370,52 @@ theorem fullK_accept_with_translation_sound
     have allowedInvalid := allowed _ invalidK
     simp [_root_.RubyVow.Soundness.fullKAllowed] at allowedInvalid
   · exact total
+
+/-- Add the direct source-to-generated-AST observation equality to the accepted
+    Full-K result. The equality is derived from the checked bridge certificate,
+    not supplied as an acceptance premise. -/
+theorem fullK_accept_with_source_generated_ast_correspondence
+    (translation : TranslationCertificate)
+    (translationValid : certificateValid translation)
+    (functions : _root_.StaticCall)
+    (policy : _root_.RubyVow.Soundness.FullKPolicy)
+    (contract : _root_.RubyVow.Soundness.FullKContract)
+    (expectedTargets : List String)
+    (expectedSource : _root_.KExpr)
+    (expectedContract : _root_.RubyVow.Soundness.FullKContract)
+    (expectedShapes : List (String × _root_.RubyVow.Soundness.KShape))
+    (expectedTotal : Bool)
+    (certificate : _root_.RubyVow.Soundness.FullKCertificate functions policy
+      translation.sourceK contract translation.outputIR)
+    (accepted : _root_.RubyVow.Soundness.fullKAccept policy expectedTargets
+      expectedSource expectedContract expectedShapes expectedTotal
+      translation.sourceK contract translation.outputIR certificate = true) :
+    (_root_.RubyVow.Soundness.fullKCovers policy certificate ∧
+      (∃ environment, policy.admitted environment ∧
+        _root_.RubyVow.Soundness.fullKPre functions contract environment) ∧
+      (∀ environment, policy.admitted environment →
+        _root_.RubyVow.Soundness.fullKPre functions contract environment →
+        (_root_.RubyVow.Soundness.observationsK functions environment translation.sourceK =
+            _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR ∧
+         _root_.RubyVow.Soundness.observationsIR functions environment translation.outputIR =
+            _root_.RubyVow.Soundness.observationsRuby functions environment
+              (_root_.eraseIR translation.outputIR) ∧
+         (∀ outcome, outcome ∈ _root_.RubyVow.Soundness.observationsRuby functions environment
+              (_root_.eraseIR translation.outputIR) →
+            _root_.RubyVow.Soundness.fullKAllowed functions contract environment outcome) ∧
+         _root_.Outcome.invalid ∉ _root_.RubyVow.Soundness.observationsRuby functions environment
+            (_root_.eraseIR translation.outputIR) ∧
+         (policy.requiresTotal = true →
+            _root_.RubyVow.Soundness.terminates functions environment translation.outputIR)))) ∧
+    (∀ environment, policy.admitted environment →
+      _root_.RubyVow.Soundness.fullKPre functions contract environment →
+      _root_.RubyVow.Soundness.observationsK functions environment translation.sourceK =
+        _root_.RubyVow.Soundness.observationsRuby functions environment (toRuby translation.output)) := by
+  constructor
+  · exact fullK_accept_with_translation_sound translation translationValid functions policy contract
+      expectedTargets expectedSource expectedContract expectedShapes expectedTotal certificate accepted
+  · intro environment _admitted _precondition
+    exact translation_certificate_source_generated_ast_observations translation translationValid
+      functions environment
 
 end RubyVow.PrismBridge

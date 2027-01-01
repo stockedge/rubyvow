@@ -138,6 +138,29 @@ class PrismBridgeTest < Minitest::Test
     assert_equal "LEAN_BRIDGE_REJECTED", ir_result.dig(:errors, 0, :code)
   end
 
+  def test_independently_reparsed_generated_ast_mutation_is_rejected
+    source = <<~RUBY
+      class GeneratedAstCase
+        def self.run(n)
+          n + 1
+        end
+      end
+    RUBY
+    generated = source.sub("n + 1", "n + 2")
+    refute_equal source, generated
+    target = { class_name: "GeneratedAstCase", method_name: "run", singleton: true, parameters: ["n"] }
+    rows = Bridge.rows_for(Bridge.selected_body(source, target))
+
+    result = Bridge.check_artifacts(
+      source_ruby: source, generated_ruby: generated, emitted_target: target,
+      translation_node_certificate: rows,
+      source_k_tree: [:expr, [:binary, "+", [:var, "n"], [:int, 1]]],
+      reparsed_ir_tree: [:expr, [:binary, "+", [:variable, "n"], [:integer, 1]]])
+
+    assert_equal "REJECTED", result.fetch(:status), result.inspect
+    assert_equal "PRISM_RESULT_SUBSTITUTED", result.dig(:errors, 0, :code)
+  end
+
   def test_missing_parent_child_or_duplicate_path_is_rejected
     broken = Marshal.load(Marshal.dump(ROWS))
     broken[0][:child_paths] = [[0], [2]]

@@ -1645,17 +1645,20 @@ module RubyVow
             simp [certificateValid, rubyvowTranslation, rubyvowBridgeSource, rubyvowBridgeOutput, sourceTerm, outputTerm,
               toK, lower, flatten, flattenAt, rowAt]
           theorem rubyvowFullKTranslationComposition :
-              fullKCovers policy certificate ∧
-              (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+              (fullKCovers policy certificate ∧
+               (∃ environment, policy.admitted environment ∧ fullKPre functions contract environment) ∧
+               (∀ environment, policy.admitted environment → fullKPre functions contract environment →
+                 (observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
+                  observationsIR functions environment outputTerm =
+                    observationsRuby functions environment (eraseIR outputTerm) ∧
+                  (∀ outcome, outcome ∈ observationsRuby functions environment (eraseIR outputTerm) →
+                    fullKAllowed functions contract environment outcome) ∧
+                  Outcome.invalid ∉ observationsRuby functions environment (eraseIR outputTerm) ∧
+                  (policy.requiresTotal = true → terminates functions environment outputTerm)))) ∧
               (∀ environment, policy.admitted environment → fullKPre functions contract environment →
-                (observationsK functions environment sourceTerm = observationsIR functions environment outputTerm ∧
-                 observationsIR functions environment outputTerm =
-                   observationsRuby functions environment (eraseIR outputTerm) ∧
-                 (∀ outcome, outcome ∈ observationsRuby functions environment (eraseIR outputTerm) →
-                   fullKAllowed functions contract environment outcome) ∧
-                 Outcome.invalid ∉ observationsRuby functions environment (eraseIR outputTerm) ∧
-                 (policy.requiresTotal = true → terminates functions environment outputTerm))) := by
-            exact fullK_accept_with_translation_sound rubyvowTranslation rubyvowTranslationValid
+                observationsK functions environment sourceTerm =
+                  observationsRuby functions environment (toRuby rubyvowBridgeOutput)) := by
+            exact fullK_accept_with_source_generated_ast_correspondence rubyvowTranslation rubyvowTranslationValid
               functions policy contract expectedTargets expectedSource expectedContract expectedShapes
               expectedTotal certificate accepted
         LEAN

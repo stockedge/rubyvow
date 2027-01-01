@@ -28,6 +28,9 @@ class FullKProofTest < Minitest::Test
     assert_includes method.fetch(:proof), 'def expectedContract : FullKContract'
     assert_includes method.fetch(:proof), 'have hthreeWay := fullK_accept_three_way_observation_correspondence'
     assert_includes method.fetch(:proof), 'have hbase := fullK_accept_sound'
+    assert_includes method.fetch(:proof), 'translation_certificate_source_generated_ast_observations'
+    assert_includes method.fetch(:proof), 'fullK_accept_with_source_generated_ast_correspondence'
+    assert_includes method.fetch(:proof), 'observationsK functions environment sourceTerm ='
     refute_includes method.fetch(:proof), 'allowed :=', 'accepted contract is represented as data, not a caller predicate'
 
     substituted_contract = method.fetch(:proof).sub(
