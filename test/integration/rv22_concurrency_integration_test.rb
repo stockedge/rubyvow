@@ -16,15 +16,18 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     Dir.chdir(app_root)
     require File.join(app_root, "config/environment")
     require "rubyvow"
+    require "rubyvow/runtime/concurrency_model"
     expected_gem = ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
     expected_root = File.realpath(expected_gem || ENV.fetch("RUBYVOW_SOURCE_LIB"))
-    rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }.map { |path| File.realpath(path) }
+    rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/lib/rubyvow/") || path.include?("\\lib\\rubyvow\\") }.map { |path| File.realpath(path) }
     abort "RubyVow feature escaped installed gem: #{rubyvow_features.inspect}" if
       rubyvow_features.empty? || rubyvow_features.any? { |path| !path.start_with?(expected_root + File::SEPARATOR) }
     label = expected_gem ? "GEM_ROOT=#{expected_root}" : "SOURCE_LIB=#{expected_root}"
     puts "RUBYVOW_LOAD_AUDIT=PASS #{label} FEATURES=#{rubyvow_features.length}"
     require "thread"
     require "fiber"
+    require "timeout"
+    bounded_pop = ->(queue, label) { Timeout.timeout(15, Timeout::Error, "timed out waiting for #{label}") { queue.pop } }
     ActiveRecord::Base.establish_connection(pg_url)
     ActiveRecord::Base.connection.create_schema(schema)
     at_exit do
@@ -52,13 +55,13 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
           previous = connection.select_value("SELECT value FROM race_counters").to_i
           connection_ids << connection.select_value("SELECT pg_backend_pid()").to_i
           reads << true
-          release.pop
+          bounded_pop.call(release, "database writer release")
           connection.execute("UPDATE race_counters SET value = #{previous + 1}")
         end
       end
     end
-    2.times { reads.pop }
-    actual_connections = 2.times.map { connection_ids.pop }.uniq.length
+    2.times { bounded_pop.call(reads, "database read barrier") }
+    actual_connections = 2.times.map { bounded_pop.call(connection_ids, "database connection id") }.uniq.length
     abort "lost-update control did not use two database connections: #{actual_connections}" unless actual_connections == 2
     release << true
     release << true
@@ -74,16 +77,50 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
       Thread.new do
         pool.with_connection do |connection|
           ready << true
-          go.pop
+          bounded_pop.call(go, "atomic update release")
           connection.execute("UPDATE race_counters SET value = value + 1")
         end
       end
     end
-    2.times { ready.pop }
+    2.times { bounded_pop.call(ready, "atomic update barrier") }
     2.times { go << true }
     synchronized.each(&:value)
     atomic_value = pool.with_connection { |connection| connection.select_value("SELECT value FROM race_counters").to_i }
     abort "atomic synchronization lost an update: #{atomic_value}" unless atomic_value == 2
+
+    # Reproduce the same lost update in Ruby threads with an exact event witness.
+    model = RubyVow::Runtime::ConcurrencyModel
+    explored = model.interleavings({ "A" => %w[read write done], "B" => %w[read write done] }, limit: 20)
+    abort "three-event interleaving enumeration incomplete" unless explored["status"] == "COMPLETE" && explored["explored"] == 20
+    counterexamples = model.interleavings({ "A" => %w[read write], "B" => %w[read write] }, limit: 6)
+    abort "two-event counterexample enumeration incomplete" unless counterexamples["status"] == "COMPLETE" && counterexamples["explored"] == 6
+    lost_update_schedules = counterexamples.fetch("schedules").select { |events| model.replay_increment(events)["lost_update"] }
+    abort "lost-update schedule count changed: #{lost_update_schedules.length}" unless lost_update_schedules.length == 4
+    witness = lost_update_schedules.first
+    abort "model counterexample missing" unless witness
+    replay = model.replay_increment_in_threads(witness, timeout_seconds: 15)
+    shared_counter = replay["shared_value"]
+    unprotected = replay["synchronization"]
+    abort "Ruby lost-update witness did not replay" unless replay["status"] == "REPLAYED" && replay["lost_update"] && shared_counter == 1
+    abort "unsynchronized shared counter was not diagnosed" unless unprotected["status"] == "REFUTED"
+
+    mutex_counter = 0
+    mutex_accesses = Queue.new
+    counter_mutex = Mutex.new
+    safe_threads = %w[A B].map do |actor|
+      Thread.new do
+        counter_mutex.synchronize do
+          previous = mutex_counter
+          mutex_accesses << { "actor" => actor, "location" => "ruby_counter", "operation" => "read", "lock" => "counter_mutex" }
+          mutex_counter = previous + 1
+          mutex_accesses << { "actor" => actor, "location" => "ruby_counter", "operation" => "write", "lock" => "counter_mutex" }
+        end
+      end
+    end
+    safe_threads.each(&:value)
+    safe_accesses = 4.times.map { mutex_accesses.pop }
+    synchronization = model.audit_shared_accesses(safe_accesses)
+    abort "Mutex-protected increment or synchronization audit failed" unless mutex_counter == 2 && synchronization["status"] == "PASS"
 
     mutex = Mutex.new
     value = 0
@@ -92,6 +129,12 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     abort "Thread/Mutex control failed" unless value == 200
     fiber = Fiber.new { Fiber.yield(:paused); :resumed }
     abort "Fiber yield/resume control failed" unless fiber.resume == :paused && fiber.resume == :resumed
+    fiber_events = []
+    fiber_a = Fiber.new { fiber_events << "A:start"; Fiber.yield; fiber_events << "A:finish" }
+    fiber_b = Fiber.new { fiber_events << "B:start"; Fiber.yield; fiber_events << "B:finish" }
+    [fiber_a, fiber_b, fiber_a, fiber_b].each(&:resume)
+    abort "Fiber schedule interleaving/replay control failed" unless
+      fiber_events == %w[A:start B:start A:finish B:finish]
 
     ractor_value = Ractor.new([2, 3].freeze) { |numbers| numbers.sum }.take
     abort "Ractor immutable transfer failed" unless ractor_value == 5
@@ -107,35 +150,48 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
     end
     abort "Ractor move did not invalidate source" unless receiver_length == 2 && moved_error
 
-    # A bounded scheduler consumes all legal interleavings only under its cap.
-    def interleavings(left, right, prefix = [], result = [])
-      if left.empty? && right.empty?
-        result << prefix
-      else
-        interleavings(left.drop(1), right, prefix + [left.first], result) unless left.empty?
-        interleavings(left, right.drop(1), prefix + [right.first], result) unless right.empty?
+    # Reproduce a lock-order cycle using real Mutex contention without blocking
+    # forever; try_lock records the two waits for the independent event audit.
+    lock_one = Mutex.new
+    lock_two = Mutex.new
+    lock_ready = Queue.new
+    lock_release = Queue.new
+    lock_probed = Queue.new
+    lock_probe_release = Queue.new
+    lock_events = Queue.new
+    lock_threads = [["A", lock_one, lock_two, "L1", "L2"], ["B", lock_two, lock_one, "L2", "L1"]].map do |actor, own, other, own_name, other_name|
+      Thread.new do
+        own.lock
+        lock_events << { "actor" => actor, "lock" => own_name, "operation" => "acquire" }
+        lock_ready << actor
+        begin
+          bounded_pop.call(lock_release, "lock probe release #{actor}")
+          if other.try_lock
+            other.unlock
+            lock_events << { "actor" => actor, "lock" => other_name, "operation" => "unexpected_acquire" }
+          else
+            lock_events << { "actor" => actor, "lock" => other_name, "operation" => "request" }
+          end
+          lock_probed << actor
+          bounded_pop.call(lock_probe_release, "lock probe completion #{actor}")
+        ensure
+          own.unlock if own.owned?
+          other.unlock if other.owned?
+        end
       end
-      result
     end
-    schedules = interleavings(%w[A1 A2 A3], %w[B1 B2 B3])
-    abort "schedule count mismatch" unless schedules.length == 20
-    search_status = schedules.length > 5 ? "UNKNOWN:SEARCH_TRUNCATED" : "COMPLETE"
-    abort "bounded search truncation was accepted as complete" unless search_status == "UNKNOWN:SEARCH_TRUNCATED"
+    2.times { bounded_pop.call(lock_ready, "lock ownership barrier") }
+    2.times { lock_release << true }
+    2.times { bounded_pop.call(lock_probed, "opposing lock probe") }
+    2.times { lock_probe_release << true }
+    lock_threads.each(&:value)
+    deadlock = model.lock_order_cycle(4.times.map { |index| bounded_pop.call(lock_events, "lock-order event #{index + 1}") })
+    valid_cycle = [%w[A B A], %w[B A B]].include?(deadlock["cycle"])
+    abort "real Mutex lock-order cycle was not detected" unless deadlock["status"] == "REFUTED" && valid_cycle
 
-    lock_events = [[:acquire, "A", "L1"], [:acquire, "B", "L2"],
-                   [:request, "A", "L2"], [:request, "B", "L1"]]
-    held = {}
-    wait_for = Hash.new { |hash, key| hash[key] = [] }
-    lock_events.each do |kind, thread, lock|
-      if kind == :request && held.key?(lock) && held.fetch(lock) != thread
-        wait_for[thread] << held.fetch(lock)
-      else
-        held[lock] = thread
-      end
-    end
-    cycle = wait_for["A"].include?("B") && wait_for["B"].include?("A")
-    abort "lock-order cycle control failed" unless cycle
-    puts "THREAD_MUTEX=PASS FIBER=PASS RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS LOST_UPDATE=#{lost_update} DB_CONNECTIONS=#{actual_connections} ATOMIC=#{atomic_value} LOCK_CYCLE=REFUTED SCHEDULES=#{schedules.length} SEARCH=#{search_status}"
+    truncated = model.interleavings({ "A" => %w[read write done], "B" => %w[read write done] }, limit: 5)
+    abort "bounded search truncation was accepted as complete" unless truncated["status"] == "UNKNOWN:SEARCH_TRUNCATED" && !truncated["complete"]
+    puts "THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=#{lost_update} DB_CONNECTIONS=#{actual_connections} DB_ATOMIC=#{atomic_value} THREAD_LOST_UPDATE=#{shared_counter} THREAD_COUNTEREXAMPLE=#{replay['status']} SYNCHRONIZATION=#{synchronization['status']} LOCK_CYCLE=#{deadlock['status']} SCHEDULES=#{explored['explored']} RMW_SCHEDULES=#{counterexamples['explored']} LOST_UPDATE_SCHEDULES=#{lost_update_schedules.length} SEARCH=#{truncated['status']}"
   RUBY
 
   def test_real_thread_fiber_ractor_and_postgresql_interleaving_controls
@@ -154,9 +210,11 @@ class RV22ConcurrencyIntegrationTest < Minitest::Test
         child_env["RUBYVOW_SOURCE_LIB"] = source_lib
         ruby_args.concat(["-I", source_lib])
       end
-      out, err, status = Open3.capture3(child_env, *ruby_args, "-e", HARNESS, app, pg_url, schema)
+      harness_path = File.join(tmp, "rv22_harness.rb")
+      File.write(harness_path, HARNESS)
+      out, err, status = Open3.capture3(child_env, *ruby_args, harness_path, app, pg_url, schema)
       assert status.success?, "real concurrency harness failed:\n#{err}\n#{out}"
-      assert_match(/THREAD_MUTEX=PASS FIBER=PASS RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS LOST_UPDATE=1 DB_CONNECTIONS=2 ATOMIC=2 LOCK_CYCLE=REFUTED SCHEDULES=20 SEARCH=UNKNOWN:SEARCH_TRUNCATED/, out)
+      assert_match(/THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS RACTOR_MOVE=PASS DB_LOST_UPDATE=1 DB_CONNECTIONS=2 DB_ATOMIC=2 THREAD_LOST_UPDATE=1 THREAD_COUNTEREXAMPLE=REPLAYED SYNCHRONIZATION=PASS LOCK_CYCLE=REFUTED SCHEDULES=20 RMW_SCHEDULES=6 LOST_UPDATE_SCHEDULES=4 SEARCH=UNKNOWN:SEARCH_TRUNCATED/, out)
       puts out.strip
     end
   end
