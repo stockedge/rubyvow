@@ -50,6 +50,8 @@ module RubyVow
     CHECKER_FILES = %w[
       lib/rubyvow/acceptance.rb lib/rubyvow/adapters/rubylemma.rb lib/rubyvow/build.rb lib/rubyvow/cli.rb
       lib/rubyvow/consumers.rb lib/rubyvow/core.rb lib/rubyvow/dependency_closure.rb
+      lib/rubyvow/soundness/mutation_corpus.rb lib/rubyvow/soundness/protected_receipt.rb
+      lib/rubyvow/soundness/protected_source_baseline.rb
       lib/rubyvow/evidence.rb lib/rubyvow/evidence_checker.rb lib/rubyvow/ledger.rb lib/rubyvow/lsp.rb
       lib/rubyvow/spec_diff.rb lib/rubyvow/spec_packages.rb lib/rubyvow/version.rb
       lib/rubyvow/rails/active_record.rb lib/rubyvow/rails/snapshot.rb
