@@ -376,7 +376,7 @@ class TrustedCandidateReplayTest < Minitest::Test
     end
   end
 
-  def test_protected_scope_allows_reordering_and_one_to_multiple_equivalent_call_sites
+  def test_protected_scope_accepts_complete_branch_coverage_for_trusted_path
     Dir.mktmpdir("rubyvow-protected-occurrence-refactor") do |workspace|
       trusted = File.join(workspace, "trusted")
       candidate = File.join(workspace, "candidate")
@@ -405,6 +405,139 @@ class TrustedCandidateReplayTest < Minitest::Test
       RBV
       File.write(File.join(trusted, "policy.rbv"), original)
       File.write(File.join(candidate, "policy.rbv"), expanded)
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+      assert result.fetch("valid"), result.inspect
+      assert_empty result.fetch("errors")
+    end
+  end
+
+  def test_protected_scope_rejects_call_moved_to_only_one_branch
+    Dir.mktmpdir("rubyvow-protected-one-branch-call") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            ensures result >= 0
+            helper(value)
+          end
+        end
+      RBV
+      changed = original.sub("helper(value)", "if value == 0\n      helper(value)\n    else\n      value\n    end")
+      File.write(File.join(trusted, "policy.rbv"), original)
+      File.write(File.join(candidate, "policy.rbv"), changed)
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+      refute result.fetch("valid"), result.inspect
+      assert_includes result.fetch("errors"), "BASELINE_CALL_EDGE_DROPPED"
+      assert_includes result.fetch("errors"), "BASELINE_CALL_EDGE_ADDED"
+      assert_equal [{ "condition" => "value == 0", "branch" => "true" }],
+        result.fetch("added_call_edges").first.dig("record", "path")
+    end
+  end
+
+  def test_protected_scope_preserves_duplicate_call_obligation_counts
+    Dir.mktmpdir("rubyvow-protected-duplicate-calls") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            ensures result >= 0
+            helper(value)
+            helper(value)
+          end
+        end
+      RBV
+      [1, 3].each do |count|
+        body_call = "    helper(value)"
+        changed = original.sub("#{body_call}\n#{body_call}", Array.new(count, body_call).join("\n"))
+        File.write(File.join(trusted, "policy.rbv"), original)
+        File.write(File.join(candidate, "policy.rbv"), changed)
+        trusted_inventory = inventory_for(trusted)
+        candidate_inventory = inventory_for(candidate)
+        result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+          trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+          candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+          trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+          candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+        refute result.fetch("valid"), result.inspect
+        expected = count == 1 ? "BASELINE_CALL_EDGE_DROPPED" : "BASELINE_CALL_EDGE_ADDED"
+        assert_includes result.fetch("errors"), expected
+      end
+    end
+  end
+
+  def test_protected_scope_tracks_calls_after_conditional_return_on_fallthrough_path
+    Dir.mktmpdir("rubyvow-protected-fallthrough-call") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            ensures result >= 0
+            if value == 0
+              return value
+            end
+            helper(value)
+          end
+        end
+      RBV
+      changed = original.sub("            end\n            helper(value)",
+        "            else\n              helper(value)\n            end")
+      File.write(File.join(trusted, "policy.rbv"), original)
+      File.write(File.join(candidate, "policy.rbv"), changed)
+      trusted_inventory = inventory_for(trusted)
+      candidate_inventory = inventory_for(candidate)
+      result = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+        trusted_root: trusted, candidate_root: candidate, trusted_commit: "a" * 40,
+        candidate_commit: "b" * 40, trusted_inventory: trusted_inventory,
+        trusted_inventory_digest: inventory_digest_for(trusted_inventory), candidate_inventory: candidate_inventory,
+        candidate_inventory_digest: inventory_digest_for(candidate_inventory))
+
+      assert result.fetch("valid"), result.inspect
+    end
+  end
+
+  def test_protected_scope_allows_expression_only_implementation_change
+    Dir.mktmpdir("rubyvow-protected-expression-refactor") do |workspace|
+      trusted = File.join(workspace, "trusted")
+      candidate = File.join(workspace, "candidate")
+      FileUtils.mkdir_p([trusted, candidate])
+      original = <<~RBV
+        # rubyvow: 1
+        class ProtectedPolicy
+          verified def self.allow(value: Integer) -> Integer
+            ensures result >= 0
+            value
+          end
+        end
+      RBV
+      changed = original.sub("            value\n", "            value + 0\n")
+      File.write(File.join(trusted, "policy.rbv"), original)
+      File.write(File.join(candidate, "policy.rbv"), changed)
       trusted_inventory = inventory_for(trusted)
       candidate_inventory = inventory_for(candidate)
 

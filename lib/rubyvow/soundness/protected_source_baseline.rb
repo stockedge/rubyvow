@@ -46,7 +46,9 @@ module RubyVow
         dropped_clauses = []
         added_clauses = []
         dropped_exits = []
+        added_exits = []
         dropped_calls = []
+        added_calls = []
         used_exclusions = []
 
         trusted_scope.each do |baseline|
@@ -69,8 +71,12 @@ module RubyVow
             changed_signatures << baseline.slice("path", "target")
           end
           dropped_clauses.concat(missing_records(baseline.fetch("clauses"), candidate.fetch("clauses"), baseline))
-          dropped_exits.concat(missing_records(baseline.fetch("exits"), candidate.fetch("exits"), baseline))
-          dropped_calls.concat(missing_records(baseline.fetch("calls"), candidate.fetch("calls"), baseline))
+          missing_exits, extra_exits = path_record_diff(baseline.fetch("exits"), candidate.fetch("exits"), baseline)
+          dropped_exits.concat(missing_exits)
+          added_exits.concat(extra_exits)
+          missing_calls, extra_call_edges = path_record_diff(baseline.fetch("calls"), candidate.fetch("calls"), baseline)
+          dropped_calls.concat(missing_calls)
+          added_calls.concat(extra_call_edges)
           added_clauses.concat(extra_records(baseline.fetch("clauses"), candidate.fetch("clauses"), baseline))
           changed_policies << baseline.slice("path", "target").merge(
             "trusted" => baseline.fetch("policy"), "candidate" => candidate.fetch("policy")) unless
@@ -91,7 +97,9 @@ module RubyVow
         errors << "BASELINE_CLAUSE_DROPPED" unless dropped_clauses.empty?
         errors << "BASELINE_CLAUSE_ADDED" unless added_clauses.empty?
         errors << "BASELINE_EXIT_DROPPED" unless dropped_exits.empty?
+        errors << "BASELINE_EXIT_ADDED" unless added_exits.empty?
         errors << "BASELINE_CALL_EDGE_DROPPED" unless dropped_calls.empty?
+        errors << "BASELINE_CALL_EDGE_ADDED" unless added_calls.empty?
         errors << "BASELINE_EXCLUSION_UNUSED" unless unused_exclusions.empty?
 
         baseline_material = {
@@ -114,8 +122,9 @@ module RubyVow
           "missing_targets" => missing_targets, "added_targets" => added_targets,
           "changed_signatures" => changed_signatures, "changed_policies" => changed_policies,
           "dropped_clauses" => dropped_clauses, "added_clauses" => added_clauses,
-          "dropped_exits" => dropped_exits,
-          "dropped_call_edges" => dropped_calls, "unused_exclusions" => unused_exclusions
+          "dropped_exits" => dropped_exits, "added_exits" => added_exits,
+          "dropped_call_edges" => dropped_calls, "added_call_edges" => added_calls,
+          "unused_exclusions" => unused_exclusions
         }
       rescue StandardError => error
         { "schema" => SCHEMA, "valid" => false,
@@ -225,28 +234,47 @@ module RubyVow
       def direct_call_inventory(statements)
         operators = %i[+ - * / % ** == != < <= > >= <=> === =~ !~ [] []= ! ~ +@ -@ && || & | ^ << >> **]
         calls = []
-        visit = lambda do |node, path|
+        visit_expression = lambda do |node, path|
           next unless node.respond_to?(:type)
           if node.is_a?(Prism::CallNode) && node.name != :raise && !operators.include?(node.name)
             receiver = node.receiver&.location&.slice
             callee = receiver ? "#{receiver}.#{node.name}" : node.name.to_s
             calls << { "callee" => callee, "content" => node.location.slice.strip, "path" => path }
           end
-          if node.is_a?(Prism::IfNode)
-            condition = node.predicate.location.slice
-            visit.call(node.predicate, path)
-            yes_path = path + [{ "condition" => condition, "branch" => "true" }]
-            no_path = path + [{ "condition" => condition, "branch" => "false" }]
-            Array(node.statements&.body).compact.each { |child| visit.call(child, yes_path) }
-            visit.call(node.subsequent, no_path) if node.subsequent
-          elsif node.is_a?(Prism::ElseNode)
-            Array(node.statements&.body).compact.each { |child| visit.call(child, path) }
-          else
-            node.compact_child_nodes.each { |child| visit.call(child, path) } if node.respond_to?(:compact_child_nodes)
-          end
+          node.compact_child_nodes.each { |child| visit_expression.call(child, path) } if node.respond_to?(:compact_child_nodes)
         end
-        Array(statements).each { |node| visit.call(node, []) }
-        calls.map { |item| { "callee" => item.fetch("callee") } }
+        walk_sequence = nil
+        walk_sequence = lambda do |sequence, paths|
+          active_paths = paths
+          Array(sequence).compact.each do |node|
+            next_paths = []
+            active_paths.each do |path|
+              if node.is_a?(Prism::IfNode)
+                condition = node.predicate.location.slice.strip
+                visit_expression.call(node.predicate, path)
+                yes_path = path + [{ "condition" => condition, "branch" => "true" }]
+                no_path = path + [{ "condition" => condition, "branch" => "false" }]
+                next_paths.concat(walk_sequence.call(Array(node.statements&.body), [yes_path]))
+                if node.subsequent.is_a?(Prism::ElseNode)
+                  next_paths.concat(walk_sequence.call(Array(node.subsequent.statements&.body), [no_path]))
+                elsif node.subsequent.is_a?(Prism::IfNode)
+                  next_paths.concat(walk_sequence.call([node.subsequent], [no_path]))
+                else
+                  next_paths << no_path
+                end
+              else
+                visit_expression.call(node, path)
+                next_paths << path unless node.is_a?(Prism::ReturnNode) ||
+                  (node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :raise)
+              end
+            end
+            active_paths = next_paths
+            break if active_paths.empty?
+          end
+          active_paths
+        end
+        walk_sequence.call(statements, [[]])
+        calls.map { |item| { "callee" => item.fetch("callee"), "path" => item.fetch("path") } }
       end
 
       def direct_exit_inventory(statements)
@@ -255,18 +283,18 @@ module RubyVow
         walk_sequence = lambda do |sequence, path, fallback|
           sequence = Array(sequence).compact
           if sequence.empty?
-            exits << { "kind" => "normal_result" } if fallback
+            exits << { "kind" => "normal_result", "path" => path } if fallback
             next
           end
           head = sequence.first
           tail = sequence.drop(1)
           if head.is_a?(Prism::ReturnNode)
-            exits << { "kind" => "normal_result" }
+            exits << { "kind" => "normal_result", "path" => path }
           elsif head.is_a?(Prism::CallNode) && head.receiver.nil? && head.name == :raise
             exception = head.arguments&.arguments&.first&.location&.slice&.strip
-            exits << { "kind" => "raise", "exception" => exception }
+            exits << { "kind" => "raise", "exception" => exception, "path" => path }
           elsif head.is_a?(Prism::IfNode)
-            condition = head.predicate.location.slice
+            condition = head.predicate.location.slice.strip
             yes_path = path + [{ "condition" => condition, "branch" => "true" }]
             no_path = path + [{ "condition" => condition, "branch" => "false" }]
             walk_sequence.call(Array(head.statements&.body) + tail, yes_path, head)
@@ -278,7 +306,7 @@ module RubyVow
               walk_sequence.call(tail, no_path, head)
             end
           elsif tail.empty?
-            exits << { "kind" => "normal_result" }
+            exits << { "kind" => "normal_result", "path" => path }
           else
             walk_sequence.call(tail, path, fallback)
           end
@@ -311,6 +339,51 @@ module RubyVow
             baseline.slice("path", "target").merge("record" => record)
           end
         end
+      end
+
+      # Candidate branches may split one trusted path into multiple paths, but
+      # they must cover both sides of every new branch. This preserves
+      # implementation refactors while preventing a call or exit that moved
+      # onto only one branch from satisfying an unconditional trusted key.
+      def path_record_diff(required, actual, baseline)
+        remaining = actual.dup
+        missing = []
+        required.each do |record|
+          peers = remaining.select { |item| item.reject { |key, _| key == "path" } == record.reject { |key, _| key == "path" } }
+          paths = peers.map { |item| item.fetch("path", []) }
+          covering_paths = path_covering_subset(record.fetch("path", []), paths)
+          unless covering_paths
+            missing << baseline.slice("path", "target").merge("record" => record)
+            next
+          end
+
+          covering_paths.each do |path|
+            matching = remaining.index do |item|
+              item.reject { |key, _| key == "path" } == record.reject { |key, _| key == "path" } &&
+                item.fetch("path", []) == path
+            end
+            remaining.delete_at(matching) if matching
+          end
+        end
+        [missing, remaining.map { |record| baseline.slice("path", "target").merge("record" => record) }]
+      end
+
+      def path_covering_subset(required_path, candidates)
+        candidates = candidates.select { |path| path.length >= required_path.length && path.first(required_path.length) == required_path }
+        return nil if candidates.empty?
+        exact = candidates.find { |path| path.length == required_path.length }
+        return [exact] if exact
+
+        next_steps = candidates.filter_map { |path| path[required_path.length] }
+        conditions = next_steps.map { |step| step.fetch("condition") }.uniq
+        conditions.each do |condition|
+          branch_paths = ["true", "false"].map do |branch|
+            child_path = required_path + [{ "condition" => condition, "branch" => branch }]
+            path_covering_subset(child_path, candidates)
+          end
+          return branch_paths.flatten(1) if branch_paths.all?
+        end
+        nil
       end
 
       def normalize_exclusions(exclusions)
