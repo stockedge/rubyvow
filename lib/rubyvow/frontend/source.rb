@@ -29,6 +29,11 @@ module RubyVow
       # Recognize only a directive-shaped leading clause, not Ruby operations
       # such as `reads = value`, `reads(:key)`, or `object.reads`.
       def self.effect_row_directive?(text)
+        normalized = text.to_s.sub(/\s+#.*\z/, '').strip
+        if (nondeterministic = normalized.match(/\Anondeterministic(?:\s+(.*))?\z/))
+          argument = nondeterministic[1].to_s.lstrip
+          return !argument.match?(/\A[=.(|&+*\/%^~<>-]/)
+        end
         match = text.to_s.sub(/\s+#.*\z/, '').strip.match(/\A(?:needs|reads|writes|fails)(?:\s+(.*))?\z/)
         return false unless match
         argument = match[1].to_s.lstrip
@@ -71,6 +76,9 @@ module RubyVow
                    '2.0'
                  elsif word == 'model' && !method_lines.include?(token.location.start_line) && line.match?(/\Amodel\s+[a-z_]\w*\s*->/)
                    '2.0'
+                 elsif word == 'nondeterministic' && line.match?(/\Anondeterministic\s*(?:#.*)?\z/) &&
+                       extension_clause_line?(source, token.location.start_line)
+                   '1.2'
                  end
           required << [need, token.location.start_line, token.location.start_column] if need
         end
@@ -97,6 +105,30 @@ module RubyVow
           end
         end
         lines
+      end
+
+      def self.extension_clause_line?(source, line_number)
+        lines = source.lines[0...line_number]
+        active = false
+        body_started = false
+        signature_complete = false
+        lines.each do |line|
+          stripped = line.strip
+          if stripped.match?(/\A(?:verified|total|checked|typed)\s+def\b/)
+            active = true
+            body_started = false
+            signature_complete = stripped.include?('->')
+          elsif active && stripped == 'end'
+            active = false
+          elsif active && !signature_complete && stripped.include?('->')
+            signature_complete = true
+          elsif active && !body_started && !stripped.empty? && !stripped.start_with?('#') &&
+                signature_complete &&
+                !stripped.match?(/\A(?:pure|nondeterministic|no_raise|(?:needs|reads|writes|fails)\b|(?:requires|ensures|ensures_commit|ensures_rollback|decreases)\b|ensures_on\b|proof\b)/)
+            body_started = true
+          end
+        end
+        active && !body_started
       end
 
       def initialize(path, source, source_path: nil)
@@ -870,7 +902,7 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes]
+        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes nondeterministic]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
         validate_pure_effect_rows(clauses, pure_errors = [])
@@ -921,7 +953,7 @@ module RubyVow
 
       def validate_pure_effect_rows(clauses, errors)
         return unless clauses.any? { |c| c[:kind] == 'pure' } &&
-                      clauses.any? { |c| %w[needs reads writes fails].include?(c[:kind]) && c[:text] != 'none' }
+                      clauses.any? { |c| (%w[needs reads writes fails].include?(c[:kind]) && c[:text] != 'none') || (c[:kind] == 'nondeterministic' && c[:text] == '') }
         line = clauses.find { |c| c[:kind] == 'pure' }[:line]
         errors << { code: 'CONTRADICTORY_PURE_EFFECT', message: 'pure cannot be combined with nonempty effect rows', line: line, column: 0 }
       end
@@ -929,6 +961,11 @@ module RubyVow
       def parse_effect_clause(text, line, errors)
         text = text.sub(/\s+#.*\z/, '').rstrip
         return nil unless self.class.effect_row_directive?(text)
+        return { kind: 'nondeterministic', text: '', line: line } if text.strip == 'nondeterministic'
+        if text.match?(/\Anondeterministic\s+/)
+          errors << { code: 'INVALID_EFFECT_ROW', message: 'nondeterministic takes no arguments', line: line, column: 0 }
+          return nil
+        end
         match = text.match(/\A(needs|reads|writes|fails)(?:\s+(.*))?\z/)
         return nil unless match
         kind, raw = match.captures

@@ -10,6 +10,7 @@ module RubyVow
     # contracts are resolved. Dynamic dispatch remains UNKNOWN.
     module SourceEffects
       EFFECT_KEYS = %w[needs reads writes fails].freeze
+      BOOLEAN_EFFECT_KEYS = %w[nondeterministic].freeze
       DYNAMIC_DISPATCH = %i[send public_send __send__ method_missing eval instance_eval class_eval define_method define_singleton_method].freeze
       module_function
 
@@ -22,6 +23,8 @@ module RubyVow
           return unknown("RUBY_PARSE", "source does not parse with Prism", Digest::SHA256.hexdigest(source))
         end
         methods = collect_methods(parsed.value, source)
+        builtin_shadowed = builtin_effect_shadowed?(parsed.value)
+        uncertain_superclass = explicit_superclass_present?(parsed.value)
         root = methods[target.to_s]
         return unknown("TARGET_UNRESOLVED", "cannot resolve target #{target}", Digest::SHA256.hexdigest(source)) unless root
         typed_ops = typed_integer_operators(root, typed_method, methods, source, parsed.value, analyzed_definition_line)
@@ -56,6 +59,27 @@ module RubyVow
               resolved_calls << { "call" => label, "target" => internal[:target], "visibility" => internal[:visibility], "chain" => chain + [internal[:target]] }
               walk.call(internal, chain + [internal[:target]])
             else
+              builtin_effect = builtin_nondeterministic_effect(call)
+              if builtin_effect
+                receiver_text = call[:receiver]&.slice.to_s
+                lexical_builtin = %w[Time Kernel Random].include?(receiver_text.sub(/\A::/, ""))
+                inherits_unknown_builtin = uncertain_superclass &&
+                  ((call[:name] == :rand && receiver_text.empty?) ||
+                   (lexical_builtin && !receiver_text.start_with?("::")))
+                if builtin_shadowed || inherits_unknown_builtin
+                  unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "nondeterministic builtin may be overridden or shadowed" }
+                  next
+                end
+                merge_effects!(actual, builtin_effect)
+                builtin_effect["reads"].each { |value| chains["reads:#{value}"] ||= chain + [label] }
+                chains["nondeterministic:true"] ||= chain + [label]
+                resolved_calls << { "call" => label, "target" => label, "kind" => "intrinsic_effect", "chain" => chain + [label] }
+                args = call[:node].arguments&.arguments || []
+                unless args.empty?
+                  unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "nondeterministic builtin arguments may fail or dispatch dynamically" }
+                end
+                next
+              end
               raw_contract = external_effects[label] || external_effects[label.to_sym]
               unless raw_contract
                 unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "unregistered external or unresolved dispatch" }
@@ -85,6 +109,10 @@ module RubyVow
               end
               merge_effects!(actual, contract)
               contract.each do |key, values|
+                if key == "nondeterministic" && values == true
+                  chains["nondeterministic:true"] ||= chain + [label]
+                  next
+                end
                 next unless EFFECT_KEYS.include?(key) && values.is_a?(Array)
                 values.each { |value| chains["#{key}:#{value}"] ||= chain + [label] }
               end
@@ -97,6 +125,7 @@ module RubyVow
         walk.call(root, [root[:target]])
 
         extra = EFFECT_KEYS.flat_map { |key| (actual.fetch(key) - declared.fetch(key)).map { |item| "#{key}:#{item}" } }
+        extra << "nondeterministic:true" if actual["nondeterministic"] && !declared["nondeterministic"]
         unknown = unresolved_calls.any? || actual["unknown"]
         status = if extra.any?
                    "REFUTED"
@@ -117,7 +146,8 @@ module RubyVow
           "assumptions" => assumptions.values.sort_by { |item| item["id"] }.map { |item| item["id"] },
           "conditional_basis" => assumptions.empty? ? nil : "approved transitive external effect-contract closure",
           "contract_errors" => contract_errors,
-          "analysis_assumptions" => (typed_ops ? ["typed Integer parameters use standard Integer arithmetic/comparison dispatch; source contains no detected Integer operator redefinition"] : []),
+          "analysis_assumptions" => (typed_ops ? ["typed Integer parameters use standard Integer arithmetic/comparison dispatch; source contains no detected Integer operator redefinition"] : []) +
+            (resolved_calls.any? { |call| call["kind"] == "intrinsic_effect" } ? ["Time.now and rand use standard Time/Kernel/Random dispatch; source contains no detected override or method-table mutation"] : []),
           "trust_boundary" => ["Prism AST and this call resolver", "supplied external effect contracts"],
           "reason_codes" => (extra.any? ? ["EFFECT_EXCESS"] : []) + (unresolved_calls.empty? ? [] : ["UNRESOLVED_DISPATCH"]) }
       rescue StandardError => error
@@ -222,6 +252,64 @@ module RubyVow
         calls
       end
       private_class_method :collect_calls
+
+      def builtin_nondeterministic_effect(call)
+        receiver = call[:receiver]&.slice.to_s.sub(/\A::/, "")
+        name = call[:name]
+        reads = if name == :now && receiver == "Time"
+                  ["wall_time"]
+                elsif name == :rand && (receiver.empty? || %w[Kernel Random].include?(receiver))
+                  ["random"]
+                end
+        reads && { "needs" => [], "reads" => reads, "writes" => [], "fails" => [], "unknown" => false, "nondeterministic" => true }
+      end
+      private_class_method :builtin_nondeterministic_effect
+
+      def builtin_effect_shadowed?(tree)
+        shadowed = false
+        visit = lambda do |node, owner = ""|
+          return if shadowed || !node
+          if node.is_a?(Prism::ClassNode)
+            next_owner = constant_name(node.constant_path, owner)
+            shadowed = true if %w[Time Kernel Random].include?(next_owner.split("::").last)
+            visit.call(node.body, next_owner)
+            return
+          elsif node.is_a?(Prism::ModuleNode)
+            next_owner = constant_name(node.constant_path, owner)
+            shadowed = true if %w[Time Kernel Random].include?(next_owner.split("::").last)
+            visit.call(node.body, next_owner)
+            return
+          elsif node.is_a?(Prism::DefNode) && %w[now rand].include?(node.name.to_s)
+            # Any definition can participate through inheritance, reopening, or
+            # singleton dispatch; keep builtin attribution conservative.
+            shadowed = true
+          elsif node.is_a?(Prism::SingletonClassNode)
+            shadowed = true
+          elsif node.is_a?(Prism::AliasMethodNode) || node.is_a?(Prism::UndefNode)
+            shadowed = true
+          elsif node.is_a?(Prism::CallNode) && %i[using refine module_eval class_eval define_method define_singleton_method alias_method prepend include extend const_set].include?(node.name)
+            shadowed = true
+          elsif node.is_a?(Prism::ConstantWriteNode) || node.is_a?(Prism::ConstantPathWriteNode)
+            shadowed = true if node.slice.to_s.match?(/\b(?:Time|Kernel|Random)\b/)
+          end
+          node.child_nodes.compact.each { |child| visit.call(child, owner) }
+        end
+        visit.call(tree)
+        shadowed
+      end
+      private_class_method :builtin_effect_shadowed?
+
+      def explicit_superclass_present?(tree)
+        found = false
+        visit = lambda do |node|
+          return if found || !node
+          found = true if node.is_a?(Prism::ClassNode) && node.superclass
+          node.child_nodes.compact.each { |child| visit.call(child) }
+        end
+        visit.call(tree)
+        found
+      end
+      private_class_method :explicit_superclass_present?
 
       # This refinement only recognizes a very small, syntactically closed subset.
       # It records a TESTED source summary, never a semantic proof. Ruby's runtime
@@ -341,7 +429,7 @@ module RubyVow
 
       def normalize_effects(value)
         return nil unless value.is_a?(Hash)
-        allowed = (EFFECT_KEYS + ["unknown", :unknown, *EFFECT_KEYS.map(&:to_sym)]).uniq
+        allowed = (EFFECT_KEYS + BOOLEAN_EFFECT_KEYS + ["unknown", :unknown, *EFFECT_KEYS.map(&:to_sym), *BOOLEAN_EFFECT_KEYS.map(&:to_sym)]).uniq
         return nil unless (value.keys - allowed).empty?
         return nil if value.key?("unknown") && value.key?(:unknown)
         unknown_present = value.key?("unknown") || value.key?(:unknown)
@@ -357,6 +445,15 @@ module RubyVow
           [key, items.uniq]
         end
         effects["unknown"] = unknown_present && unknown_value == true
+        boolean_effects = BOOLEAN_EFFECT_KEYS.to_h do |key|
+          symbol_key = key.to_sym
+          return nil if value.key?(key) && value.key?(symbol_key)
+          present = value.key?(key) || value.key?(symbol_key)
+          flag = value.key?(key) ? value[key] : value[symbol_key]
+          return nil if present && flag != true && flag != false
+          [key, present && flag]
+        end
+        effects.merge!(boolean_effects)
         effects
       end
       private_class_method :normalize_effects
@@ -439,13 +536,14 @@ module RubyVow
       private_class_method :contract_identity
 
       def empty_effects
-        { "needs" => [], "reads" => [], "writes" => [], "fails" => [], "unknown" => false }
+        { "needs" => [], "reads" => [], "writes" => [], "fails" => [], "unknown" => false, "nondeterministic" => false }
       end
       private_class_method :empty_effects
 
       def merge_effects!(left, right)
         EFFECT_KEYS.each { |key| left[key] |= right.fetch(key) }
         left["unknown"] ||= right.fetch("unknown", false)
+        left["nondeterministic"] ||= right.fetch("nondeterministic", false)
       end
       private_class_method :merge_effects!
 

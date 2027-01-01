@@ -80,14 +80,113 @@ class SourceEffectSoundnessTest < Minitest::Test
     assert_match(/missing transitive contract dependency: hidden-key/, result.dig("contract_errors", 0, "reason"))
   end
 
-  def test_unknown_effect_fields_are_rejected
+  def test_nondeterministic_effect_is_a_valid_boolean_upper_bound
     source = "class Worker; def run; Ledger.write; end; end"
     result = RubyVow::Analysis::SourceEffects.analyze(
-      source, target: "Worker#run", declared_effects: {},
+      source, target: "Worker#run", declared_effects: { nondeterministic: true },
       external_effects: { "Ledger.write" => { needs: [], reads: [], writes: [], fails: [], nondeterministic: true } }
     )
+    assert_equal "TESTED", result.fetch("status")
+    assert_equal true, result.dig("observed_effects", "nondeterministic")
+  end
+
+  def test_invalid_nondeterministic_flags_are_rejected
+    source = "class Worker; def run; Ledger.write; end; end"
+    [nil, "true", 1].each do |flag|
+      result = RubyVow::Analysis::SourceEffects.analyze(
+        source, target: "Worker#run", declared_effects: {},
+        external_effects: { "Ledger.write" => { needs: [], reads: [], writes: [], fails: [], nondeterministic: flag } }
+      )
+      assert_equal "UNKNOWN", result.fetch("status")
+      assert_match(/invalid external effect contract/, result.dig("unresolved_calls", 0, "reason"))
+    end
+    [nil, "false", 0].each do |flag|
+      result = RubyVow::Analysis::SourceEffects.analyze(
+        "class Worker; def run; end; end", target: "Worker#run", declared_effects: { nondeterministic: flag }, external_effects: {}
+      )
+      assert_equal "UNKNOWN", result.fetch("status")
+      assert_equal "DECLARED_EFFECTS_INVALID", result.dig("errors", 0, "code")
+    end
+  end
+
+  def test_builtin_nondeterminism_has_reads_and_excess_reporting
+    source = "class Worker; def run; [Time.now, rand, Kernel.rand, Random.rand]; end; end"
+    result = analyze(source, "Worker#run")
+    assert_equal "REFUTED", result.fetch("status")
+    assert_equal ["random", "wall_time"], result.dig("observed_effects", "reads").sort
+    assert_equal true, result.dig("observed_effects", "nondeterministic")
+    assert_includes result.fetch("excess_effects"), "nondeterministic:true"
+    assert_equal ["Worker#run", "Time.now"], result.dig("effect_chains", "reads:wall_time")
+  end
+
+  def test_nondeterminism_propagates_through_private_calls
+    source = <<~RUBY
+      class Worker
+        def run; sample; end
+        private
+        def sample; Time.now; end
+      end
+    RUBY
+    result = analyze(source, "Worker#run")
+    assert_equal true, result.dig("observed_effects", "nondeterministic")
+    assert_equal ["Worker#run", "Worker#sample", "Time.now"], result.dig("effect_chains", "nondeterministic:true")
+  end
+
+  def test_overridden_time_builtin_is_unknown
+    source = "class Time; def self.now; 0; end; end; class Worker; def run; Time.now; end; end"
+    result = analyze(source, "Worker#run")
     assert_equal "UNKNOWN", result.fetch("status")
-    assert_match(/invalid external effect contract/, result.dig("unresolved_calls", 0, "reason"))
+    assert_match(/may be overridden or shadowed/, result.dig("unresolved_calls", 0, "reason"))
+  end
+
+  def test_builtin_calls_with_arguments_keep_effects_and_report_unknown
+    source = "class Worker; def run; [Random.rand(-1), Time.now(in: Object.new)]; end; end"
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "Worker#run", declared_effects: { reads: ["random", "wall_time"], nondeterministic: true }, external_effects: {}
+    )
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_equal ["random", "wall_time"], result.dig("observed_effects", "reads").sort
+    assert_equal true, result.dig("observed_effects", "nondeterministic")
+    assert_operator result.fetch("unresolved_calls").length, :>=, 2
+    assert result.fetch("analysis_assumptions").any? { |item| item.include?("standard Time/Kernel/Random dispatch") }
+  end
+
+  def test_dynamic_dispatch_mutation_makes_builtin_resolution_unknown
+    source = "Kernel.define_singleton_method(:rand) { 0 }; class Worker; def run; Kernel.rand; end; end"
+    result = analyze(source, "Worker#run")
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_match(/may be overridden or shadowed/, result.dig("unresolved_calls", 0, "reason"))
+  end
+
+  def test_opened_builtin_module_makes_resolution_unknown
+    source = "module Kernel; def rand; 0; end; end; class Worker; def run; ::Kernel.rand; end; end"
+    result = analyze(source, "Worker#run")
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_match(/may be overridden or shadowed/, result.dig("unresolved_calls", 0, "reason"))
+  end
+
+  def test_root_qualified_standard_builtins_are_recognized
+    source = "class Worker; def run; [::Time.now, ::Kernel.rand]; end; end"
+    result = analyze(source, "Worker#run")
+    assert_equal "REFUTED", result.fetch("status")
+    assert_equal ["random", "wall_time"], result.dig("observed_effects", "reads").sort
+    assert_equal true, result.dig("observed_effects", "nondeterministic")
+  end
+
+  def test_unknown_superclass_makes_implicit_rand_unknown
+    source = "class A < FrameworkBase; def x; rand; end; end"
+    result = analyze(source, "A#x")
+    assert_equal "UNKNOWN", result.fetch("status")
+    assert_match(/may be overridden or shadowed/, result.dig("unresolved_calls", 0, "reason"))
+  end
+
+  def test_root_qualified_time_survives_unknown_superclass
+    source = "class A < FrameworkBase; def x; ::Time.now; end; end"
+    result = RubyVow::Analysis::SourceEffects.analyze(
+      source, target: "A#x", declared_effects: { reads: ["wall_time"], nondeterministic: true }, external_effects: {}
+    )
+    assert_equal "TESTED", result.fetch("status")
+    assert_equal ["wall_time"], result.dig("observed_effects", "reads")
   end
 
   def test_dynamic_class_definition_can_redefine_a_known_target

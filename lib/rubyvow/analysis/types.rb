@@ -72,6 +72,9 @@ module RubyVow
           override_effects = effect_names(override_clauses, kind)
           errors << 'OVERRIDE_EFFECT_EXPANSION' unless (override_effects - base_effects).empty?
         end
+        base_nondeterministic = base_clauses.any? { |clause| clause[:kind] == 'nondeterministic' }
+        override_nondeterministic = override_clauses.any? { |clause| clause[:kind] == 'nondeterministic' }
+        errors << 'OVERRIDE_EFFECT_EXPANSION' if override_nondeterministic && !base_nondeterministic
         # Non-pure rows need source evidence before the declared upper bounds
         # can establish substitutability. Pure body checking is handled by the
         # method verifier; keep that concern separate from override variance.
@@ -211,10 +214,15 @@ module RubyVow
       def effect_evidence_valid?(method, clauses)
         effects = method[:effects]
         return false unless effects.is_a?(Hash)
-        return false if effects[:unknown] || effects['unknown']
-        return false unless effects.key?(:unknown) || effects.key?('unknown')
-        nondeterminism = effects.key?(:nondeterminism) ? effects[:nondeterminism] : effects['nondeterminism']
-        return false unless nondeterminism == false
+        unknown_keys = [:unknown, 'unknown'].select { |key| effects.key?(key) }
+        return false unless unknown_keys.one? && effects[unknown_keys.first] == false
+        nondeterminism_keys = [:nondeterminism, 'nondeterminism', :nondeterministic, 'nondeterministic']
+          .select { |key| effects.key?(key) }
+        return false unless nondeterminism_keys.one?
+        nondeterminism = effects[nondeterminism_keys.first]
+        declared_nondeterministic = clauses.any? { |clause| clause[:kind] == 'nondeterministic' }
+        return false unless [true, false].include?(nondeterminism)
+        return false if nondeterminism && !declared_nondeterministic
 
         %w[needs reads writes fails].all? do |kind|
           actual = effects[kind.to_sym] || effects[kind]

@@ -23,7 +23,7 @@ class CLISourceEffectsTest < Minitest::Test
       File.write(path, <<~RUBY)
         # rubyvow: 1
         class Writer
-          verified def self.call() -> Integer
+          verified def self.call() -> String
             writes users
             ensures result == 1
             1
@@ -75,7 +75,7 @@ class CLISourceEffectsTest < Minitest::Test
       manifest = File.join(dir, "effects.json")
       File.write(manifest, JSON.generate("target" => "Writer.call", "external_effects" => {}))
       code, report = invoke(path, "--manifest", manifest)
-      assert_equal 3, code
+      assert_equal 3, code, report.inspect
       assert_equal "TESTED", report.fetch("status")
       assert_equal [], report.dig("declared_effects", "writes")
     end
@@ -167,6 +167,151 @@ class CLISourceEffectsTest < Minitest::Test
       code, report = invoke(path)
       assert_equal 3, code
       assert_equal "UNKNOWN", report.fetch("status")
+    end
+  end
+
+  def test_rbv_clause_bounds_wall_clock_read_and_marks_nondeterminism
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rbv")
+      File.write(path, <<~RUBY)
+        # rubyvow: 1.2
+        class Clock
+          verified def self.call() -> Integer
+            reads wall_time
+            nondeterministic
+            ensures result != nil
+            Time.now
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code, report.inspect
+      assert_equal "TESTED", report.fetch("status")
+      assert_equal true, report.dig("declared_effects", "nondeterministic")
+      assert_includes report.dig("observed_effects", "reads"), "wall_time"
+    end
+  end
+
+  def test_ruby_comment_contract_carries_nondeterministic_flag
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rb")
+      File.write(path, <<~RUBY)
+        class Clock
+          # @vow verified () -> String
+          # @reads wall_time
+          # @nondeterministic
+          # @ensures result != nil
+          def self.call
+            Time.now
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code, report.inspect
+      assert_equal true, report.dig("declared_effects", "nondeterministic")
+      assert_includes report.dig("observed_effects", "reads"), "wall_time"
+    end
+  end
+
+  def test_rbvs_sidecar_carries_nondeterministic_flag
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rb")
+      File.write(path, "class Clock\n  def self.call\n    Time.now\n  end\nend\n")
+      File.write(File.join(dir, "clock.rbvs"), <<~RUBY)
+        # rubyvow: 1.2
+        spec Clock.call
+          verified () -> String
+          reads wall_time
+          nondeterministic
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code, report.inspect
+      assert_equal true, report.dig("declared_effects", "nondeterministic")
+      assert_includes report.dig("observed_effects", "reads"), "wall_time"
+    end
+  end
+
+  def test_random_reads_require_explicit_bound_even_when_nondeterministic
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "dice.rbv")
+      File.write(path, <<~RUBY)
+        # rubyvow: 1.2
+        class Dice
+          verified def self.call() -> Integer
+            reads none
+            nondeterministic
+            ensures result >= 0
+            rand
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 1, code
+      assert_equal "REFUTED", report.fetch("status")
+      assert_includes report.fetch("excess_effects"), "reads:random"
+    end
+  end
+
+  def test_manifest_nondeterministic_is_part_of_declared_effects
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rb")
+      File.write(path, "class Clock\n  def self.call\n    Time.now\n  end\nend\n")
+      manifest = File.join(dir, "effects.json")
+      File.write(manifest, JSON.generate("target" => "Clock.call", "declared_effects" => { "reads" => ["wall_time"], "nondeterministic" => true },
+        "external_effects" => {}))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 3, code
+      assert_equal true, report.dig("declared_effects", "nondeterministic")
+      File.write(manifest, JSON.generate("target" => "Clock.call", "declared_effects" => { "reads" => ["wall_time"] },
+        "nondeterministic" => true, "external_effects" => {}))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 2, code
+      assert_equal "ERROR", report.fetch("status")
+    end
+  end
+
+  def test_manifest_cannot_add_nondeterminism_missing_from_source_declaration
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rbv")
+      File.write(path, <<~RUBY)
+        # rubyvow: 1.2
+        class Clock
+          verified def self.call() -> String
+            reads wall_time
+            ensures result != nil
+            Time.now
+          end
+        end
+      RUBY
+      manifest = File.join(dir, "effects.json")
+      File.write(manifest, JSON.generate("target" => "Clock.call",
+        "declared_effects" => { "reads" => ["wall_time"], "nondeterministic" => true }, "external_effects" => {}))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 2, code
+      assert_equal "ERROR", report.fetch("status")
+      assert_match(/conflicts with source declaration/, report.dig("errors", 0, "message"))
+    end
+  end
+
+  def test_pure_and_nondeterministic_conflict_is_input_error
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "clock.rbv")
+      File.write(path, <<~RUBY)
+        # rubyvow: 1.2
+        class Clock
+          verified def self.call() -> String
+            pure
+            nondeterministic
+            ensures result != nil
+            Time.now
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 2, code
+      assert_equal "ERROR", report.fetch("status")
+      assert_match(/CONTRADICTORY_PURE_EFFECT/, report.dig("errors", 0, "message"))
     end
   end
 end

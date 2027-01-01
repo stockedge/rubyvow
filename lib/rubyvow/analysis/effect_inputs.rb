@@ -45,7 +45,7 @@ module RubyVow
               raise ArgumentError, "sidecar implementation changed during analysis"
             end
             errors = Array(parsed_sidecar.errors)
-            raise ArgumentError, errors.map { |error| error[:message] }.join("; ") unless errors.empty?
+            raise ArgumentError, errors.map { |error| [error[:code], error[:message]].compact.join(": ") }.join("; ") unless errors.empty?
             side_methods = Array(parsed_sidecar.methods)
             duplicate_targets = Array(parsed.methods).map { |method| method[:target] } & side_methods.map { |method| method[:target] }
             raise ArgumentError, "source and sidecar both declare effects for #{duplicate_targets.first}" unless duplicate_targets.empty?
@@ -63,7 +63,7 @@ module RubyVow
         claims_present = extension == ".rbv" || extension == ".rbvs" ||
           source.match?(/^\s*#\s*@vow\s+(?:verified|total)\b/m) || !sidecar_bytes.nil?
         errors = claims_present ? Array(parsed.errors) : Array(parsed.errors).select { |error| effect_error?(error) }
-        raise ArgumentError, errors.map { |error| error[:message] }.join("; ") unless errors.empty?
+        raise ArgumentError, errors.map { |error| [error[:code], error[:message]].compact.join(": ") }.join("; ") unless errors.empty?
         methods = Array(parsed.methods)
         manifest = nil
         manifest_bytes = nil
@@ -73,16 +73,13 @@ module RubyVow
           unless manifest.is_a?(Hash) && manifest["target"].is_a?(String) && manifest["external_effects"].is_a?(Hash)
             raise ArgumentError, "manifest fields are malformed"
           end
+          raise ArgumentError, "manifest nondeterministic belongs in declared_effects" if manifest.key?("nondeterministic")
         end
         target = manifest && manifest["target"]
         selected = target ? methods.select { |method| method[:target] == target } : methods
         if methods.any?
           raise ArgumentError, "source effect target is missing or ambiguous" unless selected.one?
           row = from_clauses(selected.first[:clauses])
-          if manifest && manifest.key?("declared_effects")
-            supplied = normalize(manifest["declared_effects"])
-            raise ArgumentError, "manifest declared_effects conflicts with source declaration" unless supplied == row
-          end
         else
           raise ArgumentError, "effects requires --manifest when no source effect rows are declared" unless manifest
           row = normalize(manifest["declared_effects"])
@@ -99,6 +96,10 @@ module RubyVow
                                      end
                                    end
         external = manifest ? manifest["external_effects"] : {}
+        if manifest && manifest.key?("declared_effects")
+          supplied = normalize(manifest["declared_effects"])
+          raise ArgumentError, "manifest declared_effects conflicts with source declaration" unless supplied == row
+        end
         bindings = { "input" => Digest::SHA256.hexdigest(bytes), "analyzed" => Digest::SHA256.hexdigest(analyzed) }
         bindings["sidecar"] = Digest::SHA256.hexdigest(sidecar_bytes) if sidecar_bytes
         bindings["manifest"] = Digest::SHA256.hexdigest(manifest_bytes) if manifest_bytes
@@ -107,7 +108,8 @@ module RubyVow
                        end
         { source: analyzed, target: target, typed_method: typed_method,
           analyzed_definition_line: analyzed_definition_line,
-          declared_effects: row, external_effects: external, binding_digests: bindings }
+          declared_effects: row,
+          external_effects: external, binding_digests: bindings }
       end
 
       def effect_error?(error)
@@ -115,13 +117,15 @@ module RubyVow
       end
 
       def effect_clause?(clause)
-        clause.is_a?(Hash) && (%w[needs reads writes fails].include?(clause[:kind].to_s) || clause[:kind].to_s == "pure")
+        clause.is_a?(Hash) && (%w[needs reads writes fails].include?(clause[:kind].to_s) || %w[pure nondeterministic].include?(clause[:kind].to_s))
       end
 
       def from_clauses(clauses)
         row = KEYS.to_h { |key| [key, []] }
+        row["nondeterministic"] = false
         Array(clauses).each do |clause|
           kind = clause[:kind].to_s
+          row["nondeterministic"] = true if kind == "nondeterministic"
           next if kind == "pure"
           next unless KEYS.include?(kind)
           names = clause[:text].to_s == "none" ? [] : clause[:text].to_s.split(",").map(&:strip)
@@ -132,14 +136,17 @@ module RubyVow
       end
 
       def normalize(value)
-        return nil unless value.is_a?(Hash) && value.keys.map(&:to_s).all? { |key| KEYS.include?(key) }
-        KEYS.to_h do |key|
+        return nil unless value.is_a?(Hash) && value.keys.map(&:to_s).all? { |key| KEYS.include?(key) || key.to_s == "nondeterministic" }
+        nondeterministic = value.key?("nondeterministic") ? value["nondeterministic"] : value.fetch(:nondeterministic, false)
+        return nil unless [true, false].include?(nondeterministic)
+        normalized = KEYS.to_h do |key|
           present = value.key?(key) || value.key?(key.to_sym)
           list = value.key?(key) ? value[key] : value[key.to_sym]
           list = [] unless present
           return nil unless list.is_a?(Array) && list.all? { |name| name.is_a?(String) && name.match?(Frontend::Source::EFFECT_NAME) }
           [key, list.uniq.sort]
         end
+        normalized.merge("nondeterministic" => nondeterministic)
       end
     end
   end

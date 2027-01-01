@@ -140,7 +140,7 @@ module RubyVow
               clause_word = clause_text[/\A[a-z_]+/]
               clause_tokens = Array(token_by_line[cursor + 1]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
               if Frontend::Source.effect_row_directive?(clause_text) && clause_tokens.first&.type == :IDENTIFIER &&
-                 %w[needs reads writes fails].include?(clause_tokens.first.value)
+                 %w[needs reads writes fails nondeterministic].include?(clause_tokens.first.value)
                 unless effect_clause?(clause_word, clause_text)
                   raise ArgumentError, "malformed #{clause_word} effect clause at line #{cursor + 1}"
                 end
@@ -231,6 +231,7 @@ module RubyVow
 
     def effect_clause?(word, text)
       clause = text.sub(/\s+#.*\z/, "")
+      return clause.strip == 'nondeterministic' if word == 'nondeterministic'
       return false unless clause.match?(/\A#{word}\s+/)
       arguments = clause.sub(/\A#{word}\s+/, "")
       return true if arguments == "none"

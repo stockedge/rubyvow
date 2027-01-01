@@ -212,6 +212,35 @@ class RubyVowTypesTest < Minitest::Test
       'OVERRIDE_EFFECTS_UNVERIFIABLE'
   end
 
+  def test_nondeterministic_override_rows_narrow_and_require_matching_evidence
+    base = method_signature([], 'Integer', [{ kind: 'nondeterministic', text: '' }])
+    child = method_signature([], 'Integer', [])
+    base[:effects] = { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: true }
+    child[:effects] = { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: false }
+    refute_includes RubyVow::Analysis::Types.override_errors(base, child, TYPES), 'OVERRIDE_EFFECTS_UNVERIFIABLE'
+
+    widened = method_signature([], 'Integer', [{ kind: 'nondeterministic', text: '' }])
+    widened[:effects] = { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: true }
+    deterministic_base = method_signature([], 'Integer', [])
+    deterministic_base[:effects] = { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: false }
+    assert_includes RubyVow::Analysis::Types.override_errors(deterministic_base, widened, TYPES), 'OVERRIDE_EFFECT_EXPANSION'
+
+    service_named = method_signature([], 'Integer', [{ kind: 'nondeterministic', text: '' }])
+    service_named[:effects] = { 'needs' => [], 'reads' => [], 'writes' => [], 'fails' => [],
+      'unknown' => false, 'nondeterministic' => true }
+    refute_includes RubyVow::Analysis::Types.override_errors(service_named, child, TYPES), 'OVERRIDE_EFFECTS_UNVERIFIABLE'
+
+    [
+      { needs: [], reads: [], writes: [], fails: [], unknown: nil, nondeterminism: false },
+      { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: true, nondeterministic: true },
+      { needs: [], reads: [], writes: [], fails: [], unknown: false, nondeterminism: false, 'nondeterminism' => false }
+    ].each do |invalid_effects|
+      broken = method_signature([], 'Integer', [{ kind: 'nondeterministic', text: '' }])
+      broken[:effects] = invalid_effects
+      assert_includes RubyVow::Analysis::Types.override_errors(broken, child, TYPES), 'OVERRIDE_EFFECTS_UNVERIFIABLE'
+    end
+  end
+
   def test_boundary_revalidates_refinement_and_mutable_collection_after_call
     positive = RubyVow::Runtime::BoundaryMonitor.new(name: 'positive',
       parameters: { value: 'Positive' }, requires: [], ensures: [], return_type: 'Positive', types: TYPES)

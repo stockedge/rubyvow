@@ -67,4 +67,65 @@ class RubyVowBuildEffectRowsTest < Minitest::Test
       end
     end
   end
+
+  def test_build_erases_nondeterministic_clause_and_preserves_ruby_identifier_and_literal
+    Dir.mktmpdir("rubyvow-build-nondeterministic") do |root|
+      input = File.join(root, "effects.rbv")
+      output = File.join(root, "out")
+      File.write(input, <<~'RBV')
+        # rubyvow: 1.2
+        class EffectRowsSample
+          verified def self.call() -> String
+            nondeterministic # declared upper bound
+            "nondeterministic"
+          end
+          verified def self.assignment() -> Bool
+            ensures result == false
+            nondeterministic   = false
+            nondeterministic
+          end
+          verified def self.or_assignment() -> Bool
+            ensures result == false
+            nondeterministic ||= false
+            nondeterministic
+          end
+          def self.runtime
+            nondeterministic = "nondeterministic"
+            nondeterministic
+          end
+        end
+      RBV
+      RubyVow::Build.build(inputs: [input], output: output)
+      assert_equal <<~'RUBY', File.read(File.join(output, "effects.rb"))
+        class EffectRowsSample
+          def self.call()
+            "nondeterministic"
+          end
+          def self.assignment()
+            nondeterministic   = false
+            nondeterministic
+          end
+          def self.or_assignment()
+            nondeterministic ||= false
+            nondeterministic
+          end
+          def self.runtime
+            nondeterministic = "nondeterministic"
+            nondeterministic
+          end
+        end
+      RUBY
+    end
+  end
+
+  def test_build_rejects_arguments_to_nondeterministic_clause
+    Dir.mktmpdir("rubyvow-build-nondeterministic-invalid") do |root|
+      input = File.join(root, "bad.rbv")
+      output = File.join(root, "out")
+      File.write(input, "# rubyvow: 1.2\nclass Bad\n  verified def self.call() -> Integer\n    nondeterministic true\n    1\n  end\nend\n")
+      error = assert_raises(ArgumentError) { RubyVow::Build.build(inputs: [input], output: output) }
+      assert_match(/malformed nondeterministic/, error.message)
+      refute File.exist?(output)
+    end
+  end
 end
