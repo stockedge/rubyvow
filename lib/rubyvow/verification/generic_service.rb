@@ -65,7 +65,8 @@ module RubyVow
           evidence: { service: service_name(service), operation: operation_name, type: instantiation[:type],
             instantiated_contract: expected, effects: actual_effects, termination: operation[:termination],
             laws: law_evidence[:laws], lean_source: exact_source, lean_valid: true,
-            used_axioms: replay[:used_axioms] || [], obligation_classes: REQUIRED_CLASSES,
+            used_axioms: replay[:used_axioms] || [], approved_axiom_types: replay[:approved_axiom_types] || {},
+            obligation_classes: REQUIRED_CLASSES,
             artifact_digest: Digest::SHA256.hexdigest(exact_source.b), source_binding: source_binding },
           assumptions: ['service implementation and its precondition/guarantee evidence are bound to the supplied implementation manifest',
             'the explicit Lean law proof applies to this concrete type and its equality or ordering operation'] }

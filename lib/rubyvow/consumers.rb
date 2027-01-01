@@ -44,43 +44,6 @@ module RubyVow
         normalized["errors"] = Array(normalized["errors"]) + identity_errors.map { |code| { "code" => code } }
         return { "report" => normalized, "required" => true, "valid" => false, "errors" => identity_errors }
       end
-      unsupported_scope = Array(normalized["obligations"]).any? do |item|
-        item.is_a?(Hash) && item["scope"].to_s.downcase.gsub(/[^a-z0-9]/, "") == "genericserviceinstantiation"
-      end
-      service_manifest = Array(normalized["input_manifest"]).any? do |item|
-        item.is_a?(Hash) && item["path"].to_s.match?(/\.services\.json\z/i)
-      end
-      if unsupported_scope || service_manifest
-        generic_rows = Array(normalized["obligations"]).select do |item|
-          item.is_a?(Hash) && (item["scope"].to_s.downcase.gsub(/[^a-z0-9]/, "") == "genericserviceinstantiation" ||
-            item["id"].to_s.include?("[generic:"))
-        end
-        bad_artifact = generic_rows.any? do |item|
-          evidence = item["evidence"]
-          source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
-          next false if source.nil? && !%w[PROVED REFUTED].include?(item["status"])
-          !source.is_a?(String) || item["artifact_digest"] != Digest::SHA256.hexdigest(source)
-        end
-        if bad_artifact
-          errors = ["PROOF_ARTIFACT_TAMPERED"]
-          normalized["status"] = "ERROR"
-          normalized["replay_result"] = "REJECTED"
-          normalized["independent_checker"] = true
-          normalized["complete"] = false
-          normalized["errors"] = Array(normalized["errors"]) + errors.map { |code| { "code" => code } }
-          return { "report" => normalized, "required" => true, "valid" => false,
-            "decision" => "REJECTED", "errors" => errors }
-        end
-        errors = ["INDEPENDENT_REPLAY_UNSUPPORTED_SCOPE"]
-        normalized["status"] = "UNKNOWN" if %w[PROVED REFUTED].include?(normalized["status"])
-        normalized["replay_result"] = "UNKNOWN"
-        normalized["independent_checker"] = false
-        normalized["complete"] = false
-        normalized["reason_codes"] = (Array(normalized["reason_codes"]) + errors).uniq
-        normalized["errors"] = Array(normalized["errors"]) + errors.map { |code| { "code" => code } }
-        return { "report" => normalized, "required" => true, "valid" => false,
-          "decision" => "UNKNOWN", "errors" => errors }
-      end
       backend_unavailable = Array(normalized["reason_codes"]).include?("LEAN_BACKEND_UNAVAILABLE") ||
         Array(normalized["obligations"]).any? do |item|
           item.is_a?(Hash) && Array(item["reason_codes"]).include?("LEAN_BACKEND_UNAVAILABLE")

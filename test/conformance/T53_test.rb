@@ -63,35 +63,16 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     Dir.mktmpdir("rubyvow-t53-generic-service") do |dir|
       source = File.join(dir, "policy.rbv")
       service = File.join(dir, "policy.services.json")
-      File.write(source, "# rubyvow: 1\n")
-      File.write(service, "{}")
-      report = schema3_unknown_report(source)
-      id = "T53Policy#run:generic service instantiation"
-      report["obligations"] << { "id" => id, "status" => "CONDITIONAL", "scope" => "generic service instantiation", "artifact_digest" => nil }
-      report["expected_keys"] << id
-      report["checked_keys"] << id
-      report["proof_ref"] << { "obligation_id" => id, "artifact_digest" => nil }
-      report["input_manifest"] << { "path" => File.expand_path(service), "digest" => Digest::SHA256.file(service).hexdigest }
-      singleton = RubyVow::EvidenceChecker.singleton_class
-      original = singleton.instance_method(:verify_isolated)
-      singleton.define_method(:verify_isolated) { |_path, _report, **_options| raise "unsupported service scope must not be certified" }
+      File.write(source, "# rubyvow: 2.0\nverified def self.pick[T: ComparableService](value: T) -> T\nensures result == value\nvalue\nend\n")
+      File.write(service, JSON.generate("schema" => 1, "bindings" => []))
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(source)))
+      assert report["obligations"].any? { |item| item["scope"] == "generic service instantiation" }
       result = RubyVow::Consumers.verify_source_report(source, report)
-      refute result.fetch("valid")
+      assert result.fetch("valid"), result.fetch("errors").inspect
       assert_equal "UNKNOWN", result.fetch("decision")
-      assert_equal false, result.dig("report", "independent_checker")
+      assert_equal true, result.dig("report", "independent_checker")
       assert_equal false, result.dig("report", "complete")
-      assert_equal 2, result.dig("report", "obligations").length
-      assert_includes result.fetch("errors"), "INDEPENDENT_REPLAY_UNSUPPORTED_SCOPE"
-
-      generic = report.fetch("obligations").last
-      generic["evidence"] = { "lean_source" => "theorem fixture : True := by trivial\n" }
-      generic["artifact_digest"] = "0" * 64
-      report["proof_ref"].last["artifact_digest"] = generic["artifact_digest"]
-      rejected = RubyVow::Consumers.verify_source_report(source, report)
-      refute rejected.fetch("valid")
-      assert_includes rejected.fetch("errors"), "PROOF_ARTIFACT_TAMPERED"
-    ensure
-      singleton.define_method(:verify_isolated, original) if singleton && original
+      assert_equal report.fetch("obligations"), result.dig("report", "obligations")
     end
   end
 

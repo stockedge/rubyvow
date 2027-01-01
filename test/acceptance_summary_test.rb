@@ -58,6 +58,16 @@ class AcceptanceSummaryTest < Minitest::Test
     end
   end
 
+  def test_t47_acceptance_includes_generic_service_replay_regressions
+    expected = %w[
+      test/conformance/T47_test.rb
+      test/verification/generic_service_replay_test.rb
+    ]
+    assert_equal expected, RubyVow::Acceptance::T47_TESTS
+    assert_equal expected, RubyVow::Acceptance.suite_test_paths("t47")
+    assert_includes RubyVow::Acceptance::SUITES, "t47"
+  end
+
   def test_t37_is_not_accepted_without_all_hash_pinned_artifacts
     previous = ENV["RUBYVOW_T37_ARTIFACT_DIR"]
     Dir.mktmpdir("rubyvow-empty-t37") do |directory|

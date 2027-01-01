@@ -43,6 +43,10 @@ module RubyVow
       test/verification/typed_totality_test.rb
       test/lean/k_semantics_totality_test.rb
     ].freeze
+    T47_TESTS = %w[
+      test/conformance/T47_test.rb
+      test/verification/generic_service_replay_test.rb
+    ].freeze
     T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
     CLI_TESTS = %w[
       test/cli_boundary_test.rb
@@ -209,13 +213,22 @@ module RubyVow
     end
 
     def self.run_test_suite(name)
-      tests = if BASE_SUITES.include?(name)
+      tests = suite_test_paths(name)
+      outputs = tests.map do |rel|
+        Open3.capture3({}, RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), File.expand_path("../../#{rel}", __dir__))
+      end
+      summarize_outputs(name, tests, outputs)
+    end
+
+    def self.suite_test_paths(name)
+      if BASE_SUITES.include?(name)
                 base_suite_tests(name)
               else
                 case name
                 when "cli" then CLI_TESTS
                 when "core" then CORE_TESTS
                 when "t35" then T35_TESTS
+                when "t47" then T47_TESTS
                 when "t49", "v37" then T49_TESTS
                 when "t50", "v38" then T50_TESTS
                 when "t40" then T40_TEST_NAMES.keys
@@ -227,10 +240,6 @@ module RubyVow
                   ["test/conformance/#{name.upcase}_test.rb"]
                 end
               end
-      outputs = tests.map do |rel|
-        Open3.capture3({}, RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), File.expand_path("../../#{rel}", __dir__))
-      end
-      summarize_outputs(name, tests, outputs)
     end
 
     def self.summarize_outputs(name, tests, outputs)

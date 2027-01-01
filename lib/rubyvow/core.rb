@@ -69,6 +69,7 @@ module RubyVow
       lib/rubyvow/verification/loop_checker.rb
       lib/rubyvow/verification/state_checker.rb lib/rubyvow/verification/termination.rb
       lib/rubyvow/verification/generic_service.rb lib/rubyvow/verification/guarantees.rb lib/rubyvow/verification/stack_model.rb
+      lib/rubyvow/verification/generic_service_replay.rb
       lib/rubyvow/verification/full_k_proof.rb lib/rubyvow/verification/k_correspondence.rb lib/rubyvow/verification/lean.rb
       lib/rubyvow/verification/prism_bridge.rb
       lib/rubyvow/verification/z3.rb lib/rubyvow/verification/quarantine.rb lib/rubyvow/verification/recovery.rb
@@ -532,6 +533,13 @@ module RubyVow
         end
         instance_result = Verification::GenericService.new.check(method: method,
           instantiation: { type: type_name }, service: service, source_binding: computed_binding)
+        if Array(instance_result[:errors]).any? { |item| item[:code] == 'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH' }
+          errors << Core.error('GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH',
+            'service evidence is not bound to the parsed concrete implementation', concrete_method[:header_line], 0)
+          obligations << generic_unknown_obligation(method[:target], type_name, source_digest,
+            'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH', 'service evidence is not bound to the parsed concrete implementation')
+          next
+        end
         service_obligations = Array(instance_result[:obligations]).map do |item|
           item.merge(id: "#{method[:target]}[#{type_name}]:#{item[:class] || 'service'}",
             claim: "#{parameter_name}=#{type_name} satisfies the #{service[:name]} #{item[:class] || 'service'} obligation",

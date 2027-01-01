@@ -264,6 +264,26 @@ class T47StackSequenceModelTest < Minitest::Test
       assert generic.all? { |item| item['status'] == 'CONDITIONAL' }, generic.inspect
       assert report['input_manifest'].any? { |item| item['path'] == manifest_path }
 
+      producer_report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      service_row = producer_report.fetch('obligations').find { |item| item['scope'] == 'generic service instantiation' }
+      service_row.dig('evidence')['lean_source'] += "\n-- tampered\n"
+      rejected_artifact = RubyVow::Consumers.verify_source_report(path, producer_report)
+      refute rejected_artifact.fetch('valid'), rejected_artifact.inspect
+      assert rejected_artifact.fetch('errors').any? { |error| error.start_with?('GENERIC_') }, rejected_artifact.inspect
+
+      baseline = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      ordinary_tamper = JSON.parse(JSON.generate(baseline))
+      ordinary_tamper.fetch('obligations').find { |item| item['id'] == '.compare:ensures:1' }['source_digest'] = '0' * 64
+      ordinary_reference_tamper = JSON.parse(JSON.generate(baseline))
+      ordinary_reference_tamper.fetch('proof_ref').find { |item| item['obligation_id'] == '.compare:ensures:1' }['artifact_digest'] = '0' * 64
+      ordinary_checked_tamper = JSON.parse(JSON.generate(baseline))
+      ordinary_checked_tamper['checked_keys'].delete('.compare:ensures:1')
+      [ordinary_tamper, ordinary_reference_tamper, ordinary_checked_tamper].each do |tampered_report|
+        replay = RubyVow::EvidenceChecker.verify_isolated(path, tampered_report)
+        refute replay[:valid], replay.inspect
+        assert_equal 'REJECTED', replay[:decision]
+      end
+
       unrelated = generic_cli_service_binding(source)
       unrelated.dig('implementations', 'Integer', 'compare', 'law_evidence')['lean_source'] =
         "import Std\ndef rubyvow_compare_Integer (x y : Int) : Int := 0\ntheorem rubyvow_law_reflexivity (x : Int) : rubyvow_compare_Integer x x = 0 := by rfl\ntheorem rubyvow_law_transitivity (x y z : Int) (hxy : rubyvow_compare_Integer x y ≤ 0) (hyz : rubyvow_compare_Integer y z ≤ 0) : rubyvow_compare_Integer x z ≤ 0 := by simp [rubyvow_compare_Integer]\n"
@@ -282,8 +302,15 @@ class T47StackSequenceModelTest < Minitest::Test
       assert_includes raw.dig(:errors).map { |item| item[:code] }, 'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH'
       code, tampered = run_cli_verify(path)
       assert_equal 3, code, tampered.inspect
-      assert_equal false, tampered['independent_checker']
+      assert_equal true, tampered['independent_checker']
       assert_equal 'UNKNOWN', tampered['replay_result']
+      stale_rows = tampered.fetch('obligations').select { |item| item['scope'] == 'generic service instantiation' }
+      assert_equal 1, stale_rows.length, stale_rows.inspect
+      assert_equal '.pick[Integer]:generic_service', stale_rows.first.fetch('id')
+      assert_equal 'UNKNOWN', stale_rows.first.fetch('status')
+      assert_includes stale_rows.first.fetch('reason_codes'), 'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH'
+      refute_includes tampered.fetch('checked_keys'), stale_rows.first.fetch('id')
+      assert_includes tampered.fetch('errors').map { |item| item['code'] }, 'GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH'
     end
   end
 
@@ -294,6 +321,9 @@ class T47StackSequenceModelTest < Minitest::Test
       malformed_rows = [nil, {},
         { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer',
           'service' => { 'name' => 'ComparableService', 'operations' => {}, 'implementations' => {} } }]
+      malformed_service = generic_cli_service_binding(source)
+      malformed_service['operations']['compare'] = nil
+      malformed_rows << { 'method_target' => '.pick', 'type_parameter' => 'T', 'type' => 'Integer', 'service' => malformed_service }
       malformed_rows.each do |row|
         File.write(manifest_path, JSON.generate('schema' => 1, 'bindings' => [row]))
         raw = RubyVow::Core.check(path)
