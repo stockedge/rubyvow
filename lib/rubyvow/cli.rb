@@ -10,6 +10,7 @@ require "find"
 require_relative "evidence_checker"
 require_relative "spec_diff"
 require_relative "analysis/source_effects"
+require_relative "analysis/effect_inputs"
 require_relative "analysis/linear_resources"
 require_relative "consumers"
 require_relative "spec_packages"
@@ -186,8 +187,14 @@ module RubyVow
         return emit(result, code, opts[:format])
       end
       if command == "init"
-        payload = { schema: 3, status: "UNSUPPORTED", command: command, message: "#{command} is not implemented in this build" }
-        return emit(payload, 3, opts[:format])
+        begin
+          require_relative "initializer"
+          raise ArgumentError, "init accepts at most one destination directory" if args.length > 1
+          path = RubyVow::Initializer.create(args.first || ".")
+          return emit({ schema: 3, status: "CREATED", command: "init", files: [File.basename(path)] }, 0, opts[:format])
+        rescue ArgumentError, SystemCallError => error
+          return emit({ schema: 3, status: "ERROR", command: "init", errors: [{ code: "INIT_DESTINATION_INVALID", message: error.message }] }, 2, opts[:format])
+        end
       end
       path = args.shift
       unless path && File.file?(path)
@@ -206,20 +213,23 @@ module RubyVow
         return emit(proof_report, code, opts[:format])
       end
       if command == "effects"
-        return emit({ schema: 3, status: "ERROR", errors: [{ code: "EFFECT_MANIFEST_MISSING", message: "effects requires --manifest with target, declared_effects, and external_effects" }] }, 2, opts[:format]) unless opts[:effect_manifest] && File.file?(opts[:effect_manifest])
         begin
-          manifest = JSON.parse(File.read(opts[:effect_manifest]), allow_duplicate_key: false)
-          unless manifest.is_a?(Hash) && manifest["target"].is_a?(String) && manifest["declared_effects"].is_a?(Hash) && manifest["external_effects"].is_a?(Hash)
-            return emit({ schema: 3, status: "ERROR", errors: [{ code: "EFFECT_MANIFEST_INVALID", message: "manifest fields are malformed" }] }, 2, opts[:format])
+          if opts[:effect_manifest] && !File.file?(opts[:effect_manifest])
+            return emit({ schema: 3, status: "ERROR", errors: [{ code: "EFFECT_MANIFEST_MISSING", message: "effects manifest does not exist" }] }, 2, opts[:format])
           end
-          source = File.binread(path).force_encoding(Encoding::UTF_8)
-          report = RubyVow::Analysis::SourceEffects.analyze(source, target: manifest["target"],
-            declared_effects: manifest["declared_effects"], external_effects: manifest["external_effects"])
+          source_bytes = File.binread(path)
+          input = RubyVow::Analysis::EffectInputs.resolve(path, source_bytes, manifest_path: opts[:effect_manifest])
+          report = RubyVow::Analysis::SourceEffects.analyze(input.fetch(:source), target: input.fetch(:target),
+            declared_effects: input.fetch(:declared_effects), external_effects: input.fetch(:external_effects))
+          report["input_digest"] = Digest::SHA256.hexdigest(source_bytes)
+          report["analyzed_source_digest"] = Digest::SHA256.hexdigest(input.fetch(:source))
+          report["binding_digests"] = input.fetch(:binding_digests)
           report["command"] = "effects"
           code = report["status"] == "REFUTED" ? 1 : 3
           return emit(report, code, opts[:format])
-        rescue JSON::ParserError => error
-          return emit({ schema: 3, status: "ERROR", errors: [{ code: "EFFECT_MANIFEST_INVALID", message: error.message }] }, 2, opts[:format])
+        rescue JSON::ParserError, ArgumentError, SystemCallError, EncodingError => error
+          code = opts[:effect_manifest] ? "EFFECT_MANIFEST_INVALID" : "EFFECT_SOURCE_INVALID"
+          return emit({ schema: 3, status: "ERROR", errors: [{ code: code, message: error.message }] }, 2, opts[:format])
         end
       end
       begin

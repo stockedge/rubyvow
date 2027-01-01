@@ -10,7 +10,7 @@ module RubyVow
     # contracts are resolved. Dynamic dispatch remains UNKNOWN.
     module SourceEffects
       EFFECT_KEYS = %w[needs reads writes fails].freeze
-      DYNAMIC_DISPATCH = %i[send public_send __send__ method_missing eval instance_eval class_eval].freeze
+      DYNAMIC_DISPATCH = %i[send public_send __send__ method_missing eval instance_eval class_eval define_method define_singleton_method].freeze
       module_function
 
       def analyze(source, target:, declared_effects:, external_effects: {})
@@ -41,6 +41,10 @@ module RubyVow
           visited[method[:target]] = true
           method[:calls].each do |call|
             label = call[:label]
+            if call[:unsupported]
+              unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => call[:reason] }
+              next
+            end
             if DYNAMIC_DISPATCH.include?(call[:name])
               unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "dynamic dispatch" }
               next
@@ -57,7 +61,7 @@ module RubyVow
               end
               if contract_record?(raw_contract)
                 contract_id = raw_contract["id"] || raw_contract[:id]
-                closure = contract_closure(contract_id, contract_index)
+                closure = contract_closure(contract_id, contract_index, raw_contract)
                 if closure[:error]
                   contract_errors << { "contract_id" => contract_id, "chain" => chain + [label], "reason" => closure[:error] }
                   unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => closure[:error] }
@@ -119,6 +123,7 @@ module RubyVow
 
       def collect_methods(root, source)
         methods = {}
+        scope_uncertainties = Hash.new { |hash, key| hash[key] = [] }
         walk_scope = lambda do |node, owner, visibility|
           case node
           when Prism::ProgramNode
@@ -134,13 +139,27 @@ module RubyVow
             node.body.each do |child|
               if child.is_a?(Prism::CallNode) && child.receiver.nil? && %i[private protected public].include?(child.name)
                 current_visibility = child.name
+              elsif child.is_a?(Prism::CallNode) && %i[define_method define_singleton_method alias_method undef_method remove_method attr_reader attr_writer attr_accessor prepend include extend].include?(child.name)
+                label = child.name.to_s
+                scope_uncertainties[owner] << unsupported_call(label, "dynamic class-level method change")
+              elsif child.is_a?(Prism::AliasMethodNode) || child.is_a?(Prism::UndefNode)
+                scope_uncertainties[owner] << unsupported_call(child.slice.to_s, "method table mutation is unresolved")
+              elsif [Prism::ConstantWriteNode, Prism::ConstantPathWriteNode].any? { |type| child.is_a?(type) }
+                scope_uncertainties[owner] << unsupported_call(child.slice.to_s, "class-level constant mutation is unresolved")
               elsif child.is_a?(Prism::DefNode)
                 singleton = !child.receiver.nil?
                 separator = singleton ? "." : "#"
                 target = "#{owner}#{separator}#{child.name}"
-                methods[target] = { target: target, owner: owner, name: child.name,
+                method = { target: target, owner: owner, name: child.name,
                                     singleton: singleton, visibility: current_visibility,
                                     calls: collect_calls(child.body, source) }
+                # Default argument expressions run at call time and can have
+                # effects before the method body starts.
+                collect_calls(child.parameters, source, method[:calls]) if child.respond_to?(:parameters)
+                # Reopening/redefining a method changes which body Ruby executes.
+                # A source-only resolver cannot prove which definition is effective.
+                method[:calls] << unsupported_call("repeated definition #{target}", "ambiguous method definition") if methods.key?(target)
+                methods[target] = method
               elsif child.is_a?(Prism::ClassNode) || child.is_a?(Prism::ModuleNode)
                 walk_scope.call(child, owner, :public)
               end
@@ -148,6 +167,9 @@ module RubyVow
           end
         end
         walk_scope.call(root, "", :public)
+        methods.each_value do |method|
+          method[:calls].concat(scope_uncertainties[method[:owner]])
+        end
         methods
       end
       private_class_method :collect_methods
@@ -163,10 +185,44 @@ module RubyVow
           label = receiver_text ? "#{receiver_text}.#{node.name}" : node.name.to_s
           calls << { name: node.name, receiver: receiver, label: label, node: node }
         end
+        case node
+        when Prism::SuperNode
+          calls << unsupported_call("super", "super dispatch is unresolved")
+        when Prism::ForwardingSuperNode
+          calls << unsupported_call("super", "super dispatch is unresolved")
+        when Prism::YieldNode
+          calls << unsupported_call("yield", "yield target is unresolved")
+        when Prism::XStringNode
+          calls << unsupported_call("backtick", "command execution is unresolved")
+        when Prism::InterpolatedXStringNode
+          calls << unsupported_call("backtick", "command execution is unresolved")
+        when Prism::AliasMethodNode, Prism::UndefNode
+          calls << unsupported_call(node.slice.to_s, "method table mutation is unresolved")
+        when Prism::ConstantWriteNode, Prism::ConstantAndWriteNode, Prism::ConstantOperatorWriteNode,
+             Prism::ConstantOrWriteNode, Prism::ConstantPathWriteNode, Prism::ConstantPathAndWriteNode,
+             Prism::ConstantPathOperatorWriteNode, Prism::ConstantPathOrWriteNode
+          calls << unsupported_call(node.slice.to_s, "constant mutation is unresolved")
+        when Prism::CallOperatorWriteNode, Prism::IndexAndWriteNode, Prism::IndexOperatorWriteNode, Prism::IndexOrWriteNode
+          calls << unsupported_call(node.slice.to_s, "attribute or index mutation is unresolved")
+        when Prism::InstanceVariableReadNode, Prism::InstanceVariableWriteNode,
+             Prism::InstanceVariableAndWriteNode, Prism::InstanceVariableOperatorWriteNode,
+             Prism::InstanceVariableOrWriteNode, Prism::ClassVariableReadNode,
+             Prism::ClassVariableWriteNode, Prism::ClassVariableAndWriteNode,
+             Prism::ClassVariableOperatorWriteNode, Prism::ClassVariableOrWriteNode,
+             Prism::GlobalVariableReadNode, Prism::GlobalVariableWriteNode,
+             Prism::GlobalVariableAndWriteNode, Prism::GlobalVariableOperatorWriteNode,
+             Prism::GlobalVariableOrWriteNode
+          calls << unsupported_call(node.slice.to_s, "state access is unresolved")
+        end
         node.child_nodes.compact.each { |child| collect_calls(child, source, calls) }
         calls
       end
       private_class_method :collect_calls
+
+      def unsupported_call(label, reason)
+        { name: nil, receiver: nil, label: label, unsupported: true, reason: reason }
+      end
+      private_class_method :unsupported_call
 
       def resolve_internal(call, current, methods)
         receiver = call[:receiver]
@@ -185,12 +241,22 @@ module RubyVow
 
       def normalize_effects(value)
         return nil unless value.is_a?(Hash)
+        allowed = (EFFECT_KEYS + ["unknown", :unknown, *EFFECT_KEYS.map(&:to_sym)]).uniq
+        return nil unless (value.keys - allowed).empty?
+        return nil if value.key?("unknown") && value.key?(:unknown)
+        unknown_present = value.key?("unknown") || value.key?(:unknown)
+        unknown_value = value.key?("unknown") ? value["unknown"] : value[:unknown]
+        return nil if unknown_present && unknown_value != true && unknown_value != false
         effects = EFFECT_KEYS.to_h do |key|
-          items = value[key] || value[key.to_sym] || []
-          return nil unless items.is_a?(Array) && items.all? { |item| item.is_a?(String) }
+          symbol_key = key.to_sym
+          return nil if value.key?(key) && value.key?(symbol_key)
+          present = value.key?(key) || value.key?(symbol_key)
+          items = value.key?(key) ? value[key] : (value.key?(symbol_key) ? value[symbol_key] : [])
+          return nil if present && !items.is_a?(Array)
+          return nil unless items.is_a?(Array) && items.all? { |item| item.is_a?(String) && !item.strip.empty? }
           [key, items.uniq]
         end
-        effects["unknown"] = !!(value["unknown"] || value[:unknown])
+        effects["unknown"] = unknown_present && unknown_value == true
         effects
       end
       private_class_method :normalize_effects
@@ -204,13 +270,14 @@ module RubyVow
         external_effects.each_with_object({}) do |(key, value), index|
           next unless contract_record?(value)
           id = value["id"] || value[:id]
-          index[id.to_s] = value if id.is_a?(String) && !id.empty?
-          index[key.to_s] ||= value
+          next unless id.is_a?(String) && !id.empty?
+          index[id] = :ambiguous if index.key?(id)
+          index[id] ||= value
         end
       end
       private_class_method :index_contracts
 
-      def contract_closure(root_id, index)
+      def contract_closure(root_id, index, supplied_root = nil)
         return { error: "trusted contract id is missing" } unless root_id.is_a?(String) && !root_id.empty?
         found = {}
         active = {}
@@ -218,14 +285,27 @@ module RubyVow
           return "contract dependency cycle" if active[id]
           return nil if found.key?(id)
           record = index[id]
+          return "ambiguous trusted contract id: #{id}" if record == :ambiguous
           return "missing transitive contract dependency: #{id}" unless record
+          if id == root_id && supplied_root && contract_identity(supplied_root) != contract_identity(record)
+            return "external contract record does not match indexed id: #{id}"
+          end
           approved = record["approved"].nil? ? record[:approved] : record["approved"]
           revoked = record["revoked"].nil? ? record[:revoked] : record["revoked"]
           return "contract is not approved: #{id}" unless approved == true
+          return "contract has invalid revoked flag: #{id}" unless [nil, true, false].include?(revoked)
           return "contract has been revoked: #{id}" if revoked == true
           dependencies = record["dependencies"] || record[:dependencies] || []
           return "contract dependencies must be an array: #{id}" unless dependencies.is_a?(Array)
           active[id] = true
+          dependencies.each do |dependency|
+            next unless contract_record?(dependency)
+            dependency_id = dependency["id"] || dependency[:id]
+            indexed_dependency = index[dependency_id]
+            return "missing transitive contract dependency: #{dependency_id}" unless indexed_dependency
+            return "ambiguous trusted contract id: #{dependency_id}" if indexed_dependency == :ambiguous
+            return "embedded contract dependency does not match indexed id: #{dependency_id}" unless contract_identity(dependency) == contract_identity(indexed_dependency)
+          end
           dependency_ids = dependencies.map { |dependency| contract_record?(dependency) ? (dependency["id"] || dependency[:id]) : dependency }
           return "invalid contract dependency id: #{id}" unless dependency_ids.all? { |dep| dep.is_a?(String) && !dep.empty? }
           dependency_ids.sort.each do |dependency_id|
@@ -245,6 +325,18 @@ module RubyVow
         error ? { error: error } : { contracts: found.values }
       end
       private_class_method :contract_closure
+
+      def contract_identity(record)
+        dependencies = record["dependencies"] || record[:dependencies] || []
+        return nil unless dependencies.is_a?(Array)
+        dependencies = dependencies.map { |entry| contract_record?(entry) ? (entry["id"] || entry[:id]) : entry }
+        { "id" => record["id"] || record[:id],
+          "effects" => normalize_effects(record["effects"] || record[:effects]),
+          "dependencies" => dependencies,
+          "approved" => record.key?("approved") ? record["approved"] : record[:approved],
+          "revoked" => record.key?("revoked") ? record["revoked"] : record[:revoked] }
+      end
+      private_class_method :contract_identity
 
       def empty_effects
         { "needs" => [], "reads" => [], "writes" => [], "fails" => [], "unknown" => false }

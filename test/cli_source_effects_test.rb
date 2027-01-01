@@ -1,0 +1,172 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "json"
+require "tmpdir"
+require "stringio"
+require_relative "../lib/rubyvow/cli"
+
+class CLISourceEffectsTest < Minitest::Test
+  def invoke(path, *options)
+    output = StringIO.new
+    previous = $stdout
+    $stdout = output
+    code = RubyVow::CLI.run(["effects", path, "--format", "json", *options])
+    [code, JSON.parse(output.string)]
+  ensure
+    $stdout = previous
+  end
+
+  def test_rbv_declared_bound_is_used_and_manifest_cannot_widen_it
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rbv")
+      File.write(path, <<~RUBY)
+        # rubyvow: 1
+        class Writer
+          verified def self.call() -> Integer
+            writes users
+            ensures result == 1
+            1
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code
+      assert_equal ["users"], report.dig("declared_effects", "writes")
+      manifest = File.join(dir, "effects.json")
+      File.write(manifest, JSON.generate("target" => "Writer.call", "declared_effects" => { "writes" => ["users", "audit"] }, "external_effects" => {}))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 2, code
+      assert_equal "ERROR", report.fetch("status")
+    end
+  end
+
+  def test_ruby_sidecar_supplies_effect_rows
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      File.write(path, "class Writer\n  def self.call\n    1\n  end\nend\n")
+      File.write(File.join(dir, "writer.rbvs"), <<~RUBY)
+        # rubyvow: 1
+        spec Writer.call
+          verified () -> Integer
+          writes users
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code
+      assert_equal ["users"], report.dig("declared_effects", "writes")
+      assert report.dig("binding_digests", "sidecar")
+    end
+  end
+
+  def test_manifest_may_supply_external_contracts_without_repeating_source_bound
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      File.write(path, <<~RUBY)
+        class Writer
+          # @vow verified () -> Integer
+          # @writes none
+          # @ensures result == 1
+          def self.call
+            1
+          end
+        end
+      RUBY
+      manifest = File.join(dir, "effects.json")
+      File.write(manifest, JSON.generate("target" => "Writer.call", "external_effects" => {}))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 3, code
+      assert_equal "TESTED", report.fetch("status")
+      assert_equal [], report.dig("declared_effects", "writes")
+    end
+  end
+
+  def test_adjacent_and_explicit_sidecar_conflicts_are_rejected
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      sidecar = File.join(dir, "writer.rbvs")
+      File.write(path, <<~RUBY)
+        class Writer
+          # @vow verified () -> Integer
+          # @writes users
+          # @ensures result == 1
+          def self.call
+            1
+          end
+        end
+      RUBY
+      File.write(sidecar, <<~RUBY)
+        # rubyvow: 1
+        spec Writer.call
+          verified () -> Integer
+          writes audit
+        end
+      RUBY
+      [path, sidecar].each do |input_path|
+        code, report = invoke(input_path)
+        assert_equal 2, code
+        assert_equal "ERROR", report.fetch("status")
+      end
+    end
+  end
+
+  def test_explicit_empty_sidecar_is_rejected_even_with_external_manifest
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      sidecar = File.join(dir, "writer.rbvs")
+      manifest = File.join(dir, "effects.json")
+      File.write(path, "class Writer\n  def self.call\n    1\n  end\nend\n")
+      File.write(sidecar, "# rubyvow: 1\n")
+      File.write(manifest, JSON.generate("target" => "Writer.call", "external_effects" => {}))
+      code, report = invoke(sidecar, "--manifest", manifest)
+      assert_equal 2, code
+      assert_equal "ERROR", report.fetch("status")
+    end
+  end
+
+  def test_comment_contract_bounds_private_call_effects
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      File.write(path, <<~RUBY)
+        class Writer
+          # @vow verified () -> Integer
+          # @writes users
+          # @ensures result == 1
+          def self.call
+            Repo.write() || 1
+          end
+        end
+      RUBY
+      manifest = File.join(dir, "effects.json")
+      File.write(manifest, JSON.generate(
+        "target" => "Writer.call",
+        "declared_effects" => { "writes" => ["users"] },
+        "external_effects" => { "Repo.write" => { "writes" => ["audit"] } }
+      ))
+      code, report = invoke(path, "--manifest", manifest)
+      assert_equal 1, code
+      assert_equal ["users"], report.dig("declared_effects", "writes")
+      assert_equal ["audit"], report.dig("observed_effects", "writes")
+      assert_equal ["writes:audit"], report.fetch("excess_effects")
+    end
+  end
+
+  def test_comment_contract_unresolved_call_is_not_promoted
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "writer.rb")
+      File.write(path, <<~RUBY)
+        class Writer
+          # @vow verified () -> Integer
+          # @writes none
+          # @ensures result == 1
+          def self.call
+            Dynamic.send(:write) || 1
+          end
+        end
+      RUBY
+      code, report = invoke(path)
+      assert_equal 3, code
+      assert_equal "UNKNOWN", report.fetch("status")
+    end
+  end
+end

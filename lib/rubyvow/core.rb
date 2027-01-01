@@ -53,7 +53,7 @@ module RubyVow
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/override_checker.rb
       lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
-      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/ownership.rb
+      lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/effect_inputs.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
       lib/rubyvow/verification/loop_checker.rb

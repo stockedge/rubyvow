@@ -13,6 +13,13 @@ gem install --local work/rubyvow.gem --install-dir work/gem-home
 
 ## Commands
 
+`init` creates `rubyvow_example.rbv` in an existing destination directory, defaulting to the current directory, and never overwrites an existing file. You can pass the generated example to `check`. An `SMT_VALID` result still has exit code 3, even with pinned tools, because only complete independently checked proof evidence satisfies `check`.
+
+```sh
+bin/rubyvow init . --format json
+bin/rubyvow check rubyvow_example.rbv
+```
+
 ```sh
 bin/rubyvow check path/to/file.rb --format json
 bin/rubyvow effects path/to/file.rb --manifest path/to/effects.json --format json
@@ -48,7 +55,7 @@ Solver-backed suites use `RUBYVOW_Z3` when explicitly set in the environment. Ru
 
 Exit values follow RV12: 0 means the requested proof gate passed, 1 means a checked violation, 2 means bad input/configuration, 3 means unknown/unsupported/stale/incomplete, and 4 means an internal inconsistency. Empty targets and incomplete evidence cannot pass. `PROVED` requires independent checker provenance, Lean kernel checking, no assumptions, and complete obligation coverage. SMT solver output alone is `SMT_VALID`, never `PROVED`.
 
-The `effects` command reads a JSON manifest with `target`, `declared_effects`, and `external_effects`. If the result relies on an approved transitive external effect-contract closure, it reports `CONDITIONAL` with the assumption IDs and digest closure. This scoped effect analysis is incomplete and exits 3; it does not prove a method postcondition.
+The `effects` command reads effect rows from a verified `.rbv` method, an adjacent `.rbvs` sidecar, or a Ruby `@vow` comment contract. Use `--manifest` to supply external call contracts. When a source declaration is present, a manifest may omit `declared_effects` or repeat the matching bound. A manifest with `target`, `declared_effects`, and `external_effects` remains supported for ordinary Ruby files without source contracts. A checked effect violation exits 1, invalid input exits 2, and incomplete or conditional analysis exits 3. The analysis does not prove a method postcondition.
 
 ## Current scope
 

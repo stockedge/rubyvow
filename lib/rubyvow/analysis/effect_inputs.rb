@@ -1,0 +1,128 @@
+# frozen_string_literal: true
+
+require "json"
+require "digest"
+require_relative "../frontend/source"
+require_relative "../build"
+
+module RubyVow
+  module Analysis
+    module EffectInputs
+      module_function
+
+      KEYS = %w[needs reads writes fails].freeze
+
+      def resolve(path, bytes, manifest_path: nil)
+        source = bytes.dup.force_encoding(Encoding::UTF_8)
+        raise ArgumentError, "effect input is not valid UTF-8" unless source.valid_encoding?
+        extension = File.extname(path)
+        sidecar_path = extension == ".rbvs" ? path : File.join(File.dirname(path), "#{File.basename(path, extension)}.rbvs")
+        sidecar_bytes = nil
+        if extension == ".rbvs"
+          source_path = path.sub(/\.rbvs\z/, ".rb")
+          raise ArgumentError, "sidecar implementation does not exist" unless File.file?(source_path)
+          sidecar_bytes = bytes
+          parsed = Frontend::Source.new(path, source, source_path: source_path).parse
+          analyzed = parsed.implementation_source
+          raise ArgumentError, "sidecar implementation is invalid" unless analyzed
+          implementation_contracts = Frontend::Source.new(source_path, analyzed).parse
+          if analyzed.match?(/^\s*#\s*@vow\s+(?:verified|total)\b/m) && !Array(implementation_contracts.errors).empty?
+            raise ArgumentError, "implementation comment contract is invalid"
+          end
+          duplicate_targets = Array(implementation_contracts.methods).map { |method| method[:target] } &
+            Array(parsed.methods).map { |method| method[:target] }
+          raise ArgumentError, "source and sidecar both declare effects for #{duplicate_targets.first}" unless duplicate_targets.empty?
+          raise ArgumentError, "sidecar has no effect contract" if Array(parsed.methods).empty?
+        else
+          parsed = Frontend::Source.new(path, source).parse
+          if extension != ".rbv" && File.file?(sidecar_path)
+            sidecar_bytes = File.binread(sidecar_path)
+            sidecar = sidecar_bytes.dup.force_encoding(Encoding::UTF_8)
+            raise ArgumentError, "sidecar is not valid UTF-8" unless sidecar.valid_encoding?
+            parsed_sidecar = Frontend::Source.new(sidecar_path, sidecar, source_path: path).parse
+            unless parsed_sidecar.implementation_source&.b == bytes.b
+              raise ArgumentError, "sidecar implementation changed during analysis"
+            end
+            errors = Array(parsed_sidecar.errors)
+            raise ArgumentError, errors.map { |error| error[:message] }.join("; ") unless errors.empty?
+            side_methods = Array(parsed_sidecar.methods)
+            parsed = Struct.new(:methods, :errors).new(Array(parsed.methods) + side_methods,
+              Array(parsed.errors) + Array(parsed_sidecar.errors))
+          end
+          analyzed = if extension == ".rbv"
+                       Build.erase(path, bytes, File.basename(path).sub(/\.rbv\z/, ".rb")).first
+                     else
+                       source
+                     end
+        end
+
+        claims_present = extension == ".rbv" || extension == ".rbvs" ||
+          source.match?(/^\s*#\s*@vow\s+(?:verified|total)\b/m) || !sidecar_bytes.nil?
+        errors = claims_present ? Array(parsed.errors) : Array(parsed.errors).select { |error| effect_error?(error) }
+        raise ArgumentError, errors.map { |error| error[:message] }.join("; ") unless errors.empty?
+        methods = Array(parsed.methods)
+        manifest = nil
+        manifest_bytes = nil
+        if manifest_path
+          manifest_bytes = File.binread(manifest_path)
+          manifest = JSON.parse(manifest_bytes, allow_duplicate_key: false)
+          unless manifest.is_a?(Hash) && manifest["target"].is_a?(String) && manifest["external_effects"].is_a?(Hash)
+            raise ArgumentError, "manifest fields are malformed"
+          end
+        end
+        target = manifest && manifest["target"]
+        selected = target ? methods.select { |method| method[:target] == target } : methods
+        if methods.any?
+          raise ArgumentError, "source effect target is missing or ambiguous" unless selected.one?
+          row = from_clauses(selected.first[:clauses])
+          if manifest && manifest.key?("declared_effects")
+            supplied = normalize(manifest["declared_effects"])
+            raise ArgumentError, "manifest declared_effects conflicts with source declaration" unless supplied == row
+          end
+        else
+          raise ArgumentError, "effects requires --manifest when no source effect rows are declared" unless manifest
+          row = normalize(manifest["declared_effects"])
+          raise ArgumentError, "manifest declared_effects must contain effect arrays" unless row
+        end
+        target ||= selected.first[:target]
+        external = manifest ? manifest["external_effects"] : {}
+        bindings = { "input" => Digest::SHA256.hexdigest(bytes), "analyzed" => Digest::SHA256.hexdigest(analyzed) }
+        bindings["sidecar"] = Digest::SHA256.hexdigest(sidecar_bytes) if sidecar_bytes
+        bindings["manifest"] = Digest::SHA256.hexdigest(manifest_bytes) if manifest_bytes
+        { source: analyzed, target: target, declared_effects: row, external_effects: external, binding_digests: bindings }
+      end
+
+      def effect_error?(error)
+        error.is_a?(Hash) && (error[:code].to_s.match?(/EFFECT|PURE/) || %w[TARGET_NOT_FOUND DUPLICATE_TARGET ORPHAN_ANNOTATION].include?(error[:code].to_s))
+      end
+
+      def effect_clause?(clause)
+        clause.is_a?(Hash) && (%w[needs reads writes fails].include?(clause[:kind].to_s) || clause[:kind].to_s == "pure")
+      end
+
+      def from_clauses(clauses)
+        row = KEYS.to_h { |key| [key, []] }
+        Array(clauses).each do |clause|
+          kind = clause[:kind].to_s
+          next if kind == "pure"
+          next unless KEYS.include?(kind)
+          names = clause[:text].to_s == "none" ? [] : clause[:text].to_s.split(",").map(&:strip)
+          row[kind].concat(names)
+        end
+        KEYS.each { |key| row[key] = row[key].uniq.sort }
+        row
+      end
+
+      def normalize(value)
+        return nil unless value.is_a?(Hash) && value.keys.map(&:to_s).all? { |key| KEYS.include?(key) }
+        KEYS.to_h do |key|
+          present = value.key?(key) || value.key?(key.to_sym)
+          list = value.key?(key) ? value[key] : value[key.to_sym]
+          list = [] unless present
+          return nil unless list.is_a?(Array) && list.all? { |name| name.is_a?(String) && name.match?(Frontend::Source::EFFECT_NAME) }
+          [key, list.uniq.sort]
+        end
+      end
+    end
+  end
+end
