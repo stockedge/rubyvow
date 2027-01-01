@@ -76,6 +76,53 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     end
   end
 
+  def test_generic_specialized_prism_model_rejects_refreshed_wrong_premise_and_claim
+    Dir.mktmpdir("rubyvow-t53-generic-specialized") do |dir|
+      source = File.join(dir, "policy.rbv")
+      File.write(source, "# rubyvow: 2.0\nverified def self.pick[T](left: T, right: T) -> T\nrequires true\nensures result == left\nleft\nend\n")
+      File.write(source.sub(/\.rbv\z/, ".services.json"), JSON.generate("schema" => 1, "bindings" => [
+        { "method_target" => ".pick", "type_parameter" => "T", "type" => "Integer" }
+      ]))
+      expected = RubyVow::EvidenceChecker.expected_from_source(source)
+      digest = "a" * 64
+      proof = "import Std\ntheorem rubyvow_post_1 (left : Int) (right : Int) (hpre : True) : left = left := by rfl\n"
+      row = { "id" => ".pick[Integer]:ensures:1[generic:Integer]",
+        "claim" => "T=Integer: requires -> result == left", "status" => "SMT_VALID",
+        "scope" => "ir", "requested_scope" => "ir", "source_digest" => digest, "dependency_ids" => [],
+        "backend" => "smt", "assurance" => "solver_validated_with_lean_model_proof", "basis" => "relative_to_tcb",
+        "axioms" => [], "assumptions" => [], "artifact_digest" => Digest::SHA256.hexdigest(proof),
+        "evidence" => { "lean_source" => proof, "witness" => { "left" => 0, "right" => 7 } } }
+      report = { "policy_digest" => digest, "verification_backend" => nil, "obligations" => [row],
+        "proof_ref" => [{ "obligation_id" => row.fetch("id"), "artifact_digest" => row.fetch("artifact_digest") }] }
+      service_expected = %w[preconditions guarantees effects termination laws].map do |kind|
+        { "id" => ".pick[Integer]:#{kind}", "status" => "CONDITIONAL", "scope" => "generic service instantiation" }
+      end
+      valid = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, report, expected, 90, service_expected)
+      assert valid.fetch(:valid), valid.inspect
+
+      wrong_premise = Marshal.load(Marshal.dump(report))
+      forged = wrong_premise.fetch("obligations").first
+      forged.dig("evidence")["lean_source"] = proof.sub("hpre : True", "hpre : False")
+      forged["artifact_digest"] = Digest::SHA256.hexdigest(forged.dig("evidence", "lean_source"))
+      wrong_premise.fetch("proof_ref").first["artifact_digest"] = forged["artifact_digest"]
+      rejected = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, wrong_premise, expected, 90, service_expected)
+      refute rejected.fetch(:valid), rejected.inspect
+      assert_includes rejected.fetch(:errors).join(" "), "KERNEL_REPLAY_FAILED"
+
+      wrong_claim = Marshal.load(Marshal.dump(report))
+      wrong_claim.fetch("obligations").first["claim"] = "T=Integer: requires -> result == right"
+      rejected_claim = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, wrong_claim, expected, 90, service_expected)
+      refute rejected_claim.fetch(:valid), rejected_claim.inspect
+      assert_includes rejected_claim.fetch(:errors).join(" "), "CLAIM_MISMATCH"
+
+      upgraded = Marshal.load(Marshal.dump(report))
+      upgraded.fetch("obligations").first["status"] = "PROVED"
+      rejected_status = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, upgraded, expected, 90, service_expected)
+      refute rejected_status.fetch(:valid), rejected_status.inspect
+      assert_includes rejected_status.fetch(:errors).join(" "), "STATUS_BINDING_MISMATCH"
+    end
+  end
+
   def test_evidence_replay_rechecks_every_snapshotted_byte_before_success
     Dir.mktmpdir("rubyvow-t53-replay-race") do |dir|
       input = File.join(dir, "evidence.json")

@@ -190,7 +190,8 @@ module RubyVow
         return nil if replacement.bytesize > original.bytesize
         lines[index] = replacement.ljust(original.bytesize, " ") + (match[8] || "")
         target = "#{receiver ? '.' : '#'}#{name}"
-        metadata[[index + 1, target]] = { "generic" => !type_parameters.nil?, "parameters" => parameter_text.to_s,
+        metadata[[index + 1, target]] = { "generic" => !type_parameters.nil?, "type_parameters" => type_parameters.to_s,
+          "parameters" => parameter_text.to_s,
           "return_type" => return_type }
       end
       return nil unless metadata.values.any? { |row| row["generic"] }
@@ -208,6 +209,7 @@ module RubyVow
       bodies = {}
       proof_models = {}
       targets = []
+      generic_parameters = {}
       visit = nil
       visit = lambda do |node, namespace|
         return unless node.respond_to?(:type)
@@ -223,6 +225,12 @@ module RubyVow
           meta = view.fetch(:metadata)[[header_line, target]]
           if meta
             targets << target
+            if meta["generic"]
+              generic_parameters[target] = meta.fetch("type_parameters").delete_prefix("[").delete_suffix("]").split(",").map do |parameter|
+                name, constraint = parameter.strip.split(":", 2)
+                { "name" => name.to_s.strip, "constraint" => constraint&.strip }
+              end
+            end
             statements = Array(node.body&.body).compact
             requires = []
             ensures = []
@@ -260,7 +268,7 @@ module RubyVow
       end
       view.fetch(:parsed).value.compact_child_nodes.each { |node| visit.call(node, "") }
       { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts,
-        bodies: bodies, proof_models: proof_models, generic_targets: targets.uniq,
+        bodies: bodies, proof_models: proof_models, generic_targets: targets.uniq, generic_parameters: generic_parameters,
         coverage_inventory: expected_coverage_inventory(source) }
     end
 
@@ -691,6 +699,7 @@ module RubyVow
       expected = expected_from_source(path)
       errors = []
       generic_check = nil
+      generic_specialized_expected = []
       generic_present = Array(report["obligations"]).any? do |item|
         item.is_a?(Hash) && (item["scope"] == "generic service instantiation" || item["id"].to_s.include?("[generic:"))
       end || Array(report["input_manifest"]).any? do |item|
@@ -702,7 +711,18 @@ module RubyVow
           return { valid: false, decision: "REJECTED", expected_targets: [], expected_obligations: [],
             checked_keys: [], errors: Array(generic_check[:errors]) }
         end
-        generic_expected = Array(generic_check[:expected_obligations])
+        service_expected = Array(generic_check[:expected_obligations]).select do |item|
+          item["scope"] == "generic service instantiation"
+        end
+        specialized_check = verify_generic_specialized_rows(path, report, expected, lean_timeout, service_expected)
+        unless specialized_check[:valid]
+          return { valid: false, decision: "REJECTED", expected_targets: [], expected_obligations: [],
+            checked_keys: [], errors: Array(specialized_check[:errors]) }
+        end
+        generic_specialized_expected = Array(specialized_check[:expected_obligations])
+        generic_expected = Array(generic_check[:expected_obligations]).select do |item|
+          item["scope"] == "generic service instantiation"
+        end + generic_specialized_expected
         generic_ids = generic_expected.map { |item| item.fetch("id") }
         ordinary_expected = expected.fetch(:obligations)
         ordinary_ids = ordinary_expected.map { |item| item.fetch("id") }
@@ -923,15 +943,135 @@ module RubyVow
         end
       refuted = valid && report["status"] == "REFUTED" && !replayed_refutations.empty?
       generic_expected = generic_check ? Array(generic_check[:expected_obligations]) : []
-      generic_checked = generic_check ? Array(generic_check[:checked_keys]) : []
+      generic_expected = generic_expected.select { |item| item["scope"] == "generic service instantiation" } if generic_check
+      generic_checked = generic_check ? Array(generic_check[:checked_keys]) & generic_expected.map { |item| item["id"] } : []
+      generic_checked.concat(generic_specialized_expected.select { |item| item["status"] != "UNKNOWN" }.map { |item| item["id"] })
       decision = valid ? (generic_check ? "UNKNOWN" : proven ? "PROVED" : refuted ? "REFUTED" : "UNKNOWN") : "REJECTED"
       { valid: valid, decision: decision,
         checked_keys: (derived_checked + generic_checked).uniq.sort, expected_targets: expected_targets,
         unresolved_counterexample_keys: unsupported_refutations,
-        expected_obligations: expected[:obligations] + generic_expected,
+        expected_obligations: expected[:obligations] + generic_expected + generic_specialized_expected,
         generic_service: generic_check, errors: errors + (generic_check ? Array(generic_check[:errors]) : []) }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
+    end
+
+    def verify_generic_specialized_rows(path, report, expected, lean_timeout, service_expected = [])
+      source = expected.fetch(:source)
+      manifest_path = File.expand_path(path).sub(/\.(?:rbv|rbvs)\z/, ".services.json")
+      bindings = if File.file?(manifest_path)
+                   parsed = JSON.parse(File.binread(manifest_path), allow_duplicate_key: false)
+                   parsed.is_a?(Hash) && parsed["bindings"].is_a?(Array) ? parsed["bindings"] : []
+                 else
+                   []
+                 end
+      model_by_target = expected.fetch(:proof_models)
+      parameters_by_target = expected.fetch(:generic_parameters) || {}
+      derived = []
+      bindings.each do |binding|
+        next unless binding.is_a?(Hash)
+        target = binding["method_target"]
+        variable = binding["type_parameter"]
+        concrete = binding["type"]
+        model = model_by_target[target]
+        generic_parameter = Array(parameters_by_target[target]).find { |item| item["name"] == variable }
+        next unless model && generic_parameter && concrete.is_a?(String)
+        service_prefix = "#{target}[#{concrete}]:"
+        conditional_binding = service_expected.any? do |item|
+          item["id"].to_s.start_with?(service_prefix) && item["status"] == "CONDITIONAL"
+        end
+        next unless conditional_binding
+        model.fetch("ensures").each_with_index do |expression, index|
+          claim = slice(source, expression.location)
+          derived << { "id" => "#{target}[#{concrete}]:ensures:#{index + 1}[generic:#{concrete}]",
+            "claim" => "#{variable}=#{concrete}: requires -> #{claim}", "model" => model,
+            "variable" => variable, "concrete" => concrete, "ordinal" => index + 1 }
+        end
+      end
+      actual = Array(report["obligations"]).select { |item| item.is_a?(Hash) && item["id"].to_s.include?("[generic:") }
+      expected_ids = derived.map { |item| item.fetch("id") }.sort
+      return generic_specialized_failure("GENERIC_METHOD_OBLIGATION_COVERAGE") unless actual.map { |item| item["id"] }.sort == expected_ids
+
+      derived.each do |want|
+        item = actual.find { |row| row["id"] == want["id"] }
+        return generic_specialized_failure("GENERIC_METHOD_CLAIM_MISMATCH:#{want['id']}") unless
+          item["claim"] == want["claim"] && item["scope"] == "ir" && item["requested_scope"] == "ir" &&
+          item["source_digest"] == report["policy_digest"] && Array(item["dependency_ids"]).empty?
+        return generic_specialized_failure("GENERIC_METHOD_STATUS_INVALID:#{want['id']}") unless
+          %w[UNKNOWN PROVED SMT_VALID REFUTED].include?(item["status"])
+        expected_backend = report["verification_backend"] == "lean" ? "lean" : "smt"
+        expected_assurance = if item["status"] == "PROVED"
+                               "kernel_checked"
+                             elsif item["status"] == "SMT_VALID"
+                               report["verification_backend"] == "smt" ? "solver_validated" : "solver_validated_with_lean_model_proof"
+                             else
+                               "unknown"
+                             end
+        if item["status"] == "REFUTED"
+          return generic_specialized_failure("GENERIC_METHOD_STATUS_BINDING_MISMATCH:#{want['id']}") unless
+            item["assurance"] == "independently_replayed_counterexample" && item["basis"].nil? && %w[z3 cruby].include?(item["backend"])
+          refutation_model = Marshal.load(Marshal.dump(want.fetch("model")))
+          refutation_model["parameters"].each do |parameter|
+            parameter["type"] = parameter.fetch("type").gsub(/\b#{Regexp.escape(want.fetch('variable'))}\b/, want.fetch("concrete"))
+          end
+          refutation = independent_counterexample_valid?(refutation_model, source, want.fetch("ordinal"), item["counterexample"])
+          return generic_specialized_failure("GENERIC_METHOD_COUNTEREXAMPLE_REPLAY_FAILED:#{want['id']}") unless refutation == :valid
+          want["status"] = "REFUTED"
+          next
+        elsif item["status"] == "PROVED"
+          return generic_specialized_failure("GENERIC_METHOD_STATUS_BINDING_MISMATCH:#{want['id']}") unless
+            report["verification_backend"] == "lean" && item["backend"] == expected_backend &&
+            item["assurance"] == expected_assurance && item["basis"] == "relative_to_tcb"
+        elsif item["status"] == "SMT_VALID"
+          return generic_specialized_failure("GENERIC_METHOD_STATUS_BINDING_MISMATCH:#{want['id']}") unless
+            item["backend"] == "smt" && item["assurance"] == expected_assurance && item["basis"] == "relative_to_tcb"
+        else
+          return generic_specialized_failure("GENERIC_METHOD_STATUS_BINDING_MISMATCH:#{want['id']}") unless
+            item["assurance"] == "unknown" && item["basis"].nil? && %w[none smt lean z3].include?(item["backend"])
+        end
+        unless %w[PROVED SMT_VALID].include?(item["status"])
+          return generic_specialized_failure("GENERIC_METHOD_UNKNOWN_HAS_ARTIFACT:#{want['id']}") if
+            item["artifact_digest"] || item.dig("evidence", "lean_source")
+          want["status"] = item["status"]
+          next
+        end
+        unless want["concrete"] == "Integer"
+          return generic_specialized_failure("GENERIC_METHOD_PROOF_UNSUPPORTED_TYPE:#{want['id']}")
+        end
+        evidence = item["evidence"]
+        proof_source = evidence.is_a?(Hash) ? evidence["lean_source"] : nil
+        return generic_specialized_failure("GENERIC_METHOD_PROOF_MISSING:#{want['id']}") unless
+          proof_source.is_a?(String) && item["artifact_digest"] == Digest::SHA256.hexdigest(proof_source.b)
+        specialized_model = Marshal.load(Marshal.dump(want.fetch("model")))
+        specialized_model["parameters"].each do |parameter|
+          parameter["type"] = parameter.fetch("type").gsub(/\b#{Regexp.escape(want.fetch('variable'))}\b/, want.fetch("concrete"))
+        end
+        specialized_model["return_type"] = specialized_model.fetch("return_type").to_s.gsub(
+          /\b#{Regexp.escape(want.fetch('variable'))}\b/, want.fetch("concrete"))
+        candidates = %i[left right].map do |association|
+          independent_proof_check_source(proof_source, specialized_model, want.fetch("ordinal"), source,
+            witness: evidence["witness"], precondition_association: association)
+        end.compact.uniq { |candidate| candidate.fetch("expected_type") }
+        return generic_specialized_failure("GENERIC_METHOD_EXPECTED_TYPE_UNSUPPORTED:#{want['id']}") if candidates.empty?
+        selected = candidates.find { |candidate| candidate.fetch("witness_valid") }
+        return generic_specialized_failure("GENERIC_METHOD_WITNESS_INVALID:#{want['id']}") unless selected
+        checks = candidates.map do |candidate|
+          [candidate, Verification::Lean.new.check(candidate.fetch("source"), timeout_seconds: lean_timeout || 90)]
+        end
+        successful = checks.find { |_candidate, checked| checked[:valid] }
+        return generic_specialized_failure("GENERIC_METHOD_KERNEL_REPLAY_FAILED:#{want['id']}") unless successful
+        return generic_specialized_failure("GENERIC_METHOD_AXIOMS_MISMATCH:#{want['id']}") unless
+          item["axioms"] == successful.last[:used_axioms]
+        return generic_specialized_failure("GENERIC_METHOD_ASSUMPTIONS_PRESENT:#{want['id']}") unless Array(item["assumptions"]).empty?
+        want["status"] = item["status"]
+      end
+      { valid: true, expected_obligations: derived }
+    rescue JSON::ParserError, KeyError, TypeError, ArgumentError, StandardError => error
+      generic_specialized_failure("GENERIC_METHOD_REPLAY_FAILED:#{error.class}")
+    end
+
+    def generic_specialized_failure(code)
+      { valid: false, expected_obligations: [], errors: [code] }
     end
 
     # SMT_VALID is not a proof. For the explicit SMT route, independently rerun

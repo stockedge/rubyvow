@@ -222,24 +222,24 @@ module RubyVow
 
     def self.suite_test_paths(name)
       if BASE_SUITES.include?(name)
-                base_suite_tests(name)
-              else
-                case name
-                when "cli" then CLI_TESTS
-                when "core" then CORE_TESTS
-                when "t35" then T35_TESTS
-                when "t47" then T47_TESTS
-                when "t49", "v37" then T49_TESTS
-                when "t50", "v38" then T50_TESTS
-                when "t40" then T40_TEST_NAMES.keys
-                when "integration"
-                  Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
-                when *NAMED_SUITES
-                  named_suite_tests(name)
-                else
-                  ["test/conformance/#{name.upcase}_test.rb"]
-                end
-              end
+        base_suite_tests(name)
+      else
+        case name
+        when "cli" then CLI_TESTS
+        when "core" then CORE_TESTS
+        when "t35" then T35_TESTS
+        when "t47" then T47_TESTS
+        when "t49", "v37" then T49_TESTS
+        when "t50", "v38" then T50_TESTS
+        when "t40" then T40_TEST_NAMES.keys
+        when "integration"
+          Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
+        when *NAMED_SUITES
+          named_suite_tests(name)
+        else
+          ["test/conformance/#{name.upcase}_test.rb"]
+        end
+      end
     end
 
     def self.summarize_outputs(name, tests, outputs)

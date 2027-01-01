@@ -5,7 +5,6 @@ require 'json'
 require 'prism'
 require_relative '../frontend/source'
 require_relative '../build'
-require_relative 'checker'
 require_relative 'lean'
 
 module RubyVow
@@ -62,7 +61,6 @@ module RubyVow
         actual_binding_pairs = actual_binding_keys.map { |method_target, type_variable, _type_name| [method_target, type_variable] }.uniq
 
         expected_service = []
-        expected_method = []
         rows.each do |binding|
           method = generic_methods.find { |candidate| candidate[:target] == binding['method_target'] }
           parameter = method && Array(method[:type_parameters]).find { |item| item[:name] == binding['type_parameter'] }
@@ -97,19 +95,14 @@ module RubyVow
           end
           expected_service.concat(service_obligation_rows(method, parameter[:name], type_name, service, expected_contract,
             operation, binding_evidence, law_source, lean, expected_policy_digest))
-          expected_method.concat(specialized_method_rows(method, parameter[:name], type_name, source_path,
-            expected_policy_digest, source, backend: report['verification_backend']))
         end
         (all_parameter_pairs - actual_binding_pairs).each do |method_target, variable|
           method = generic_methods.find { |candidate| candidate[:target] == method_target }
           expected_service << missing_instantiation_row(method, variable, expected_policy_digest)
         end
         actual_service = Array(report['obligations']).select { |item| item.is_a?(Hash) && item['scope'] == SERVICE_SCOPE }
-        actual_specialized = Array(report['obligations']).select { |item| item.is_a?(Hash) && item['id'].to_s.include?('[generic:') }
         expected_service_ids = expected_service.map { |item| item['id'] }.sort
-        expected_method_ids = expected_method.map { |item| item['id'] }.sort
         return reject('GENERIC_SERVICE_OBLIGATION_COVERAGE') unless actual_service.map { |item| item['id'] }.sort == expected_service_ids
-        return reject('GENERIC_METHOD_OBLIGATION_COVERAGE') unless actual_specialized.map { |item| item['id'] }.sort == expected_method_ids
 
         expected_service_by_id = expected_service.to_h { |item| [item['id'], item] }
         expected_service.each do |expected|
@@ -126,39 +119,15 @@ module RubyVow
             actual['status'] == expected['status'] && actual['basis'] == expected['basis']
           return reject("GENERIC_SERVICE_REFERENCE_MISMATCH:#{expected['id']}") unless proof_reference_matches?(report, actual, expected_policy_digest)
         end
-        expected_method.each do |expected|
-          actual = actual_specialized.find { |item| item['id'] == expected['id'] }
-          return reject("GENERIC_METHOD_CLAIM_MISMATCH:#{expected['id']}") unless
-            actual && %w[claim scope requested_scope backend assurance basis axioms dependency_ids reason_codes].all? do |field|
-              canonical(actual[field]) == canonical(expected[field])
-            end && actual['source_digest'] == expected_policy_digest
-          return reject("GENERIC_METHOD_STATUS_MISMATCH:#{expected['id']}") unless actual['status'] == expected['status']
-          return reject("GENERIC_METHOD_ARTIFACT_MISMATCH:#{expected['id']}") unless actual['artifact_digest'] == expected['artifact_digest']
-          return reject("GENERIC_METHOD_REFERENCE_MISMATCH:#{expected['id']}") unless proof_reference_matches?(report, actual, expected_policy_digest)
-          if %w[PROVED SMT_VALID].include?(actual['status'])
-            evidence = actual['evidence']
-            expected_source = expected.dig('evidence', 'lean_source')
-            return reject("GENERIC_METHOD_PROOF_MISMATCH:#{expected['id']}") unless
-              evidence.is_a?(Hash) && evidence['lean_source'] == expected_source &&
-              actual['artifact_digest'] == Digest::SHA256.hexdigest(expected_source.to_s.b)
-            replay = Lean.new.check(expected_source)
-            return reject("GENERIC_METHOD_PROOF_REPLAY_FAILED:#{expected['id']}") unless replay[:valid]
-            return reject("GENERIC_METHOD_AXIOMS_MISMATCH:#{expected['id']}") unless actual['axioms'] == replay[:used_axioms]
-            %w[z3 lean_valid used_axioms approved_axiom_types witness].each do |field|
-              return reject("GENERIC_METHOD_EVIDENCE_MISMATCH:#{expected['id']}") unless
-                canonical(evidence[field]) == canonical(expected.dig('evidence', field))
-            end
-          end
-        end
-        expected_generic_ids = expected_service_ids + expected_method_ids
+        expected_generic_ids = expected_service_ids
         return reject('GENERIC_REPORT_EXPECTED_KEYS_MISMATCH') unless
           (Array(report['expected_keys']) & expected_generic_ids).sort == expected_generic_ids.sort
-        expected_checked = (expected_service + expected_method).select { |item| item['status'] != 'UNKNOWN' }.map { |item| item['id'] }.sort
+        expected_checked = expected_service.select { |item| item['status'] != 'UNKNOWN' }.map { |item| item['id'] }.sort
         return reject('GENERIC_REPORT_CHECKED_KEYS_MISMATCH') unless
           (Array(report['checked_keys']) & expected_generic_ids).sort == expected_checked
         return reject('GENERIC_REPORT_PROMOTION') if report['status'] == 'PROVED' && expected_service.any?
-        { valid: true, decision: 'UNKNOWN', errors: [], expected_obligations: expected_service + expected_method,
-          checked_keys: (expected_service + expected_method).select { |item| item['status'] != 'UNKNOWN' }.map { |item| item['id'] }.sort }
+        { valid: true, decision: 'UNKNOWN', errors: [], expected_obligations: expected_service,
+          checked_keys: expected_service.select { |item| item['status'] != 'UNKNOWN' }.map { |item| item['id'] }.sort }
       rescue JSON::ParserError, KeyError, TypeError, ArgumentError => error
         reject("GENERIC_REPLAY_INPUT_INVALID:#{error.class}")
       rescue StandardError => error
@@ -318,32 +287,6 @@ module RubyVow
           'assumptions' => [], 'trusted_components' => [], 'dependency_ids' => [],
           'source_digest' => policy_digest, 'evidence' => nil, 'counterexample' => nil,
           'reason_codes' => ['GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH'] }
-      end
-
-      def specialized_method_rows(method, variable, type_name, path, policy_digest, source, backend: nil)
-        specialized = Marshal.load(Marshal.dump(method))
-        specialized[:target] = "#{method[:target]}[#{type_name}]"
-        specialized[:params].each { |parameter| parameter[:type] = parameter[:type].gsub(/\b#{Regexp.escape(variable)}\b/, type_name) }
-        specialized[:return_type] = specialized[:return_type].gsub(/\b#{Regexp.escape(variable)}\b/, type_name)
-        specialized[:clauses].each do |clause|
-          clause[:text] = clause[:text].gsub(/\b#{Regexp.escape(variable)}\b/, type_name) if clause[:text].is_a?(String)
-        end
-        specialized[:type_parameters] = []
-        specialized[:service_constraints] = []
-        checker_source = begin
-          Build.erase(path, source, File.basename(path).sub(/\.rbv\z/, '.rb')).first
-        rescue StandardError
-          nil
-        end
-        result = Checker.new(specialized, policy_digest, path, source: checker_source,
-          backend: backend&.to_sym).run
-        result[:obligations].map do |item|
-          copy = stringify(item)
-          copy['id'] = "#{copy['id']}[generic:#{type_name}]"
-          copy['claim'] = "#{variable}=#{type_name}: #{copy['claim']}"
-          copy['source_digest'] = policy_digest
-          copy
-        end
       end
 
       def manifest_matches?(manifest, expected)
