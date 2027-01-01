@@ -86,8 +86,14 @@ module RubyVow
 
         def finish
           @loans.each_value { |loan| issue("LOAN_LEAK", "loan #{loan[:id]} remains open at function exit", "REFUTED", loan[:path]) }
+          exceptional_unwind = @pending_exit.is_a?(Hash) && @pending_exit[:kind] == :raise
           @bindings.each do |name, binding|
             next unless binding[:owner]
+            if exceptional_unwind
+              @obligations << obligation("exception_scope_exit:#{name}",
+                "owned local leaves the function frame on unhandled exceptional exit", "TESTED", binding[:path])
+              next
+            end
             issue("OWNED_VALUE_LEAK", "owned value #{name} has no move or terminal disposition", "UNKNOWN", binding[:path])
           end
           @graph_summary = { "objects" => @objects.keys.sort, "bindings" => @bindings.transform_values { |binding| binding.slice(:object, :owner, :loan) } }
