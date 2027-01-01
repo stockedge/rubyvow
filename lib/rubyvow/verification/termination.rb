@@ -12,6 +12,8 @@ module RubyVow
         unless measure
           primitive = primitive_expression
           return [primitive_termination(primitive)] if primitive
+          exception = direct_declared_exception
+          return [declared_exception_termination(exception)] if exception
           calls = method_calls(@method[:body])
           code = if calls.any? { |name| %w[sleep wait join lock synchronize acquire].include?(name) }
                    'BLOCKING_PROGRESS_UNPROVEN'
@@ -30,6 +32,9 @@ module RubyVow
         pattern = /\A\s*#{n}\s*>\s*0\s*\?\s*(?:self\.)?#{name}\s*\(\s*#{n}\s*(?:-\s*(\d+))?\s*\)\s*:\s*(-?\d+)\s*\z/
         match = @method[:body].match(pattern)
         return [unknown('RECURSION_UNSUPPORTED', 'Expected a direct recursive conditional with a positive-measure guard') ] unless match
+        unless @method[:params].map { |parameter| parameter[:name] } == [measure]
+          return [unknown('RECURSION_ARGUMENT_MISMATCH', 'The recognized recursive call is supported only when the measure is the method’s sole parameter')]
+        end
         delta = match[1] ? Integer(match[1], 10) : 0
         pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| c[:text] }
         pre = IR::Expression.new(pre_texts.empty? ? 'true' : pre_texts.map { |t| "(#{t})" }.join(' && '))
@@ -83,6 +88,34 @@ module RubyVow
       end
 
       private
+
+      def direct_declared_exception
+        match = @method[:body].to_s.strip.match(/\A(?:raise|fail)\s+([A-Z]\w*(?:::[A-Z]\w*)*)\z/)
+        return nil unless match
+        declared = @method[:clauses].select { |clause| clause[:kind] == 'fails' }
+          .flat_map { |clause| clause[:text].split(',').map(&:strip) }
+        match[1] if declared == [match[1]]
+      end
+
+      def declared_exception_termination(exception)
+        {
+          id: "#{@method[:target]}:termination",
+          claim: "the method reaches its direct declared #{exception} exception exit in finite modeled steps",
+          status: 'CONDITIONAL', scope: 'ir', requested_scope: 'source', backend: 'structural',
+          assurance: 'finite_direct_exception_exit_with_source_lowering_boundary', basis: nil,
+          axioms: [], assumptions: [
+            'the source frontend preserves the direct raise as the modeled exception exit',
+            'modeled exception construction is finite; arbitrary Ruby exception constructors are outside this IR proof'
+          ],
+          trusted_components: ['Prism', 'RubyVow source parser', 'RubyVow exception-exit model'],
+          dependency_ids: [], source_digest: @source_digest,
+          spec_digest: Digest::SHA256.hexdigest(@method[:clauses].select { |clause| clause[:kind] == 'fails' }.map { |clause| clause[:text] }.join + @method[:body].to_s),
+          artifact_digest: nil,
+          evidence: { source_target: @method[:target], exception: exception,
+                      exit: 'declared_exception', body_digest: Digest::SHA256.hexdigest(@method[:body].to_s) },
+          counterexample: nil, reason_codes: ['DIRECT_DECLARED_EXCEPTION_EXIT']
+        }
+      end
 
       # A call-free primitive expression is structurally total in Lean. This
       # proves termination of the exact encoded IR term, not source-to-IR

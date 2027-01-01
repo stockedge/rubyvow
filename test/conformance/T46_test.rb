@@ -102,6 +102,58 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_includes termination[:reason_codes], 'BLOCKING_PROGRESS_UNPROVEN'
   end
 
+  def test_totality_rejects_blocking_recursion_and_recursive_arity_mismatch
+    blocked = check(<<~RBV)
+      # rubyvow: 1
+      class T46BlockedRecursion
+        total def self.run(n: Integer) -> Integer
+          requires n >= 0
+          decreases n
+          ensures result == 0
+          n > 0 ? wait(n - 1) : 0
+        end
+      end
+    RBV
+    termination = blocked[:obligations].find { |item| item[:id] == 'T46BlockedRecursion.run:termination' }
+    assert_equal 'UNKNOWN', termination[:status]
+    assert_includes termination[:reason_codes], 'RECURSION_UNSUPPORTED'
+
+    arity = check(<<~RBV)
+      # rubyvow: 1
+      class T46ArityMismatch
+        total def self.run(n: Integer, value: Integer) -> Integer
+          requires n >= 0
+          decreases n
+          ensures result == 0
+          n > 0 ? run(n - 1) : 0
+        end
+      end
+    RBV
+    termination = arity[:obligations].find { |item| item[:id] == 'T46ArityMismatch.run:termination' }
+    assert_equal 'UNKNOWN', termination[:status]
+    assert_includes termination[:reason_codes], 'RECURSION_ARGUMENT_MISMATCH'
+  end
+
+  def test_total_direct_declared_exception_has_a_distinct_finite_exit_obligation
+    report = check(<<~RBV)
+      # rubyvow: 1
+      class T46TotalException
+        total def self.reject(value: Integer) -> Integer
+          requires value >= 0
+          fails ArgumentError
+          ensures_on ArgumentError, value == old(value)
+          raise ArgumentError
+        end
+      end
+    RBV
+    termination = report[:obligations].find { |item| item[:id] == 'T46TotalException.reject:termination' }
+    refute_nil termination, report.inspect
+    assert_equal 'CONDITIONAL', termination[:status]
+    assert_equal 'declared_exception', termination.dig(:evidence, :exit)
+    assert_equal 'ArgumentError', termination.dig(:evidence, :exception)
+    assert_includes termination[:reason_codes], 'DIRECT_DECLARED_EXCEPTION_EXIT'
+  end
+
   def test_normal_and_exception_guarantees_are_separate_and_no_raise_is_enforced
     exception = check(<<~RBV)
       # rubyvow: 1
