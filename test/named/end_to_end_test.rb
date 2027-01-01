@@ -164,9 +164,14 @@ class EndToEndInstalledGemTest < Minitest::Test
         contract_only = JSON.parse(contract_output)
         assert_includes [0, 1, 2, 3, 4], contract_process.exitstatus, contract_error
         assert_equal "check", contract_only.fetch("command")
+        assert_equal "CHECKED", contract_only.fetch("status"), contract_output
+        assert_equal "NOT_RUN", contract_only.fetch("proof_status")
         if ENV["RUBYVOW_Z3"] && File.file?(ENV["RUBYVOW_Z3"])
-          assert_equal "SMT_VALID", contract_only.fetch("status"), contract_output
-          assert contract_only.fetch("obligations").all? { |item| item.dig("evidence", "lean_valid") == true }
+          verify_output, verify_error, verify_process = invoke.call("verify", contract_path, "--format", "json")
+          contract_verified = JSON.parse(verify_output)
+          assert_equal 3, verify_process.exitstatus, verify_error
+          assert_equal "SMT_VALID", contract_verified.fetch("status"), verify_output
+          assert contract_verified.fetch("obligations").all? { |item| item.dig("evidence", "lean_valid") == true }
         end
 
         # A fresh process on a force-installed revised gem payload must reject
@@ -552,6 +557,24 @@ class EndToEndInstalledGemTest < Minitest::Test
       "targets" => report.fetch("target"), "source_manifest" => report.fetch("input_manifest"),
       "expected_keys" => report.fetch("expected_keys"), "generated_artifacts" => generated,
       "allowed_axiom_types" => RubyVow::Verification::Lean::APPROVED_AXIOM_TYPES }
+    trusted_root = Dir.mktmpdir("rubyvow-t40-trusted-source-")
+    trusted_source = File.join(trusted_root, "work", File.basename(source_path))
+    FileUtils.mkdir_p(File.dirname(trusted_source))
+    FileUtils.cp(source_path, trusted_source)
+    initialize_isolated_source_checkout(gem_root, "work/#{File.basename(source_path)}")
+    initialize_isolated_source_checkout(trusted_root, "work/#{File.basename(source_path)}")
+    trusted_commit = isolated_git_head(trusted_root)
+    candidate_commit = isolated_git_head(gem_root)
+    trusted_inventory = RubyVow::DependencyClosure.enumerate_protected_sources(trusted_root, ["work"])
+    candidate_inventory = RubyVow::DependencyClosure.enumerate_protected_sources(gem_root, ["work"])
+    inventory_digest = RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(trusted_inventory)
+    baseline = RubyVow::Soundness::ProtectedSourceBaseline.compare(
+      trusted_root: trusted_root, candidate_root: gem_root,
+      trusted_commit: trusted_commit, candidate_commit: candidate_commit,
+      trusted_inventory: trusted_inventory, trusted_inventory_digest: inventory_digest,
+      candidate_inventory: candidate_inventory,
+      candidate_inventory_digest: RubyVow::Soundness::ProtectedSourceBaseline.inventory_digest(candidate_inventory))
+    raise "T40 isolated protected source baseline failed: #{baseline.inspect}" unless baseline.fetch("valid")
     # This file is deliberately outside the release source manifest. Its
     # absence from the staged tree is part of the ordinary-Ruby boundary test.
     ordinary_root = Dir.mktmpdir("rubyvow-t40-ordinary-ruby-")
@@ -572,6 +595,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       "environment_digest" => report.fetch("environment_digest"), "targets" => report.fetch("target"),
       "policy_digest" => report.fetch("policy_digest"), "goal_digest" => report.fetch("goal_digest"),
       "expected_keys" => report.fetch("expected_keys"), "source_manifest" => report.fetch("input_manifest"),
+      "protected_source_baseline_digest" => baseline.fetch("baseline_digest"),
       "test_only" => true
     }
     signature = [key.sign(nil, RubyVow::DependencyClosure.canonical_json(approval))].pack("m0")
@@ -580,6 +604,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       public_key_path = File.join(approval_root, "public.pem")
       report_path = File.join(approval_root, "report.json")
       manifest_path = File.join(approval_root, "manifest.json")
+      inventory_path = File.join(approval_root, "trusted-inventory.json")
       output_root = File.join(approval_root, "build-out")
       Dir.mkdir(output_root)
       output_path = File.join(output_root, "candidate")
@@ -587,12 +612,21 @@ class EndToEndInstalledGemTest < Minitest::Test
       File.write(public_key_path, key.public_to_pem)
       File.write(report_path, JSON.generate(report))
       File.write(manifest_path, JSON.generate(manifest))
+      File.write(inventory_path, JSON.generate({ "schema" => 1, "trusted_commit" => trusted_commit,
+        "source_roots" => ["work"], "files" => trusted_inventory,
+        "inventory_sha256" => inventory_digest }))
       env = {
         "RUBYVOW_TRUSTED_CHECKER_DIGEST" => report.fetch("checker_digest"),
         "RUBYVOW_TRUSTED_CHECKER_APPROVAL_FILE" => approval_path,
         "RUBYVOW_TRUSTED_CHECKER_APPROVAL_SHA256" => Digest::SHA256.file(approval_path).hexdigest,
         "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_FILE" => public_key_path,
-        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256" => Digest::SHA256.file(public_key_path).hexdigest
+        "RUBYVOW_TRUSTED_CHECKER_APPROVAL_PUBLIC_KEY_SHA256" => Digest::SHA256.file(public_key_path).hexdigest,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_ROOT" => trusted_root,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_COMMIT" => trusted_commit,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE" => inventory_path,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_FILE_SHA256" => Digest::SHA256.file(inventory_path).hexdigest,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_INVENTORY_SHA256" => inventory_digest,
+        "RUBYVOW_TRUSTED_SOURCE_BASELINE_DIGEST" => baseline.fetch("baseline_digest")
       }
       stdout, stderr, process = Open3.capture3(env, RbConfig.ruby, "-I", File.join(gem_root, "lib"),
         File.join(gem_root, "exe", "rubyvow"), "build", "--verified", "--evidence", report_path,
@@ -617,6 +651,27 @@ class EndToEndInstalledGemTest < Minitest::Test
     end
   ensure
     FileUtils.remove_entry(ordinary_root) if ordinary_root && File.directory?(ordinary_root)
+    FileUtils.remove_entry(trusted_root) if trusted_root && File.directory?(trusted_root)
+  end
+
+  def initialize_isolated_source_checkout(root, relative_source)
+    commands = [
+      ["git", "-C", root, "init", "-q"],
+      ["git", "-C", root, "config", "user.email", "t40@example.invalid"],
+      ["git", "-C", root, "config", "user.name", "T40 isolated fixture"],
+      ["git", "-C", root, "add", "--force", "--", relative_source],
+      ["git", "-C", root, "commit", "-qm", "isolated T40 source baseline"]
+    ]
+    commands.each do |command|
+      output, status = Open3.capture2e(*command)
+      raise "isolated source Git fixture failed: #{output}" unless status.success?
+    end
+  end
+
+  def isolated_git_head(root)
+    output, status = Open3.capture2("git", "-C", root, "rev-parse", "HEAD")
+    raise "isolated source Git commit unavailable: #{output}" unless status.success?
+    output.strip
   end
 
   def run_externally_approved_build(gem_root:, report:, manifest:, ordinary_root:, ordinary_path:)
@@ -1193,6 +1248,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       tamper = schedule(program_digest).replay(tampered)
       extra_event = Marshal.load(Marshal.dump(saved))
       extra_event.fetch("trace") << Marshal.load(Marshal.dump(extra_event.fetch("trace").last))
+        .merge("order" => extra_event.fetch("trace").length)
       extra = schedule(program_digest).replay(extra_event)
       changed = schedule("changed-#{program_digest}").replay(saved)
       puts JSON.generate({ "replay_status" => replay.fetch("status"),

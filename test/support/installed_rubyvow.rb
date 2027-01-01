@@ -178,7 +178,17 @@ module InstalledRubyVow
           "source_sha256" => Digest::SHA256.file(source_path).hexdigest, "repair_replay" => repair_replay })
         exit(checks.values.all? ? 0 : 1)
       RUBY
-      env = { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home, "RUBYOPT" => nil,
+      # Keep the second RubyVow install isolated while allowing only the
+      # Prism version validated by this checkout's bootstrap lock.
+      require "prism"
+      prism_spec = Gem.loaded_specs.fetch("prism")
+      bootstrap_path = File.expand_path("../../bootstrap.lock.json", __dir__)
+      validated_prism_versions = JSON.parse(File.read(bootstrap_path)).dig("runtime", "prism", "validated_versions")
+      raise "loaded Prism version is not validated by bootstrap.lock.json" unless
+        validated_prism_versions.is_a?(Array) && validated_prism_versions.include?(prism_spec.version.to_s) &&
+        File.realpath(prism_spec.base_dir) == File.realpath(Gem.default_dir)
+      runtime_gem_paths = [gem_home, prism_spec.base_dir].uniq.join(File::PATH_SEPARATOR)
+      env = { "GEM_HOME" => gem_home, "GEM_PATH" => runtime_gem_paths, "RUBYOPT" => nil,
         "RUBYLIB" => nil, "RUBYVOW_Z3" => nil, "RUBYLEMMA_ROOT" => nil }
       checkout_root = File.expand_path("../..", __dir__)
       stdout, stderr, process = Open3.capture3(env, RbConfig.ruby, "-e", child,
