@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "open3"
+require "rbconfig"
 require "rubyvow/runtime/scheduler_replay"
 
 class SchedulerReplayTest < Minitest::Test
@@ -90,6 +92,19 @@ class SchedulerReplayTest < Minitest::Test
     report = Replay.capture(program_bytes: "empty", limit: 1) { |_scope| :ok }
     assert_equal "CRuby_threads", report.fetch("scheduler")
     refute_equal "virtual", report.fetch("scheduler")
+  end
+
+  def test_virtual_scheduler_payload_copy_works_when_tasks_is_the_first_rubyvow_require
+    lib = File.expand_path("../../lib", __dir__)
+    script = <<~RUBY
+      require "rubyvow/runtime/tasks"
+      scheduler = RubyVow::Runtime::VirtualScheduler.new(program_digest: "isolated", seed: 1)
+      report = scheduler.schedule(time: 0, kind: "payload", payload: { "value" => [1, 2] }).run
+      abort "unexpected schedule status" unless report.fetch("status") == "TESTED"
+      abort "payload was not copied" unless report.dig("trace", 0, "payload", "value") == [1, 2]
+    RUBY
+    _stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-I#{lib}", "-e", script)
+    assert status.success?, stderr
   end
 
   private

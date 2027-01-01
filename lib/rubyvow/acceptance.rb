@@ -44,6 +44,15 @@ module RubyVow
       test/lean/k_semantics_totality_test.rb
     ].freeze
     T50_LEAN_SOURCES = %w[lean/RubyVow/KSemantics.lean].freeze
+    NAMED_SUITE_ADDITIONAL_TESTS = {
+      "concurrency" => %w[test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],
+      "ownership" => %w[test/conformance/T29_exception_unwinding_regression_test.rb]
+    }.freeze
+    NAMED_SUITE_NESTED_TESTS = {
+      "concurrency" => %w[test/conformance/T34_test.rb test/integration/rv22_concurrency_integration_test.rb],
+      "linear" => %w[test/conformance/T42_test.rb],
+      "ownership" => %w[test/conformance/T29_test.rb]
+    }.freeze
     T40_TEST_NAMES = {
       "test/named/end_to_end_test.rb" => %w[test_final_scenario_candidates_run_from_installed_gem_and_never_promote_release_claims],
       "test/named/t40_repaired_policy_proof_test.rb" => %w[test_lean_proof_is_bound_to_accepted_repaired_source_and_detects_mutation test_rejects_source_outside_the_structural_bridge],
@@ -178,7 +187,7 @@ module RubyVow
                 when "integration"
                   Dir[File.expand_path("../../test/integration/*_test.rb", __dir__)].sort.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) }
                 when *NAMED_SUITES
-                  ["test/named/#{name.tr('-', '_')}_test.rb"]
+                  named_suite_tests(name)
                 else
                   ["test/conformance/#{name.upcase}_test.rb"]
                 end
@@ -219,6 +228,7 @@ module RubyVow
         manifest_files.concat(Dir[File.join(fixture_root, "**/*")].select { |path| File.file?(path) }.map { |path| path.delete_prefix(File.expand_path("../..", __dir__) + File::SEPARATOR) })
         manifest_files << "upstream.lock.json"
       end
+      manifest_files.concat(NAMED_SUITE_NESTED_TESTS.fetch(name, []))
       source_root = File.expand_path("../../lib/rubyvow", __dir__)
       shared_sources = case name
                        when "cli" then %w[cli.rb evidence.rb evidence_checker.rb ledger.rb acceptance.rb]
@@ -257,7 +267,7 @@ module RubyVow
         return false if missing
       end
       return t37_artifacts_available? if name == "t37"
-      return File.file?(File.expand_path("../../test/named/#{name.tr('-', '_')}_test.rb", __dir__)) if NAMED_SUITES.include?(name)
+      return named_suite_replay_tests(name).all? { |rel| File.file?(File.expand_path("../../#{rel}", __dir__)) } if NAMED_SUITES.include?(name)
       # These gates run only after external pins validate a protected receipt
       # bound to this exact checkout and complete suite inventory.
       return protected_receipt_available_for("T54", expected_suite: "test/conformance/#{name.upcase}_test.rb") if %w[t48 t54].include?(name)
@@ -487,6 +497,15 @@ module RubyVow
       when "package" then ["test/base_suites/package_test.rb"]
       else []
       end
+    end
+
+    def self.named_suite_tests(name)
+      base = "test/named/#{name.tr('-', '_')}_test.rb"
+      [base, *NAMED_SUITE_ADDITIONAL_TESTS.fetch(name, [])]
+    end
+
+    def self.named_suite_replay_tests(name)
+      (named_suite_tests(name) + NAMED_SUITE_NESTED_TESTS.fetch(name, [])).uniq
     end
 
     def self.t37_artifacts_available?

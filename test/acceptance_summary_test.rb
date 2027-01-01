@@ -8,6 +8,7 @@ require "open3"
 require "openssl"
 require "tmpdir"
 require_relative "../lib/rubyvow/acceptance"
+require_relative "../lib/rubyvow/core"
 
 class AcceptanceSummaryTest < Minitest::Test
   ProcessStatus = Struct.new(:ok) do
@@ -350,6 +351,40 @@ class AcceptanceSummaryTest < Minitest::Test
     Dir.mktmpdir("rubyvow-incomplete-rv37") do |directory|
       refute RubyVow::Acceptance.task_components_available?(RubyVow::Acceptance::T49_TESTS,
         RubyVow::Acceptance::T49_LEAN_SOURCES, root: directory)
+    end
+  end
+
+  def test_runtime_ownership_and_linear_regressions_are_registered_for_acceptance_and_replay
+    expected = {
+      "concurrency" => %w[test/named/concurrency_test.rb test/runtime/concurrency_model_test.rb test/runtime/scheduler_replay_test.rb],
+      "linear" => %w[test/named/linear_test.rb],
+      "ownership" => %w[test/named/ownership_test.rb test/conformance/T29_exception_unwinding_regression_test.rb]
+    }
+    nested = {
+      "concurrency" => %w[test/conformance/T34_test.rb test/integration/rv22_concurrency_integration_test.rb],
+      "linear" => %w[test/conformance/T42_test.rb],
+      "ownership" => %w[test/conformance/T29_test.rb]
+    }
+    %w[lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb
+       lib/rubyvow/runtime/linear_resources.rb lib/rubyvow/analysis/linear_resources.rb].each do |path|
+      assert_includes RubyVow::Core::CHECKER_FILES, path
+    end
+    assert_match(/\A[0-9a-f]{64}\z/, RubyVow::Core.checker_digest_for(root: RubyVow::Acceptance.repository_root))
+    expected.each do |name, paths|
+      assert_equal paths, RubyVow::Acceptance.named_suite_tests(name)
+      assert_equal paths + nested.fetch(name), RubyVow::Acceptance.named_suite_replay_tests(name)
+      assert RubyVow::Acceptance.supported_suite?(name), name
+      outputs = paths.map { ["1 runs, 1 assertions, 0 failures, 0 errors, 0 skips\n", "", ProcessStatus.new(true)] }
+      first = RubyVow::Acceptance.summarize_outputs(name, paths, outputs)
+      replay = RubyVow::Acceptance.summarize_outputs(name, paths, outputs)
+      assert_equal "TESTED", first.fetch(:status), name
+      assert_equal "TESTED", replay.fetch(:status), name
+      assert_equal paths.length, first.fetch(:command).split(" && ").length, name
+      assert_includes first.fetch(:command), "test/conformance/T29_exception_unwinding_regression_test.rb" if name == "ownership"
+      assert_equal first.fetch(:expected), replay.fetch(:expected), name
+      assert_equal first.fetch(:test_manifest_digest), replay.fetch(:test_manifest_digest), name
+      assert_equal first.fetch(:evidence_digest), replay.fetch(:evidence_digest), name
+      assert_equal first.fetch(:execution_log_digest), replay.fetch(:execution_log_digest), name
     end
   end
 

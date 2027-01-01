@@ -46,6 +46,7 @@ module RubyVow
       lib/rubyvow/rails/active_record.rb lib/rubyvow/rails/snapshot.rb
       lib/rubyvow/runtime/boundary.rb lib/rubyvow/runtime/resources.rb lib/rubyvow/runtime/result.rb
       lib/rubyvow/runtime/linear_resources.rb
+      lib/rubyvow/runtime/concurrency_model.rb lib/rubyvow/runtime/scheduler_replay.rb
       lib/rubyvow/runtime/services.rb lib/rubyvow/runtime/tasks.rb
       lib/rubyvow/frontend/source.rb
       lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb

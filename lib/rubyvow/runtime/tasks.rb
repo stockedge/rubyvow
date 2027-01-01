@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "json"
+
 module RubyVow
   module Runtime
     class TaskAlreadyAwaited < StandardError; end
