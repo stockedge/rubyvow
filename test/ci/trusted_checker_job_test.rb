@@ -5,6 +5,7 @@ require 'fileutils'
 require 'tmpdir'
 require 'json'
 require_relative '../../tools/trusted_checker_job'
+require_relative '../../lib/rubyvow/soundness/mutation_corpus'
 
 class TrustedCheckerJobTest < Minitest::Test
   def test_candidate_inventory_hashes_data_without_executing_it
@@ -119,18 +120,18 @@ class TrustedCheckerJobTest < Minitest::Test
     assert_equal ['ERROR', 1], RubyVowTrustedCheckerJob.job_outcome(
       tests: [corpus_test], candidate_gate: nil, mutation_summary: incomplete)
 
-    complete = { 'status' => 'FINITE_CONTROLS_TESTED', 'general_soundness_theorem_replayed' => true,
-      'protected_replay_complete' => false, 'all_mutations_fired' => true,
-      'mutation_ids' => RubyVow::Soundness::MutationCorpus::IDS,
-      'required_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
-      'observed_count' => RubyVow::Soundness::MutationCorpus::IDS.length,
-      'mutation_groups' => {
-        'target_code' => { 'required_count' => 2, 'observed_count' => 2, 'complete' => true },
-        'checker' => { 'required_count' => 10, 'observed_count' => 10, 'complete' => true }
-      },
-      'missing_ids' => [], 'unexpected_ids' => [], 'duplicate_ids' => false,
-      'reason_mismatches' => [], 'case_checks' => RubyVow::Soundness::MutationCorpus::IDS,
-      'general_soundness' => { 'status' => 'KERNEL_REPLAYED' } }
+    complete = RubyVow::Soundness::MutationCorpus.summarize(
+      RubyVow::Soundness::MutationCorpus::IDS.map do |id|
+        definition = RubyVow::Soundness::MutationCorpus.case!(id)
+        statuses = (Array(definition[:required_statuses]) + Array(definition[:acceptable_statuses])).uniq
+        controls = Array(definition[:required_controls]).to_h { |name| [name, true] }
+        RubyVow::Soundness::MutationCorpus.evidence(id, observed: 'synthetic unit-test observation',
+          fired: true, rejected: 'synthetic unit-test rejection',
+          reason_codes: Array(definition[:required_reason_codes]), statuses: statuses, controls: controls)
+      end
+    )
+    complete['general_soundness_theorem_replayed'] = true
+    complete['general_soundness'] = { 'status' => 'KERNEL_REPLAYED' }
     assert_equal ['TESTED', 0], RubyVowTrustedCheckerJob.job_outcome(
       tests: [corpus_test], candidate_gate: nil, mutation_summary: complete)
   end
