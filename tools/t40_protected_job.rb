@@ -10,6 +10,7 @@ require 'stringio'
 require 'securerandom'
 require 'zlib'
 require_relative '../lib/rubyvow/acceptance'
+require_relative '../lib/rubyvow/ir/expression'
 require_relative 'trusted_checker_job'
 
 # Builds the unsigned payload shape consumed by Acceptance's T40 protected
@@ -88,9 +89,7 @@ module RubyVowT40ProtectedJob
     validate_install_remove!(scenarios.fetch('C_install_remove'),
       candidate_package_sha256: evidence.fetch('candidate_package_sha256'),
       trusted_policy_fixture_sha256: evidence.fetch('trusted_policy_fixture_sha256'))
-    raise ArgumentError, 'A proof source differs from the second-environment repaired source' unless
-      scenarios.dig('A_permission', 'source_bound_finite_bool_proof', 'source_sha256') ==
-        scenarios.dig('C_install_remove', 'second_environment_replay', 'repair_replay', 'repaired_source_sha256')
+    validate_permission_source_binding!(scenarios.fetch('A_permission'), scenarios.fetch('C_install_remove'))
     validate_tasks!(scenarios.fetch('D_tasks_replay'))
     true
   end
@@ -114,26 +113,148 @@ module RubyVowT40ProtectedJob
   end
 
   def validate_permission!(scenario)
-    proof = scenario['source_bound_finite_bool_proof']
+    proof = scenario['source_bound_universal_semantic_proof']
     raise ArgumentError, 'A permission proof is incomplete' unless scenario['finite_semantics_status'] == 'TESTED' &&
       scenario['proof_status'] == 'PROVED' && scenario['approval_status'] == 'NOT_APPROVED' &&
       scenario['truth_table_rows'] == 8 && proof.is_a?(Hash) && proof['status'] == 'PROVED' &&
-      proof['domain_rows'] == 8 && proof['lean_checked'] == true &&
+      proof['domain_rows'] == 8 && proof['lean_checked'] == true && proof['universal_theorem_checked'] == true &&
+      proof['scope'].is_a?(String) && scenario['proof_scope'] == proof['scope'] &&
       proof['external_approval'] == 'NOT_PROVIDED' && digest?(proof['source_sha256']) &&
       scenario['approved'] == false && !scenario.key?('test_only_contract_approval')
+    validate_candidate_narrowing!(scenario.fetch('candidate_narrowing'))
+    true
+  end
+
+  def validate_candidate_narrowing!(evidence)
+    fixture_path = File.expand_path('../test/fixtures/document_policy_conformance.json', __dir__)
+    fixture_bytes = File.binread(fixture_path)
+    fixture_digest = Digest::SHA256.hexdigest(fixture_bytes)
+    fixture = JSON.parse(fixture_bytes)
+    before = evidence.is_a?(Hash) ? evidence['candidates_before'] : nil
+    after = evidence.is_a?(Hash) ? evidence['candidates_after'] : nil
+    input = evidence.is_a?(Hash) ? evidence['query_input'] : nil
+    response = evidence.is_a?(Hash) ? evidence['fixture_response'] : nil
+    raise ArgumentError, 'A candidate narrowing evidence is incomplete' unless
+      evidence['response_source'] == 'trusted_fixed_fixture' && evidence['fixture_sha256'] == fixture_digest &&
+      input.is_a?(Hash) && input.keys.sort == %w[admin owner same_tenant] &&
+      input.values.all? { |value| value == true || value == false } &&
+      [true, false].include?(response) && before.is_a?(Array) && after.is_a?(Array) &&
+      !before.empty? && before.all? { |candidate| candidate.is_a?(String) } &&
+      before.uniq == before && after.uniq == after &&
+      evidence['candidates_before_count'] == before.length && evidence['candidates_after_count'] == after.length
+    row = fixture.fetch('truth_table').find do |candidate_row|
+      candidate_row.slice('same_tenant', 'admin', 'owner') == input
+    end
+    raise ArgumentError, 'A candidate query response is not from the trusted fixture' unless row && row['allowed'] == response
+    predicted = before.select do |candidate|
+      value = RubyVow::IR::Expression.new(candidate).evaluate(input)
+      raise ArgumentError, 'A candidate query did not produce a Boolean' unless [true, false].include?(value)
+      value == response
+    end
+    raise ArgumentError, 'A candidate query did not narrow the candidate set' unless
+      predicted.length < before.length && after == predicted
+    true
+  rescue JSON::ParserError, RubyVow::IR::ParseError, KeyError, TypeError, NoMethodError => error
+    raise ArgumentError, "A candidate narrowing evidence is invalid: #{error.message}"
+  end
+
+  def validate_permission_source_binding!(permission, install_remove)
+    raise ArgumentError, 'A proof source differs from the second-environment repaired source' unless
+      permission.dig('source_bound_universal_semantic_proof', 'source_sha256') ==
+        install_remove.dig('second_environment_replay', 'repair_replay', 'repaired_source_sha256')
+    true
   end
 
   def validate_orders!(scenario)
     orders = scenario['two_order_schedule']
-    raise ArgumentError, 'B orders evidence is incomplete' unless scenario.dig('quint_rails_child', 'status') == 'TESTED' &&
-      orders.is_a?(Hash) && orders['status'] == 'TESTED' && orders['legal_schedules'] == 6 &&
-      orders['permutations_examined'] == 24 && orders['pruning_reasons'].is_a?(Hash) &&
-      orders['pruning_reasons'].values.all? { |count| count.is_a?(Integer) && count >= 0 } &&
-      orders['pruning_reasons'].values.sum == orders['pruned_schedules']
+    names = %w[A_pay A_ship A_notification B_pay B_ship B_notification]
+    dependencies = { 'A_ship' => 'A_pay', 'A_notification' => 'A_ship',
+      'B_ship' => 'B_pay', 'B_notification' => 'B_ship' }
+    all = names.permutation.to_a
+    legal = all.select do |sequence|
+      positions = sequence.each_with_index.to_h
+      dependencies.all? { |after, before| positions.fetch(before) < positions.fetch(after) }
+    end
+    reasons = Hash.new(0)
+    pruned = []
+    all.each do |sequence|
+      positions = sequence.each_with_index.to_h
+      violations = dependencies.filter_map do |after, before|
+        "#{after}_before_#{before}" if positions.fetch(after) < positions.fetch(before)
+      end.sort
+      if violations.any?
+        reasons[violations.join('+')] += 1
+        pruned << { 'events' => sequence, 'reason' => violations.join('+') }
+      end
+    end
+    schedules = orders.is_a?(Hash) ? orders['schedule_results'] : nil
+    complete = scenario.dig('quint_rails_child', 'status') == 'TESTED' &&
+      orders.is_a?(Hash) && orders['status'] == 'TESTED' && orders['legal_schedules'] == 20 &&
+      orders['permutations_examined'] == 720 && orders['pruned_schedules'] == 700 &&
+      orders['pruning_policy'] == dependencies && orders['pruning_reasons'] == reasons &&
+      orders['pruned_schedule_digest'] == Digest::SHA256.hexdigest(JSON.generate(pruned)) &&
+      schedules.is_a?(Array) && schedules.length == legal.length &&
+      schedules.map { |item| item.is_a?(Hash) ? item['events'] : nil } == legal
+    raise ArgumentError, 'B orders evidence is incomplete' unless complete
+    schedules.each_with_index do |item, schedule_index|
+      events = item.fetch('events')
+      remaining = names.dup
+      expected_choices = events.first(names.length - 1).map do |event_name|
+        choice = remaining.index(event_name)
+        remaining.delete_at(choice)
+        choice
+      end
+      states = { 'A' => 'pending', 'B' => 'pending' }
+      expected_history = []
+      expected_failures = []
+      events.each do |event|
+        order, action = event.split('_', 2)
+        prior = states.fetch(order)
+        case action
+        when 'pay'
+          raise ArgumentError, 'B schedule has an invalid payment transition' unless prior == 'pending'
+          states[order] = 'paid'
+        when 'ship'
+          raise ArgumentError, 'B schedule has an invalid shipping transition' unless prior == 'paid'
+          states[order] = 'shipped'
+        when 'notification'
+          raise ArgumentError, 'B schedule notification ran before shipping' unless prior == 'shipped'
+          expected_failures << { 'order' => order, 'exception' => 'T40NotificationFailure', 'persisted_state' => prior }
+        else
+          raise ArgumentError, 'B schedule contains an unknown event'
+        end
+        expected_history << { 'event' => event, 'before' => prior, 'persisted_state' => states.fetch(order),
+          'ever_paid' => %w[paid shipped].include?(states.fetch(order)) }
+      end
+      raise ArgumentError, 'B schedule replay evidence is incomplete' unless
+        item['scheduler_status'] == 'TESTED' && item['replay_status'] == 'TESTED' && item['valid'] == true &&
+        item['seed'] == 40 + schedule_index && item['choices'] == expected_choices &&
+        item['final_states'] == states && states.values.all? { |value| value == 'shipped' } &&
+        item['history'] == expected_history && item['notification_failures'] == expected_failures &&
+        expected_failures.length == 2
+    end
+    raise ArgumentError, 'B schedule notification evidence is incomplete' unless
+      schedules.sum { |item| item.fetch('notification_failures').length } == 40
+    true
   end
 
   def validate_concurrency!(scenario)
-    raise ArgumentError, 'B concurrency evidence is incomplete' unless scenario.dig('concurrency_child', 'status') == 'TESTED'
+    child = scenario.is_a?(Hash) ? scenario['concurrency_child'] : nil
+    expected_output = 'THREAD_MUTEX=PASS FIBER=PASS FIBER_SCHEDULE=REPLAYED RACTOR_IMMUTABLE=PASS ' \
+      'RACTOR_MOVE=PASS DB_LOST_UPDATE=1 DB_CONNECTIONS=2 DB_ATOMIC=2 THREAD_LOST_UPDATE=1 ' \
+      'THREAD_COUNTEREXAMPLE=REPLAYED SYNCHRONIZATION=PASS LOCK_CYCLE=REFUTED SCHEDULES=20 ' \
+      'RMW_SCHEDULES=6 LOST_UPDATE_SCHEDULES=4 SEARCH=UNKNOWN:SEARCH_TRUNCATED'
+    provenance = child.is_a?(Hash) ? child['load_provenance'] : nil
+    output = child.is_a?(Hash) ? child['output'] : nil
+    raise ArgumentError, 'B concurrency evidence is incomplete' unless
+      child.is_a?(Hash) && child['test'] == 'test/integration/rv22_concurrency_integration_test.rb' &&
+      child['status'] == 'TESTED' && child['executed'] == true && child['exit_code'] == 0 &&
+      child['missing'] == [] && output.is_a?(String) && output.bytesize <= 16 * 1024 * 1024 &&
+      output.include?('RUBYVOW_LOAD_AUDIT=PASS') && output.include?(expected_output) &&
+      provenance.is_a?(Hash) && provenance['verified'] == true &&
+      provenance['in_tree_rubyvow_lib_added'] == false &&
+      provenance['suite_process_marker'].to_s.start_with?('RUBYVOW_LOAD_AUDIT=PASS ')
+    true
   end
 
   def validate_install_remove!(scenario, candidate_package_sha256:, trusted_policy_fixture_sha256:)
@@ -153,6 +274,26 @@ module RubyVowT40ProtectedJob
       repair.is_a?(Hash) && repair['verified'] == true && repair['rows'] == 8 && repair['mismatches'] == 0 &&
       repair['mutation_mismatches'].is_a?(Integer) && repair['mutation_mismatches'].positive? &&
       digest?(repair['repaired_source_sha256']) && repair['policy_fixture_sha256'] == trusted_policy_fixture_sha256
+    marker = scenario['service_observation_marker']
+    child_output = scenario['service_observation_child_output']
+    observation = scenario['service_observation']
+    valid_counts = observation.is_a?(Hash) && %w[service_start_counts process_start_counts outbound_attempt_counts].all? do |field|
+      counts = observation[field]
+      counts.is_a?(Hash) && %w[baseline installed removed].all? { |phase| counts[phase] == 0 }
+    end
+    raise ArgumentError, 'C service observation is missing or not tied to T12 stdout' unless
+      marker.is_a?(String) && marker.start_with?('SCENARIO_C_OBSERVATION=') &&
+      child_output.is_a?(String) && child_output.bytesize <= 16 * 1024 * 1024 &&
+      child_output.lines.count { |line| line.start_with?('SCENARIO_C_OBSERVATION=') } == 1 &&
+      child_output.lines.find { |line| line.start_with?('SCENARIO_C_OBSERVATION=') }&.strip == marker &&
+      JSON.parse(marker.delete_prefix('SCENARIO_C_OBSERVATION='), allow_duplicate_key: false) == observation &&
+      valid_counts && observation['scope'].is_a?(String) && !observation['scope'].empty? &&
+      observation['limitations'].is_a?(Array) && observation['limitations'].all? { |item| item.is_a?(String) && !item.empty? } &&
+      observation['verifier_process_starts'].is_a?(Array) &&
+      observation['verifier_process_starts'].all? { |event| event.is_a?(Hash) && event['kind'] == 'checker' }
+    true
+  rescue JSON::ParserError
+    raise ArgumentError, 'C service observation is not valid JSON'
   end
 
   def validate_tasks!(scenario)
@@ -163,6 +304,7 @@ module RubyVowT40ProtectedJob
     resources = scenario['resource_events']
     task_receipt = parse_receipt(scenario['task_stdout'])
     replay_receipt = parse_receipt(scenario['replay_stdout'])
+    failure_observed_index = events.is_a?(Array) ? events.index('failure_observed:controlled child failure') : nil
     raise ArgumentError, 'D task/replay evidence is incomplete' unless
       scenario['task_status'] == 'TESTED' && scenario['replay_process_status'] == 'TESTED' &&
       scenario['replay_status'] == 'TESTED' && scenario['tamper_status'] == 'REFUTED' &&
@@ -173,10 +315,20 @@ module RubyVowT40ProtectedJob
       build['approval_key_ephemeral'] != true &&
       digest?(build['external_approval_sha256']) &&
       scenario['cancel_index'].is_a?(Integer) && scenario['release_index'].is_a?(Integer) &&
+      scenario['failure_index'].is_a?(Integer) && scenario['join_index'].is_a?(Integer) &&
       scenario['cancel_index'] >= 0 && scenario['cancel_index'] < scenario['release_index'] &&
+      scenario['failure_index'] >= 0 && scenario['failure_index'] < scenario['cancel_index'] &&
+      failure_observed_index && scenario['failure_index'] < failure_observed_index && failure_observed_index < scenario['cancel_index'] &&
+      scenario['cancel_index'] < scenario['join_index'] && scenario['join_index'] < scenario['release_index'] &&
       scenario['release_count'] == 1 && events.is_a?(Array) &&
+      events[scenario['failure_index']] == 'failing_child' &&
+      events[scenario['cancel_index']] == 'sibling_cancelled' &&
+      events[scenario['join_index']] == 'scope_joined_after_cancellation' &&
+      events[scenario['release_index']] == 'store_released' &&
       events.include?('sibling_started') && events.include?('sibling_cancelled') &&
       events.include?('failure_observed:controlled child failure') && events.include?('scope_joined_after_cancellation') &&
+      events.count('failure_observed:controlled child failure') == 1 && events.count('sibling_cancelled') == 1 &&
+      events.count('scope_joined_after_cancellation') == 1 &&
       resources.is_a?(Array) && resources.count('store_acquired') == 1 && resources.count('store_released') == 1 &&
       task_receipt.is_a?(Hash) && task_receipt['events'] == events && task_receipt['resource_events'] == resources &&
       task_receipt['release_count'] == 1 &&

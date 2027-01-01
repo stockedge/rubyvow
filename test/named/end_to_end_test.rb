@@ -13,6 +13,7 @@ require "stringio"
 require_relative "../support/installed_rubyvow"
 require_relative "../support/t40_repaired_policy_proof"
 require_relative "../../lib/rubyvow/dependency_closure"
+require_relative "../../lib/rubyvow/ir/expression"
 
 class EndToEndInstalledGemTest < Minitest::Test
   include InstalledRubyVow
@@ -38,8 +39,8 @@ class EndToEndInstalledGemTest < Minitest::Test
         end
         synthesis = write_json(root, "permission-observations.json", {
           "examples" => [
-            { "input" => { "tenant_match" => true, "admin" => false }, "expected" => true },
-            { "input" => { "tenant_match" => true, "admin" => true }, "expected" => true }
+            { "input" => { "same_tenant" => true, "admin" => false, "owner" => false }, "expected" => false },
+            { "input" => { "same_tenant" => true, "admin" => true, "owner" => false }, "expected" => true }
           ], "max_candidates" => 200
         })
         output, error, process = invoke.call("synthesize", synthesis, "--format", "json")
@@ -47,6 +48,43 @@ class EndToEndInstalledGemTest < Minitest::Test
         proposal = JSON.parse(output)
         assert_includes %w[UNIQUE_CANDIDATE AMBIGUOUS], proposal.fetch("status")
         refute proposal.fetch("approved")
+        candidates_before = proposal.fetch("candidates")
+        observed_inputs = [
+          { "same_tenant" => true, "admin" => false, "owner" => false },
+          { "same_tenant" => true, "admin" => true, "owner" => false }
+        ]
+        query_row = truth_table.find do |row|
+          input = row.slice("same_tenant", "admin", "owner")
+          next false if observed_inputs.include?(input)
+          candidates_before.map { |candidate| RubyVow::IR::Expression.new(candidate).evaluate(input) }.uniq.length > 1
+        end
+        refute_nil query_row, "the pinned fixture must provide a query that separates current candidates"
+        query_input = query_row.slice("same_tenant", "admin", "owner")
+        query_response = query_row.fetch("allowed")
+        narrowed = write_json(root, "permission-observations-narrowed.json", {
+          "examples" => [
+            { "input" => observed_inputs[0], "expected" => false },
+            { "input" => observed_inputs[1], "expected" => true },
+            { "input" => query_input, "expected" => query_response }
+          ], "max_candidates" => 200
+        })
+        narrowed_output, narrowed_error, narrowed_process = invoke.call("synthesize", narrowed, "--format", "json")
+        assert_includes [0, 3], narrowed_process.exitstatus, narrowed_error
+        narrowed_proposal = JSON.parse(narrowed_output)
+        candidates_after = narrowed_proposal.fetch("candidates")
+        expected_after = candidates_before.select do |candidate|
+          RubyVow::IR::Expression.new(candidate).evaluate(query_input) == query_response
+        end
+        assert_equal expected_after, candidates_after
+        assert_operator candidates_after.length, :<, candidates_before.length
+        candidate_narrowing = {
+          "response_source" => "trusted_fixed_fixture",
+          "fixture_sha256" => Digest::SHA256.file(fixture_path).hexdigest,
+          "query_input" => query_input, "fixture_response" => query_response,
+          "candidates_before" => candidates_before, "candidates_after" => candidates_after,
+          "candidates_before_count" => candidates_before.length,
+          "candidates_after_count" => candidates_after.length
+        }
 
         # Repair a deliberately wrong permission expression from the complete
         # eight-row oracle. The installed gem proposes an in-memory candidate;
@@ -180,10 +218,12 @@ class EndToEndInstalledGemTest < Minitest::Test
         refute bounded.fetch("complete")
         two_order_schedule = run_two_order_schedule(gem_root)
         assert_equal "TESTED", two_order_schedule.fetch("status"), two_order_schedule.inspect
-        assert_equal 6, two_order_schedule.fetch("legal_schedules")
-        assert_equal 18, two_order_schedule.fetch("pruned_schedules")
-        assert_equal 24, two_order_schedule.fetch("permutations_examined")
-        assert_equal 18, two_order_schedule.fetch("pruning_reasons").values.sum
+        assert_equal 20, two_order_schedule.fetch("legal_schedules")
+        assert_equal 700, two_order_schedule.fetch("pruned_schedules")
+        assert_equal 720, two_order_schedule.fetch("permutations_examined")
+        assert_equal 700, two_order_schedule.fetch("pruning_reasons").values.sum
+        assert two_order_schedule.fetch("schedule_results").all? { |item| item.fetch("replay_status") == "TESTED" }
+        assert_equal 40, two_order_schedule.fetch("schedule_results").sum { |item| item.fetch("notification_failures").length }
 
         # C: the executable and library come from the installed gem tree.
         source = File.join(root, "ordinary.rb")
@@ -269,9 +309,22 @@ class EndToEndInstalledGemTest < Minitest::Test
         # D: child tasks cancel cooperatively, finish before store release,
         # and a separate installed-gem process replays the virtual trace.
         task_evidence = run_task_replay_evidence(gem_root)
-        assert_equal "TESTED", task_evidence.fetch("task_status"), task_evidence.fetch("task_stderr")
+        task_diagnostic = [task_evidence["task_stderr"], task_evidence["task_parse_error"], task_evidence["task_stdout"]].compact.join("\n")
+        assert_equal "TESTED", task_evidence.fetch("task_status"), task_diagnostic
+        assert_equal "TESTED", task_evidence.fetch("task_process_status"), task_diagnostic
+        assert_equal true, task_evidence.fetch("installed_gem_runtime")
         assert_equal 1, task_evidence.fetch("release_count")
+        assert_equal 1, task_evidence.fetch("events").count("failing_child")
+        assert_equal 1, task_evidence.fetch("events").count("failure_observed:controlled child failure")
+        assert_equal 1, task_evidence.fetch("events").count("sibling_cancelled")
+        assert_equal 1, task_evidence.fetch("events").count("scope_joined_after_cancellation")
+        assert_equal 1, task_evidence.fetch("events").count("store_released")
         assert_operator task_evidence.fetch("cancel_index"), :<, task_evidence.fetch("release_index")
+        assert_operator task_evidence.fetch("failure_index"), :<, task_evidence.fetch("cancel_index")
+        assert_operator task_evidence.fetch("join_index"), :<, task_evidence.fetch("release_index")
+        assert_equal true, task_evidence.fetch("failure_controls").values.all?(true)
+        assert_equal "TESTED", task_evidence.fetch("replay_process_status"), task_evidence.fetch("replay_stderr")
+        assert_equal "TESTED", task_evidence.fetch("virtual_status")
         assert_equal "TESTED", task_evidence.fetch("replay_status")
         assert_equal "REFUTED", task_evidence.fetch("tamper_status")
         assert_equal "UNKNOWN", task_evidence.fetch("changed_program_status")
@@ -292,7 +345,17 @@ class EndToEndInstalledGemTest < Minitest::Test
         # explicitly supplied. Missing external services remain visible gaps.
         policy = run_configured_suite("test/conformance/T12_test.rb", %w[RUBYVOW_RUBY RUBYVOW_Z3], gem_root,
           "RUBYVOW_T40_REPAIRED_POLICY" => repaired_policy_path)
-        orders = run_configured_suite("test/integration/rv20_quint_rails_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_QUINT], gem_root)
+        service_observation_lines = policy.fetch("output", "").lines.select do |line|
+          line.start_with?("SCENARIO_C_OBSERVATION=")
+        end
+        assert_equal 1, service_observation_lines.length, "T12 must emit exactly one raw scenario C observation marker" if policy.fetch("executed")
+        service_observation_marker = service_observation_lines.first&.strip
+        service_observation = if service_observation_marker
+          JSON.parse(service_observation_marker.delete_prefix("SCENARIO_C_OBSERVATION="))
+        end
+        order_sequences = two_order_schedule.fetch("schedule_results").map { |item| item.fetch("events") }
+        orders = run_configured_suite("test/integration/rv20_quint_rails_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_QUINT], gem_root,
+          "RUBYVOW_T40_ORDER_SCHEDULES" => JSON.generate(order_sequences))
         concurrency = run_configured_suite("test/integration/rv22_concurrency_integration_test.rb", %w[RUBYVOW_RUBY RUBYVOW_PG_URL], gem_root)
         write_t40_evidence({ "schema" => 1, "kind" => "rubyvow_t40_candidate_evidence",
           "overall_status" => "INCOMPLETE", "complete" => false,
@@ -328,6 +391,30 @@ class EndToEndInstalledGemTest < Minitest::Test
         if orders.fetch("executed")
           assert_includes orders.fetch("output"), "RUBYVOW_LOAD_AUDIT=PASS"
           assert_includes orders.fetch("output"), "GRID=12"
+          assert_includes orders.fetch("output"), "DB_ORDER_SCHEDULES=20"
+          assert_includes orders.fetch("output"), "DB_NOTIFICATION_FAILURES=40"
+          database_line = orders.fetch("output").lines.find { |line| line.start_with?("DB_ORDER_HISTORIES=") }
+          refute_nil database_line
+          database_histories = JSON.parse(database_line.delete_prefix("DB_ORDER_HISTORIES="))
+          assert_equal order_sequences, database_histories.map { |item| item.fetch("events") }
+          assert database_histories.all? { |item| item.fetch("connection_ids").uniq.length == 2 }
+          assert_equal 40, database_histories.sum { |item| item.fetch("notification_failures").length }
+          expected_histories = two_order_schedule.fetch("schedule_results")
+          assert_equal expected_histories.length, database_histories.length
+          database_histories.zip(expected_histories).each do |database, model|
+            assert_equal model.fetch("events"), database.fetch("history").map { |event| event.fetch("event") }
+            assert_equal model.fetch("history").map { |event|
+              event.slice("event", "before", "persisted_state", "ever_paid")
+            }, database.fetch("history").map { |event|
+              event.slice("event", "before", "persisted_state", "ever_paid")
+            }
+            assert_equal model.fetch("notification_failures").map { |event| event.fetch("order") },
+              database.fetch("notification_failures").map { |event| event.fetch("event").split("_", 2).first }
+            assert database.fetch("notification_failures").all? { |event|
+              event.fetch("failed") && event.fetch("exception") == "T40NotificationFailure" &&
+                event.fetch("persisted_state") == "shipped"
+            }, database.fetch("notification_failures").inspect
+          end
         end
         assert_includes concurrency.fetch("output"), "RUBYVOW_LOAD_AUDIT=PASS" if concurrency.fetch("executed")
         policy_output = policy.fetch("output", "")
@@ -353,6 +440,7 @@ class EndToEndInstalledGemTest < Minitest::Test
               "repair" => repair, "repair_child" => repair_child, "repair_output" => repair_output,
               "repair_error" => repair_error, "repair_exit" => repair_process.exitstatus,
               "source_bound_universal_semantic_proof" => repaired_policy_proof,
+              "candidate_narrowing" => candidate_narrowing,
               "child" => policy, "gaps" => ["no production or human approval was supplied",
                 "proof scope excludes Rails authorization lifecycle and production deployment"] },
             "B_orders" => { "status" => (orders.fetch("status") == "TESTED" && concurrency.fetch("status") == "TESTED" ? "TESTED" : "PARTIAL"),
@@ -364,6 +452,9 @@ class EndToEndInstalledGemTest < Minitest::Test
               "child" => policy, "substitution_control" => substitution,
               "gem_update_invalidation" => update_invalidation,
               "second_environment_replay" => second_environment_replay,
+              "service_observation_child_output" => policy.fetch("output", ""),
+              "service_observation_marker" => service_observation_marker,
+              "service_observation" => service_observation,
               "phases" => [
                 { "phase" => "contract-only", "evidence" => contract_only },
                 { "phase" => "language", "evidence" => policy_output.lines.find { |line| line.include?("T40_PHASE=language") }.to_s.strip },
@@ -659,15 +750,21 @@ class EndToEndInstalledGemTest < Minitest::Test
       expected = File.realpath(ARGV.fetch(0))
       core = File.realpath(RubyVow::Core.method(:check).source_location.fetch(0))
       abort "schedule child loaded non-installed RubyVow: #{core}" unless core.start_with?(expected + File::SEPARATOR)
-      names = %w[A_reserve A_commit B_reserve B_commit]
+      names = %w[A_pay A_ship A_notification B_pay B_ship B_notification]
+      dependencies = { "A_ship" => "A_pay", "A_notification" => "A_ship",
+        "B_ship" => "B_pay", "B_notification" => "B_ship" }
       permutations = names.permutation.to_a
       legal, reasons = [], Hash.new(0)
+      pruned = []
       permutations.each do |sequence|
         index = sequence.each_with_index.to_h
-        bad_a = index.fetch("A_commit") < index.fetch("A_reserve")
-        bad_b = index.fetch("B_commit") < index.fetch("B_reserve")
-        if bad_a || bad_b
-          reasons[bad_a && bad_b ? "both_commit_before_reserve" : (bad_a ? "A_commit_before_reserve" : "B_commit_before_reserve")] += 1
+        violations = dependencies.filter_map do |after, before|
+          "#{after}_before_#{before}" if index.fetch(after) < index.fetch(before)
+        end.sort
+        if violations.any?
+          reason = violations.join("+")
+          reasons[reason] += 1
+          pruned << { "events" => sequence, "reason" => reason }
         else
           legal << sequence
         end
@@ -675,7 +772,7 @@ class EndToEndInstalledGemTest < Minitest::Test
       transitions = []
       legal.each_with_index do |sequence, schedule_index|
         remaining = names.dup
-        choices = sequence.map do |event_name|
+        choices = sequence.first(names.length - 1).map do |event_name|
           choice = remaining.index(event_name)
           remaining.delete_at(choice)
           choice
@@ -684,28 +781,50 @@ class EndToEndInstalledGemTest < Minitest::Test
           program_digest: Digest::SHA256.file(File.join(expected, "lib/rubyvow/runtime/tasks.rb")).hexdigest,
           seed: 40 + schedule_index, max_events: names.length, choices: choices
         )
-        names.each { |name| scheduler.schedule(time: 1, kind: name, payload: { "order" => name[0] }) }
+        names.each { |name| scheduler.schedule(time: 1, kind: name, payload: { "order" => name[0], "operation" => name.split("_", 2).last }) }
         result = scheduler.run
+        snapshot = scheduler.snapshot
+        replay_scheduler = RubyVow::Runtime::VirtualScheduler.new(
+          program_digest: snapshot.fetch("program_digest"), seed: snapshot.fetch("seed"),
+          max_events: snapshot.fetch("max_events"), choices: snapshot.fetch("choices")
+        )
+        names.each { |name| replay_scheduler.schedule(time: 1, kind: name, payload: { "order" => name[0], "operation" => name.split("_", 2).last }) }
+        replay = replay_scheduler.replay(snapshot)
         trace = result.fetch("trace").map { |event| event.fetch("kind") }
         states = { "A" => "pending", "B" => "pending" }
-        valid = result.fetch("status") == "TESTED" && trace == sequence
+        history = []
+        notification_failures = []
+        valid = result.fetch("status") == "TESTED" && trace == sequence && replay.fetch("status") == "TESTED"
         trace.each do |event|
           order, action = event.split("_", 2)
-          if action == "reserve" && states.fetch(order) == "pending"
-            states[order] = "reserved"
-          elsif action == "commit" && states.fetch(order) == "reserved"
-            states[order] = "paid"
+          before = states.fetch(order)
+          case action
+          when "pay"
+            states[order] = "paid" if before == "pending"
+            valid = false unless before == "pending"
+          when "ship"
+            states[order] = "shipped" if before == "paid"
+            valid = false unless before == "paid"
+          when "notification"
+            valid &&= before == "shipped"
+            notification_failures << { "order" => order, "exception" => "T40NotificationFailure",
+              "persisted_state" => before }
           else
             valid = false
           end
+          history << { "event" => event, "before" => before, "persisted_state" => states.fetch(order),
+            "ever_paid" => %w[paid shipped].include?(states.fetch(order)) }
         end
-        valid &&= states.values.all? { |state| state == "paid" }
+        valid &&= states.values.all? { |state| state == "shipped" } && notification_failures.length == 2
         transitions << { "events" => sequence, "scheduler_status" => result.fetch("status"),
-          "final_states" => states, "valid" => valid }
+          "seed" => snapshot.fetch("seed"), "choices" => choices,
+          "replay_status" => replay.fetch("status"), "history" => history,
+          "notification_failures" => notification_failures, "final_states" => states, "valid" => valid }
       end
       puts JSON.generate({ "status" => transitions.all? { |item| item.fetch("valid") } ? "TESTED" : "REFUTED",
         "permutations_examined" => permutations.length, "legal_schedules" => legal.length,
         "pruned_schedules" => permutations.length - legal.length, "pruning_reasons" => reasons,
+        "pruning_policy" => dependencies, "pruned_schedule_digest" => Digest::SHA256.hexdigest(JSON.generate(pruned)),
         "schedule_results" => transitions, "gem_core" => core })
     RUBY
     stdout, stderr, process = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"), "-e", script, gem_root)
@@ -1002,38 +1121,38 @@ class EndToEndInstalledGemTest < Minitest::Test
       require "json"
       expected_root = File.realpath(ARGV.fetch(0))
       source = File.realpath(RubyVow::Runtime.method(:scope).source_location.fetch(0))
+      task_source = File.realpath(RubyVow::Runtime::TaskScope.instance_method(:run).source_location.fetch(0))
       abort "RUBYVOW_NOT_FROM_INSTALLED_GEM" unless source.start_with?(expected_root + File::SEPARATOR)
+      abort "TASK_SCOPE_NOT_FROM_INSTALLED_GEM" unless task_source.start_with?(expected_root + File::SEPARATOR)
       events = []
       release_count = 0
       resource = RubyVow::Runtime::ResourceScope.new([
         { name: "App::Store", needs: [], acquire: ->(_) { events << "store_acquired"; Object.new },
           release: ->(_store) { release_count += 1; events << "store_released" } }
       ])
-      begin
-        resource.run do
-          RubyVow::Runtime::TaskScope.new(limit: 2).run do |scope|
-            started = Queue.new
-            scope.fork do |token|
-              events << "sibling_started"
-              started << true
-              begin
-                loop { token.check!; Thread.pass }
-              rescue RubyVow::Runtime::TaskScopeError
-                events << "sibling_cancelled"
-                raise
-              end
-            end
-            started.pop
-            failed = scope.fork { |_token| events << "failing_child"; raise "controlled child failure" }
+      resource.run do
+        task_scope = RubyVow::Runtime::TaskScope.new(limit: 2)
+        task_scope.run do |scope|
+          started = Queue.new
+          scope.fork do |token|
+            events << "sibling_started"
+            started << true
             begin
-              scope.await(failed)
-            rescue RuntimeError => error
-              events << "failure_observed:#{error.message}"
+              loop { token.check!; Thread.pass }
+            rescue RubyVow::Runtime::TaskScopeError
+              events << "sibling_cancelled"
+              raise
             end
           end
+          started.pop
+          failed = scope.fork { |_token| events << "failing_child"; raise "controlled child failure" }
+          begin
+            scope.await(failed)
+          rescue RuntimeError => error
+            events << "failure_observed:#{error.message}"
+          end
         end
-      rescue RubyVow::Runtime::TaskScopeError
-        events << "scope_joined_after_cancellation"
+        events << "scope_joined_after_cancellation" if task_scope.all_tasks_joined?
       end
       trace_program = Digest::SHA256.file(File.join(expected_root, "lib/rubyvow/runtime/tasks.rb")).hexdigest
       scheduler = RubyVow::Runtime::VirtualScheduler.new(program_digest: trace_program, seed: 41, max_events: 8, choices: [1])
@@ -1041,19 +1160,22 @@ class EndToEndInstalledGemTest < Minitest::Test
       scheduler.schedule(time: 1, kind: "child_failure", payload: { "task" => 1 })
       scheduler.schedule(time: 2, kind: "task_join", payload: { "task" => 0 })
       virtual = scheduler.run
-      puts JSON.generate({ "gem_source" => source, "events" => events, "resource_events" => resource.events,
+      puts JSON.generate({ "gem_source" => source, "task_source" => task_source,
+        "events" => events, "resource_events" => resource.events,
         "release_count" => release_count, "virtual_status" => virtual.fetch("status"),
         "snapshot" => scheduler.snapshot })
     RUBY
     task_stdout, task_stderr, task_status = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"),
       "-e", task_child, gem_root)
-    task = JSON.parse(task_stdout)
-    events = task.fetch("events")
+    task, task_parse_error = parse_task_child_output(task_stdout)
+    events = Array(task["events"])
     cancel_index = events.index("sibling_cancelled")
+    failure_index = events.index("failing_child")
+    join_index = events.index("scope_joined_after_cancellation")
     release_index = events.index("store_released")
-    release_count = task.fetch("release_count")
-    snapshot = task.fetch("snapshot")
-    trace_program = snapshot.fetch("program_digest")
+    release_count = task.fetch("release_count", 0)
+    snapshot = task["snapshot"]
+    trace_program = snapshot.is_a?(Hash) ? snapshot["program_digest"] : nil
     replay_child = <<~'RUBY'
       require "rubyvow"
       require "json"
@@ -1077,17 +1199,53 @@ class EndToEndInstalledGemTest < Minitest::Test
         "tamper_status" => tamper.fetch("status"), "extra_event_status" => extra.fetch("status"),
         "changed_program_status" => changed.fetch("status") })
     RUBY
-    replay_stdout, replay_stderr, replay_status = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"),
-      "-e", replay_child, trace_program, stdin_data: JSON.generate(snapshot))
-    replay = JSON.parse(replay_stdout)
-    { "task_status" => task_status.success? ? "TESTED" : "REFUTED", "task_stdout" => task_stdout,
-      "task_stderr" => task_stderr, "events" => events, "resource_events" => task.fetch("resource_events"),
-      "release_count" => release_count, "cancel_index" => cancel_index || -1, "release_index" => release_index || -1,
-      "replay_status" => replay.fetch("replay_status"), "tamper_status" => replay.fetch("tamper_status"),
-      "extra_event_status" => replay.fetch("extra_event_status"),
-      "changed_program_status" => replay.fetch("changed_program_status"),
+    if trace_program && snapshot.is_a?(Hash)
+      replay_stdout, replay_stderr, replay_status = Open3.capture3(RbConfig.ruby, "-I", File.join(gem_root, "lib"),
+        "-e", replay_child, trace_program, stdin_data: JSON.generate(snapshot))
+      replay, replay_parse_error = parse_task_child_output(replay_stdout)
+      replay_process_status = replay_status.success? ? "TESTED" : "REFUTED"
+    else
+      replay_stdout = ""
+      replay_stderr = "task child did not provide a replay snapshot"
+      replay_process_status = "NOT_RUN"
+      replay_parse_error = nil
+      replay = {}
+    end
+    failure_controls = {
+      "controlled_child_failure_observed" => events.count("failure_observed:controlled child failure") == 1,
+      "sibling_cancelled_once" => events.count("sibling_cancelled") == 1,
+      "joined_after_cancellation" => cancel_index && join_index && cancel_index < join_index,
+      "store_released_once" => release_count == 1 && events.count("store_released") == 1,
+      "join_before_store_release" => join_index && release_index && join_index < release_index
+    }
+    { "task_status" => task_status.success? && task_parse_error.nil? ? "TESTED" : "REFUTED", "task_stdout" => task_stdout,
+      "task_stderr" => task_stderr, "events" => events, "resource_events" => Array(task["resource_events"]),
+      "release_count" => release_count, "cancel_index" => cancel_index || -1,
+      "failure_index" => failure_index || -1, "join_index" => join_index || -1,
+      "release_index" => release_index || -1,
+      "installed_gem_runtime" => task["gem_source"].is_a?(String) &&
+        task["gem_source"].start_with?(File.realpath(gem_root) + File::SEPARATOR) &&
+        task["task_source"].is_a?(String) &&
+        task["task_source"].start_with?(File.realpath(gem_root) + File::SEPARATOR),
+      "failure_controls" => failure_controls,
+      "task_process_status" => task_status.success? ? "TESTED" : "REFUTED",
+      "task_parse_error" => task_parse_error,
+      "virtual_status" => task.fetch("virtual_status", "UNAVAILABLE"),
+      "replay_status" => replay.fetch("replay_status", "UNAVAILABLE"),
+      "tamper_status" => replay.fetch("tamper_status", "UNAVAILABLE"),
+      "extra_event_status" => replay.fetch("extra_event_status", "UNAVAILABLE"),
+      "changed_program_status" => replay.fetch("changed_program_status", "UNAVAILABLE"),
       "replay_stdout" => replay_stdout, "replay_stderr" => replay_stderr,
-      "replay_process_status" => replay_status.success? ? "TESTED" : "REFUTED" }
+      "replay_parse_error" => replay_parse_error,
+      "replay_process_status" => replay_process_status }
+  end
+
+  def parse_task_child_output(stdout)
+    parsed = JSON.parse(stdout)
+    return [parsed, nil] if parsed.is_a?(Hash)
+    [{}, "task child JSON output must be an object"]
+  rescue JSON::ParserError => error
+    [{}, "#{error.class}: #{error.message}"]
   end
 
   def write_t40_evidence(evidence)

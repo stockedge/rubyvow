@@ -14,6 +14,7 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
   FLOW_SOURCE = ROOT.join("test/conformance/fixtures/T32_order_flow.rb")
 
   HARNESS = <<~'RUBY'
+    require "digest"
     app_root = ARGV.fetch(0)
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
@@ -58,6 +59,95 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
         order.ever_paid == (expected ? expected[1] : before_paid)
       observed["#{state}/#{operation}"] = { "accepted" => accepted, "status" => order.status, "ever_paid" => order.ever_paid }
     end
+    if (schedule_json = ENV["RUBYVOW_T40_ORDER_SCHEDULES"])
+      schedules = JSON.parse(schedule_json)
+      expected_events = %w[A_pay A_ship A_notification B_pay B_ship B_notification]
+      abort "T40 schedule inventory invalid" unless schedules.is_a?(Array) && schedules.length == 20 &&
+        schedules.all? { |sequence| sequence.is_a?(Array) && sequence.sort == expected_events.sort &&
+          sequence.index("A_pay") < sequence.index("A_ship") && sequence.index("A_ship") < sequence.index("A_notification") &&
+          sequence.index("B_pay") < sequence.index("B_ship") && sequence.index("B_ship") < sequence.index("B_notification") }
+      class T40NotificationFailure < StandardError; end
+      notifier = ->(_order) { raise T40NotificationFailure, "injected post-commit notification failure" }
+      database_histories = schedules.each_with_index.map do |sequence, schedule_index|
+        orders = {
+          "A" => Order.create!(status: "pending", ever_paid: false),
+          "B" => Order.create!(status: "pending", ever_paid: false)
+        }
+        commands = orders.keys.to_h { |name| [name, Queue.new] }
+        ready = Queue.new
+        acknowledgements = Queue.new
+        workers = orders.map do |name, order|
+          Thread.new do
+            ActiveRecord::Base.connection_pool.with_connection do |connection|
+              ready << connection.object_id
+              loop do
+                event_name = commands.fetch(name).pop
+                break unless event_name
+                action = event_name.split("_", 2).last
+                current = Order.find(order.id)
+                before = current.status
+                if action == "pay" || action == "ship"
+                  accepted = current.apply_event(action)
+                  current.reload
+                  acknowledgements << { "event" => event_name, "accepted" => accepted,
+                    "before" => before, "persisted_state" => current.status,
+                    "ever_paid" => current.ever_paid, "connection_id" => connection.object_id }
+                elsif action == "notification"
+                  begin
+                    notifier.call(current)
+                    acknowledgements << { "event" => event_name, "failed" => false,
+                      "before" => before, "persisted_state" => current.reload.status,
+                      "ever_paid" => current.ever_paid, "connection_id" => connection.object_id }
+                  rescue T40NotificationFailure => error
+                    current.reload
+                    acknowledgements << { "event" => event_name, "failed" => true,
+                      "exception" => error.class.name, "before" => before,
+                      "persisted_state" => current.status,
+                      "ever_paid" => current.ever_paid, "connection_id" => connection.object_id }
+                  end
+                else
+                  acknowledgements << { "event" => event_name, "worker_error" => "unknown event" }
+                end
+              end
+            end
+          rescue Exception => error
+            acknowledgements << { "event" => "worker", "worker_error" => "#{error.class}: #{error.message}" }
+          end
+        end
+        begin
+          connection_ids = 2.times.map { ready.pop(timeout: 5) }
+          abort "T40 orders did not use two distinct database connections" unless connection_ids.uniq.length == 2
+          history = sequence.map do |event_name|
+            actor = event_name.split("_", 2).first
+            commands.fetch(actor) << event_name
+            acknowledgements.pop(timeout: 5)
+          end
+        ensure
+          commands.each_value { |queue| queue << nil }
+          workers.each { |worker| worker.join(5) }
+          if workers.any?(&:alive?)
+            workers.select(&:alive?).each(&:kill)
+            workers.each(&:join)
+            abort "T40 database history worker did not join"
+          end
+        end
+        final = orders.to_h do |actor, order|
+          persisted = Order.find(order.id)
+          [actor, { "status" => persisted.status, "ever_paid" => persisted.ever_paid }]
+        end
+        notifications = history.select { |event| event.fetch("event").end_with?("_notification") }
+        abort "T40 database schedule history diverged" unless history.map { |event| event.fetch("event") } == sequence &&
+          history.none? { |event| event.key?("worker_error") } && final.values.all? { |state| state == { "status" => "shipped", "ever_paid" => true } } &&
+          notifications.length == 2 && notifications.all? { |event| event.fetch("failed") &&
+            event.fetch("exception") == "T40NotificationFailure" && event.fetch("persisted_state") == "shipped" }
+        { "schedule_index" => schedule_index, "events" => sequence, "connection_ids" => connection_ids,
+          "history" => history, "notification_failures" => notifications, "final_states" => final }
+      end
+      notification_failure_count = database_histories.sum { |item| item.fetch("notification_failures").length }
+      abort "T40 notification failure count changed" unless notification_failure_count == 40
+      puts "DB_ORDER_SCHEDULES=#{database_histories.length} DB_CONNECTIONS=2 DB_NOTIFICATION_FAILURES=#{notification_failure_count}"
+      puts "DB_ORDER_HISTORIES=#{JSON.generate(database_histories)}"
+    end
     if (probe = ENV["RUBYVOW_MUTANT_PROBE"])
       order = Order.create!(status: "pending", ever_paid: false)
       trace = []
@@ -92,17 +182,40 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
       machine = RV20OrderSource.load(FLOW_SOURCE)
       ruby_args = [ruby]
       child_env = {}
+      child_env["RUBYVOW_T40_ORDER_SCHEDULES"] = ENV["RUBYVOW_T40_ORDER_SCHEDULES"] if
+        ENV["RUBYVOW_T40_ORDER_SCHEDULES"]
       unless ENV["RUBYVOW_EXPECTED_GEM_ROOT"]
         source_lib = ROOT.join("lib").realpath.to_s
         child_env["RUBYVOW_SOURCE_LIB"] = source_lib
         ruby_args.concat(["-I", source_lib])
       end
-      rails_out, rails_err, rails_status = Open3.capture3(child_env, *ruby_args, "-e", HARNESS, app)
+      harness_path = File.join(tmp, "rv20-quint-rails-harness.rb")
+      File.write(harness_path, HARNESS)
+      rails_out, rails_err, rails_status = Open3.capture3(child_env, *ruby_args, harness_path, app)
       assert rails_status.success?, "real Rails state grid failed:\n#{rails_err}\n#{rails_out}"
       rails_json = rails_out[/RAILS_RESULTS=(\{.*\})/, 1]
       assert rails_json, "Rails harness omitted its state grid: #{rails_out}"
       rails_results = JSON.parse(rails_json)
       assert_equal 12, rails_results.length
+
+      if (schedule_json = ENV["RUBYVOW_T40_ORDER_SCHEDULES"])
+        expected_schedules = JSON.parse(schedule_json)
+        summary_lines = rails_out.lines.select { |line| line.start_with?("DB_ORDER_SCHEDULES=") }
+        history_lines = rails_out.lines.select { |line| line.start_with?("DB_ORDER_HISTORIES=") }
+        assert_equal 1, summary_lines.length, "Rails harness omitted or duplicated its database schedule summary: #{rails_out}"
+        assert_equal 1, history_lines.length, "Rails harness omitted or duplicated its database schedule histories: #{rails_out}"
+        summary = summary_lines.fetch(0).strip
+        assert_match(/\ADB_ORDER_SCHEDULES=20 DB_CONNECTIONS=2 DB_NOTIFICATION_FAILURES=40\z/, summary)
+        histories = JSON.parse(history_lines.fetch(0).delete_prefix("DB_ORDER_HISTORIES="))
+        assert_equal expected_schedules, histories.map { |item| item.fetch("events") }
+        assert_equal 20, histories.length
+        assert histories.all? { |item| item.fetch("connection_ids").uniq.length == 2 }
+        assert_equal 40, histories.sum { |item| item.fetch("notification_failures").length }
+        # Surface the exact validated child markers to the trusted end-to-end
+        # harness, which binds them to the independent virtual schedule model.
+        puts summary
+        puts history_lines.fetch(0).strip
+      end
 
       states = %w[pending paid shipped cancelled]
       operations = %w[pay ship cancel]
@@ -145,9 +258,12 @@ class RV20QuintRailsIntegrationTest < Minitest::Test
         mutant_app = File.join(tmp, "rails-#{name}")
         FileUtils.cp_r(FIXTURE, mutant_app)
         File.write(File.join(mutant_app, "app", "models", "order_flow.rb"), spec.fetch("source"))
-        probe_env = child_env.merge("RUBYVOW_MUTANT_PROBE" => name)
+        # Mutant probes check a single invalid transition and must not replay
+        # the T40 database schedule set a second time.
+        probe_env = child_env.merge("RUBYVOW_MUTANT_PROBE" => name,
+          "RUBYVOW_T40_ORDER_SCHEDULES" => nil)
         rails_mutant_out, rails_mutant_err, rails_mutant_status = Open3.capture3(probe_env,
-          *ruby_args, "-e", HARNESS, mutant_app)
+          *ruby_args, harness_path, mutant_app)
         assert rails_mutant_status.success?, "Rails #{name} mutant probe failed:\n#{rails_mutant_err}\n#{rails_mutant_out}"
         assert_includes rails_mutant_out, "RAILS_MUTANT=#{name}"
         assert_includes rails_mutant_out, "INVARIANT=VIOLATED"

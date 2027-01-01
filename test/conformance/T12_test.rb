@@ -13,8 +13,129 @@ class T12Test < Minitest::Test
   PROJECT_ROOT = Pathname(__dir__).join("../..").realpath
   FIXTURE = PROJECT_ROOT.join("test/fixtures/t12_rails_policy")
 
-  RAILS_HARNESS = <<~'RUBY'
+  SCENARIO_C_OBSERVER_SOURCE = <<~'RUBY'
+    require "json"
+    require "socket"
+    require "net/http"
+
+    class ScenarioCOutboundAttempt < StandardError; end
+    module ScenarioCObserver
+      class << self
+        attr_accessor :phase
+        def events = (@events ||= [])
+        def record_process(api, args)
+          offset = args.first.is_a?(Hash) ? 1 : 0
+          first = args[offset]
+          first = first.first if first.is_a?(Array)
+          executable = File.basename(first.to_s).downcase
+          kind = if executable.match?(/\A(?:z3|lean)(?:\.exe)?\z/)
+                   "checker"
+                 elsif executable.match?(/\Aruby(?:w)?(?:\.exe)?\z/) && phase == "removal" &&
+                     args.any? { |arg| arg.to_s.include?("GEM_REMOVED=") }
+                   "test_probe"
+                 else
+                   "service_candidate"
+                 end
+          events << { "phase" => phase || "startup", "kind" => kind,
+            "api" => api, "executable" => executable }
+        end
+        def record_network(api, destination)
+          events << { "phase" => phase || "startup", "kind" => "outbound_attempt",
+            "api" => api, "destination" => destination.to_s[0, 160] }
+        end
+        def report
+          { "process_starts" => events.select { |event| event.fetch("kind") != "outbound_attempt" },
+            "service_starts" => events.select { |event| event.fetch("kind") == "service_candidate" },
+            "outbound_attempts" => events.select { |event| event.fetch("kind") == "outbound_attempt" } }
+        end
+      end
+    end
+
+    module ScenarioCProcessObserver
+      def spawn(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("Process.spawn", args)
+        super
+      end
+      def exec(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("Process.exec", args)
+        super
+      end
+    end
+    Process.singleton_class.prepend(ScenarioCProcessObserver)
+
+    module ScenarioCKernelObserver
+      def system(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("Kernel.system", args)
+        super
+      end
+      def spawn(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("Kernel.spawn", args)
+        super
+      end
+      def exec(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("Kernel.exec", args)
+        super
+      end
+    end
+    Kernel.prepend(ScenarioCKernelObserver)
+
+    module ScenarioCIOObserver
+      def popen(*args, **kwargs, &block)
+        ScenarioCObserver.record_process("IO.popen", args)
+        super
+      end
+    end
+    IO.singleton_class.prepend(ScenarioCIOObserver)
+
+    module ScenarioCSocketObserver
+      def connect(address)
+        ScenarioCObserver.record_network("Socket#connect", address)
+        raise ScenarioCOutboundAttempt, "blocked outbound socket attempt"
+      end
+    end
+    Socket.prepend(ScenarioCSocketObserver)
+
+    module ScenarioCSocketFactoryObserver
+      def tcp(host, *args, **kwargs, &block)
+        ScenarioCObserver.record_network("Socket.tcp", host)
+        raise ScenarioCOutboundAttempt, "blocked outbound TCP attempt"
+      end
+      def getaddrinfo(host, *args, **kwargs)
+        ScenarioCObserver.record_network("Socket.getaddrinfo", host)
+        raise ScenarioCOutboundAttempt, "blocked outbound name lookup"
+      end
+    end
+    Socket.singleton_class.prepend(ScenarioCSocketFactoryObserver)
+
+    module ScenarioCTCPSocketObserver
+      def new(host, *args, **kwargs, &block)
+        ScenarioCObserver.record_network("TCPSocket.new", host)
+        raise ScenarioCOutboundAttempt, "blocked outbound TCP socket"
+      end
+      alias open new
+    end
+    TCPSocket.singleton_class.prepend(ScenarioCTCPSocketObserver)
+
+    module ScenarioCUDPObserver
+      def connect(host, port)
+        ScenarioCObserver.record_network("UDPSocket#connect", "#{host}:#{port}")
+        raise ScenarioCOutboundAttempt, "blocked outbound UDP socket"
+      end
+    end
+    UDPSocket.prepend(ScenarioCUDPObserver)
+
+    module ScenarioCNetHTTPObserver
+      def connect
+        ScenarioCObserver.record_network("Net::HTTP#connect", "#{address}:#{port}")
+        raise ScenarioCOutboundAttempt, "blocked outbound HTTP connection"
+      end
+    end
+    Net::HTTP.prepend(ScenarioCNetHTTPObserver)
+  RUBY
+
+  RAILS_HARNESS = SCENARIO_C_OBSERVER_SOURCE + <<~'RUBY'
     app_root, gem_home, contract_path, spec_path, truth_table_path, base_gem_path = ARGV
+    ScenarioCObserver.phase = "baseline"
     ENV["RAILS_ENV"] = "test"
     Dir.chdir(app_root)
     repaired_policy_path = ENV["RUBYVOW_T40_REPAIRED_POLICY"]
@@ -58,7 +179,9 @@ class T12Test < Minitest::Test
     abort "baseline denied result mismatch: #{baseline.status}/#{baseline_state}" unless
       baseline.status == 403 && baseline_state == "pending"
     abort "denied request reached protected document update: #{baseline_updates.inspect}" unless baseline_updates.empty?
+    baseline_observation = ScenarioCObserver.report
 
+    ScenarioCObserver.phase = "installed_gem"
     require "rubyvow"
     installed_gem = Gem.loaded_specs.fetch("rubyvow")
     abort "RubyVow loaded outside isolated GEM_HOME: #{installed_gem.full_gem_path}" unless
@@ -73,6 +196,7 @@ class T12Test < Minitest::Test
     gem_stage_state = Document.find(document.id).status
     abort "gem stage changed request behavior" unless gem_stage.status == baseline.status && gem_stage_state == baseline_state
 
+    ScenarioCObserver.phase = "contract_only"
     contract_report = RubyVow::Core.check(contract_path)
     unless contract_report[:status] == "SMT_VALID" && contract_report[:complete] == false &&
         contract_report.fetch(:obligations).all? do |obligation|
@@ -91,6 +215,7 @@ class T12Test < Minitest::Test
       abort "Bool truth table mismatch for #{env.inspect}: #{actual.inspect}" unless actual == row.fetch("allowed")
     end
     puts "T40_PHASE=language BOOL_ROWS=#{oracle.length}"
+    ScenarioCObserver.phase = "installed_runtime"
     if repaired_policy_path && !repaired_policy_path.empty?
       saved_actor = actor
       saved_document = document
@@ -146,15 +271,118 @@ class T12Test < Minitest::Test
     require "rspec/core"
     rspec_status = RSpec::Core::Runner.run([spec_path])
     abort "RSpec policy suite failed: #{rspec_status}" unless rspec_status.zero?
+    installed_observation = ScenarioCObserver.report
     gem_path = File.realpath(installed_gem.full_gem_path)
     gem_spec_path = File.realpath(installed_gem.loaded_from)
     abort "RubyVow gem path escaped the isolated GEM_HOME" unless gem_path.start_with?(File.expand_path(gem_home) + File::SEPARATOR)
     abort "RubyVow gemspec escaped the isolated GEM_HOME" unless gem_spec_path.start_with?(File.expand_path(gem_home) + File::SEPARATOR)
     FileUtils.rm_rf(gem_path)
     FileUtils.rm_f(gem_spec_path)
+    ScenarioCObserver.phase = "removal"
     removed_env = { "GEM_HOME" => gem_home, "GEM_PATH" => [gem_home, base_gem_path].join(File::PATH_SEPARATOR),
       "RUBYOPT" => nil, "RAILS_ENV" => "test" }
     removed_probe = <<~'REMOVED_RUBY'
+      require "json"
+      require "socket"
+      require "net/http"
+      class ScenarioCRemovedNetworkAttempt < StandardError; end
+      module ScenarioCRemovedObserver
+        class << self
+          attr_accessor :phase
+          def events = (@events ||= [])
+          def process(api, args)
+            offset = args.first.is_a?(Hash) ? 1 : 0
+            command = args[offset]
+            command = command.first if command.is_a?(Array)
+            events << { "phase" => phase, "kind" => "service_candidate", "api" => api,
+              "executable" => File.basename(command.to_s).downcase }
+          end
+          def network(api, destination)
+            events << { "phase" => phase, "kind" => "outbound_attempt", "api" => api,
+              "destination" => destination.to_s[0, 160] }
+          end
+          def report
+            { "process_starts" => events.select { |event| event.fetch("kind") != "outbound_attempt" },
+              "service_starts" => events.select { |event| event.fetch("kind") == "service_candidate" },
+              "outbound_attempts" => events.select { |event| event.fetch("kind") == "outbound_attempt" } }
+          end
+        end
+      end
+      module ScenarioCRemovedProcessObserver
+        def spawn(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("Process.spawn", args)
+          super
+        end
+        def exec(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("Process.exec", args)
+          super
+        end
+      end
+      Process.singleton_class.prepend(ScenarioCRemovedProcessObserver)
+      module ScenarioCRemovedKernelObserver
+        def system(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("Kernel.system", args)
+          super
+        end
+        def spawn(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("Kernel.spawn", args)
+          super
+        end
+        def exec(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("Kernel.exec", args)
+          super
+        end
+      end
+      Kernel.prepend(ScenarioCRemovedKernelObserver)
+      module ScenarioCRemovedIOObserver
+        def popen(*args, **kwargs, &block)
+          ScenarioCRemovedObserver.process("IO.popen", args)
+          super
+        end
+      end
+      IO.singleton_class.prepend(ScenarioCRemovedIOObserver)
+      module ScenarioCRemovedSocketObserver
+        def connect(address)
+          ScenarioCRemovedObserver.network("Socket#connect", address)
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound socket attempt"
+        end
+      end
+      Socket.prepend(ScenarioCRemovedSocketObserver)
+      module ScenarioCRemovedSocketFactoryObserver
+        def tcp(host, *args, **kwargs, &block)
+          ScenarioCRemovedObserver.network("Socket.tcp", host)
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound TCP attempt"
+        end
+        def getaddrinfo(host, *args, **kwargs)
+          ScenarioCRemovedObserver.network("Socket.getaddrinfo", host)
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound name lookup"
+        end
+      end
+      Socket.singleton_class.prepend(ScenarioCRemovedSocketFactoryObserver)
+      module ScenarioCRemovedTCPSocketObserver
+        def new(host, *args, **kwargs, &block)
+          ScenarioCRemovedObserver.network("TCPSocket.new", host)
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound TCP socket"
+        end
+        alias open new
+      end
+      TCPSocket.singleton_class.prepend(ScenarioCRemovedTCPSocketObserver)
+      module ScenarioCRemovedUDPObserver
+        def connect(host, port)
+          ScenarioCRemovedObserver.network("UDPSocket#connect", "#{host}:#{port}")
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound UDP socket"
+        end
+      end
+      UDPSocket.prepend(ScenarioCRemovedUDPObserver)
+      module ScenarioCRemovedNetHTTPObserver
+        def connect
+          ScenarioCRemovedObserver.network("Net::HTTP#connect", "#{address}:#{port}")
+          raise ScenarioCRemovedNetworkAttempt, "blocked outbound HTTP connection"
+        end
+      end
+      Net::HTTP.prepend(ScenarioCRemovedNetHTTPObserver)
+
+      ScenarioCRemovedObserver.phase = "removal"
       app_root = ARGV.fetch(0)
       gem_home = ARGV.fetch(1)
       Dir.chdir(app_root)
@@ -172,9 +400,36 @@ class T12Test < Minitest::Test
       rubyvow_features = $LOADED_FEATURES.select { |path| path.include?("/rubyvow/") || path.include?("\\rubyvow\\") }
       abort "RubyVow code remained loaded after gem removal: #{rubyvow_features.inspect}" unless rubyvow_features.empty?
       puts "GEM_REMOVED=403:pending GEMSPEC=ABSENT LOADED_SPEC=ABSENT"
+      puts "SCENARIO_C_REMOVED_OBSERVATION=#{JSON.generate(ScenarioCRemovedObserver.report)}"
     REMOVED_RUBY
-    removed_out, removed_err, removed_status = Open3.capture3(removed_env, RbConfig.ruby, "-e", removed_probe, app_root, gem_home)
+    removed_probe_path = File.join(File.dirname(app_root), "t12-removed-gem-probe.rb")
+    File.write(removed_probe_path, removed_probe)
+    removed_out, removed_err, removed_status = Open3.capture3(removed_env, RbConfig.ruby,
+      removed_probe_path, app_root, gem_home)
     abort "removed-gem Rails probe failed: #{removed_err} #{removed_out}" unless removed_status.success?
+    removed_observation_line = removed_out.lines.find { |line| line.start_with?("SCENARIO_C_REMOVED_OBSERVATION=") }
+    abort "removed-gem Rails probe omitted process/network observations" unless removed_observation_line
+    removed_observation = JSON.parse(removed_observation_line.delete_prefix("SCENARIO_C_REMOVED_OBSERVATION="))
+    stage_observations = { "baseline" => baseline_observation, "installed" => installed_observation,
+      "removed" => removed_observation }
+    service_counts = stage_observations.transform_values { |observation| Array(observation["service_starts"]).length }
+    network_counts = stage_observations.transform_values { |observation| Array(observation["outbound_attempts"]).length }
+    process_counts = stage_observations.transform_values { |observation| Array(observation["process_starts"]).length }
+    abort "unexpected service process starts across scenario C phases: #{service_counts.inspect}" unless service_counts.values.all?(&:zero?)
+    abort "unexpected outbound network attempts across scenario C phases: #{network_counts.inspect}" unless network_counts.values.all?(&:zero?)
+    verifier_processes = installed_observation.fetch("process_starts").select { |event| event.fetch("kind") == "checker" }
+    other_processes = installed_observation.fetch("process_starts").reject { |event| event.fetch("kind") == "checker" }
+    abort "unexpected installed-phase process starts: #{other_processes.inspect}" unless other_processes.empty?
+    abort "unexpected baseline/removed subprocess starts: #{process_counts.inspect}" unless
+      process_counts.fetch("baseline").zero? && process_counts.fetch("removed").zero?
+    observation = { "baseline" => baseline_observation, "installed" => installed_observation,
+      "removed" => removed_observation, "service_start_counts" => service_counts,
+      "process_start_counts" => process_counts, "outbound_attempt_counts" => network_counts,
+      "verifier_process_starts" => verifier_processes,
+      "scope" => "Ruby Process.spawn, Kernel.system/spawn, IO.popen plus Ruby Socket/TCP/UDP/Net::HTTP hooks",
+      "limitations" => ["Ruby-level hooks do not observe subprocesses or sockets opened by native extensions or direct OS syscalls",
+        "the outer test runner and gem build/install processes are outside the Rails harness observation window"] }
+    puts "SCENARIO_C_OBSERVATION=#{JSON.generate(observation)}"
     puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
           "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
           "MUTANT=#{mutant.status}:#{mutant_state} DENIED_UPDATES=#{baseline_updates.length} MUTANT_UPDATES=#{mutant_updates.length} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS GEM_REMOVED=403:pending GEMSPEC=ABSENT"].join(" ")
@@ -225,8 +480,9 @@ class T12Test < Minitest::Test
               "GEM_PATH" => [gem_home, base_gem_path.strip].join(File::PATH_SEPARATOR) }
       repaired_policy = ENV["RUBYVOW_T40_REPAIRED_POLICY"]
       env["RUBYVOW_T40_REPAIRED_POLICY"] = repaired_policy if repaired_policy && !repaired_policy.empty?
-      stdout, stderr, status = Open3.capture3(env, ruby, "-e", RAILS_HARNESS,
-                                              app_root, gem_home,
+      harness_path = File.join(root, "t12-rails-harness.rb")
+      File.write(harness_path, RAILS_HARNESS)
+      stdout, stderr, status = Open3.capture3(env, ruby, harness_path, app_root, gem_home,
                                               File.join(app_root, "specs/document_policy.rbv"),
                                               File.join(app_root, "spec/document_policy_spec.rb"),
                                               PROJECT_ROOT.join("test/fixtures/document_policy_conformance.json").to_s,
@@ -235,6 +491,15 @@ class T12Test < Minitest::Test
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
       assert_includes stdout, "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
       assert_includes stdout, "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
+      observation_line = stdout.lines.find { |line| line.start_with?("SCENARIO_C_OBSERVATION=") }
+      refute_nil observation_line, "T12 omitted scenario C service/network observations"
+      observation = JSON.parse(observation_line.delete_prefix("SCENARIO_C_OBSERVATION="))
+      assert_equal({ "baseline" => 0, "installed" => 0, "removed" => 0 },
+        observation.fetch("service_start_counts"))
+      assert_equal({ "baseline" => 0, "installed" => 0, "removed" => 0 },
+        observation.fetch("outbound_attempt_counts"))
+      assert_operator observation.fetch("verifier_process_starts").length, :>, 0
+      refute_empty observation.fetch("limitations")
       if repaired_policy && !repaired_policy.empty?
         assert_includes stdout, "T40_REPAIRED_POLICY_LOADED=#{Digest::SHA256.file(repaired_policy).hexdigest}"
         assert_includes stdout, "T40_REPAIRED_RACK=8:PASS"
@@ -244,12 +509,19 @@ class T12Test < Minitest::Test
         "RUBYVOW_LOAD_AUDIT=PASS",
         "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403",
         "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS",
-        "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
+        "GEM_REMOVED=403:pending GEMSPEC=ABSENT",
+        "SCENARIO_C_OBSERVATION="
       ]
       required_markers.each do |marker|
         evidence_line = stdout.lines.find { |line| line.include?(marker) }
         refute_nil evidence_line, "T12 omitted nested scenario evidence: #{marker}"
-        puts "E2E_CHILD=T12 #{evidence_line.strip}"
+        if marker == "SCENARIO_C_OBSERVATION="
+          # This marker is consumed by the T40 evidence validator, which
+          # requires the original machine-readable marker at column zero.
+          puts evidence_line.strip
+        else
+          puts "E2E_CHILD=T12 #{evidence_line.strip}"
+        end
       end
       if repaired_policy && !repaired_policy.empty?
         ["T40_REPAIRED_POLICY_LOADED=", "T40_REPAIRED_RACK=8:PASS", "T40_PHASE=language BOOL_ROWS=8"].each do |marker|
