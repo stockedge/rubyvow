@@ -139,12 +139,21 @@ module RubyVow
               end
               clause_word = clause_text[/\A[a-z_]+/]
               clause_tokens = Array(token_by_line[cursor + 1]).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+              if Frontend::Source.effect_row_directive?(clause_text) && clause_tokens.first&.type == :IDENTIFIER &&
+                 %w[needs reads writes fails].include?(clause_tokens.first.value)
+                unless effect_clause?(clause_word, clause_text)
+                  raise ArgumentError, "malformed #{clause_word} effect clause at line #{cursor + 1}"
+                end
+                remove[cursor + 1] = true
+                cursor += 1
+                next
+              end
               directive_shape = if %w[pure no_raise].include?(clause_word)
                                   clause_tokens.length == 1
                                 else
                                   clause_tokens.length > 1 && !%i[EQUAL LPAREN DOT].include?(clause_tokens[1].type)
                                 end
-              if %w[pure requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise proof needs reads writes modifies assume].include?(clause_word) &&
+              if %w[pure requires ensures ensures_commit ensures_rollback decreases ensures_on no_raise proof modifies assume].include?(clause_word) &&
                  clause_tokens.first&.type == :IDENTIFIER && clause_tokens.first.value == clause_word && directive_shape
                 remove[cursor + 1] = true
                 cursor += 1
@@ -218,6 +227,15 @@ module RubyVow
       when "exception" then text.match?(/\Aexception\s+[A-Z]\w*(?:::[A-Z]\w*)*\s*\z/)
       else false
       end
+    end
+
+    def effect_clause?(word, text)
+      clause = text.sub(/\s+#.*\z/, "")
+      return false unless clause.match?(/\A#{word}\s+/)
+      arguments = clause.sub(/\A#{word}\s+/, "")
+      return true if arguments == "none"
+      names = arguments.split(',', -1).map(&:strip)
+      names.none?(&:empty?) && !names.include?('none') && names.all? { |name| name.match?(Frontend::Source::EFFECT_NAME) }
     end
 
     def class_scope?(stack)

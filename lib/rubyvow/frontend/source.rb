@@ -26,6 +26,15 @@ module RubyVow
         line.match?(/\A[ \t]*#.*(?:coding|encoding|frozen_string_literal|warn_indent|shareable_constant_value)[ \t]*:/i)
       end
 
+      # Recognize only a directive-shaped leading clause, not Ruby operations
+      # such as `reads = value`, `reads(:key)`, or `object.reads`.
+      def self.effect_row_directive?(text)
+        match = text.to_s.sub(/\s+#.*\z/, '').strip.match(/\A(?:needs|reads|writes|fails)(?:\s+(.*))?\z/)
+        return false unless match
+        argument = match[1].to_s.lstrip
+        !argument.match?(/\A[=.(|&+*\/%^~<>-]/)
+      end
+
       def self.dialect_feature_error(source, dialect)
         level = DIALECT_LEVEL[dialect]
         return { code: 'RUBYVOW_DIALECT_UNSUPPORTED', message: "Unsupported RubyVow dialect #{dialect}", line: 1, column: 0 } unless level
@@ -489,15 +498,18 @@ module RubyVow
           j += 1
           while j < lines.length && lines[j].strip != 'end'
             text = lines[j].strip
-            if (c = text.match(/\A(requires|ensures)\s+(.+)\z/))
-              clauses << { kind: c[1], text: c[2], line: j + 1 }
-            elsif text == 'pure'
+            if text == 'pure'
               clauses << { kind: 'pure', text: '', line: j + 1 }
+            elsif (c = parse_effect_clause(text, j + 1, errors))
+              clauses << c
+            elsif (c = text.match(/\A(requires|ensures)\s+(.+)\z/))
+              clauses << { kind: c[1], text: c[2], line: j + 1 }
             elsif !text.empty? && !text.start_with?('#')
               errors << { code: 'UNSUPPORTED_CLAUSE', message: "Unsupported sidecar clause: #{text}", line: j + 1, column: 0 }
             end
             j += 1
           end
+          validate_pure_effect_rows(clauses, errors)
           known_types = contract_type_declarations
           params = parse_contract_parameters(params_text)
           parsed_return = parse_type_annotation(return_type.strip)
@@ -553,6 +565,8 @@ module RubyVow
             content = comments[cursor].sub(/^\s*#\s*@/, '').strip
             if content == 'pure'
               clauses << { kind: 'pure', text: '', line: cursor }
+            elsif (c = parse_effect_clause(content, cursor, errors))
+              clauses << c
             elsif (c = content.match(/\A(requires|ensures)\s+(.+)\z/))
               clauses << { kind: c[1], text: c[2], line: cursor }
             else
@@ -560,6 +574,7 @@ module RubyVow
             end
             cursor += 1
           end
+          validate_pure_effect_rows(clauses, errors)
           contracts << { line: line_no, end_line: cursor - 1, mode: first[1], params: first[2], return_type: first[3].strip, clauses: clauses }
         end
         defs, lexical_scopes = comment_contract_definitions(parsed.value)
@@ -832,7 +847,11 @@ module RubyVow
             # `end` close the method. Prism decides Ruby syntax here so keyword
             # precedence and strings/comments are not approximated by a regex.
             body_control_depth = Prism.parse(text).success? ? 0 : 1
-          elsif (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases|fails)\s+(.+)\z/))
+          elsif body.empty? && self.class.effect_row_directive?(text)
+            c = parse_effect_clause(text, i + 1, effect_errors = [])
+            return [nil, i, effect_errors.first] if effect_errors.any?
+            clauses << c if c
+          elsif (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases)\s+(.+)\z/))
             clauses << { kind: c[1], text: c[2], line: i + 1 }
           elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
             clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: i + 1 }
@@ -851,14 +870,16 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise]
+        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
-        return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' }
-        exception_only = clauses.any? { |c| c[:kind] == 'fails' } && clauses.any? { |c| c[:kind] == 'ensures_on' }
+        validate_pure_effect_rows(clauses, pure_errors = [])
+        return [nil, i, pure_errors.first] if pure_errors.any?
+        return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' && c[:text] != 'none' }
+        exception_only = clauses.any? { |c| c[:kind] == 'fails' && c[:text] != 'none' } && clauses.any? { |c| c[:kind] == 'ensures_on' }
         return [nil, i, err('MISSING_ENSURES', 'A verified method needs ensures or a complete exception-only contract', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' } || exception_only
         if exception_only
-          failures = clauses.select { |c| c[:kind] == 'fails' }.flat_map { |c| c[:text].split(',').map(&:strip) }
+          failures = clauses.select { |c| c[:kind] == 'fails' && c[:text] != 'none' }.flat_map { |c| c[:text].split(',').map(&:strip) }
           exception_posts = clauses.select { |c| c[:kind] == 'ensures_on' }.map { |c| c[:exception] }
           missing = failures - exception_posts
           extra = exception_posts - failures
@@ -894,6 +915,35 @@ module RubyVow
 
       def err(code, message, line_index, column)
         { code: code, message: message, line: line_index + 1, column: column }
+      end
+
+      EFFECT_NAME = /\A[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\z/
+
+      def validate_pure_effect_rows(clauses, errors)
+        return unless clauses.any? { |c| c[:kind] == 'pure' } &&
+                      clauses.any? { |c| %w[needs reads writes fails].include?(c[:kind]) && c[:text] != 'none' }
+        line = clauses.find { |c| c[:kind] == 'pure' }[:line]
+        errors << { code: 'CONTRADICTORY_PURE_EFFECT', message: 'pure cannot be combined with nonempty effect rows', line: line, column: 0 }
+      end
+
+      def parse_effect_clause(text, line, errors)
+        text = text.sub(/\s+#.*\z/, '').rstrip
+        return nil unless self.class.effect_row_directive?(text)
+        match = text.match(/\A(needs|reads|writes|fails)(?:\s+(.*))?\z/)
+        return nil unless match
+        kind, raw = match.captures
+        value = raw.to_s.strip
+        if value.empty?
+          errors << { code: 'INVALID_EFFECT_ROW', message: "#{kind} requires none or a comma-separated name list", line: line, column: 0 }
+          return nil
+        end
+        names = value.split(',', -1).map(&:strip)
+        valid = names.none?(&:empty?) && (names == ['none'] || (!names.include?('none') && names.all? { |name| name.match?(EFFECT_NAME) }))
+        unless valid
+          errors << { code: 'INVALID_EFFECT_ROW', message: "Malformed #{kind} effect row", line: line, column: 0 }
+          return nil
+        end
+        { kind: kind, text: names.join(','), line: line }
       end
     end
 

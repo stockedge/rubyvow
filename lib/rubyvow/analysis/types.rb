@@ -72,6 +72,9 @@ module RubyVow
           override_effects = effect_names(override_clauses, kind)
           errors << 'OVERRIDE_EFFECT_EXPANSION' unless (override_effects - base_effects).empty?
         end
+        # Non-pure rows need source evidence before the declared upper bounds
+        # can establish substitutability. Pure body checking is handled by the
+        # method verifier; keep that concern separate from override variance.
         unless base_pure
           unless effect_evidence_valid?(base_method, base_clauses) &&
               effect_evidence_valid?(override_method, override_clauses)

@@ -33,7 +33,8 @@ module RubyVow
           elsif node.is_a?(Prism::DefNode)
             definitions << { line: node.location.start_line, name: node.name.to_s,
                              singleton: node.receiver.is_a?(Prism::SelfNode), owner: current_class,
-                             parameters: node.parameters }
+                             parameters: node.parameters,
+                             body_node: node.body }
           elsif node.respond_to?(:compact_child_nodes)
             node.compact_child_nodes.each { |child| walk.call(child, nesting, current_class) }
           end
@@ -65,7 +66,10 @@ module RubyVow
               !!candidate[:singleton] == definition[:singleton]
           end
           definition[:typed] = method&.dup
-          attach_closed_effect_evidence(definition[:typed], definition[:parameters]) if definition[:typed]
+          if definition[:typed]
+            body_source = definition[:body_node]&.location&.slice
+            attach_closed_effect_evidence(definition[:typed], definition[:parameters], body_source)
+          end
         end
         by_owner_name = definitions.group_by do |definition|
           [definition[:owner], definition[:name], definition[:singleton]]
@@ -136,6 +140,15 @@ module RubyVow
       def sanitize_verified_headers(source, parsed_methods)
         lines = source.lines
         Array(parsed_methods).each do |method|
+          # Inline contract clauses occupy recognized source lines that Prism
+          # otherwise sees as ordinary Ruby calls. Blank these lines only for
+          # inline declarations; sidecar clauses are not implementation text.
+          unless method[:sidecar]
+            Array(method[:clauses]).each do |clause|
+              index = clause[:line].to_i - 1
+              lines[index] = "\n" if index >= 0 && index < lines.length
+            end
+          end
           start = method[:header_line].to_i - 1
           next unless method[:header_end_line].to_i.positive?
           finish = method[:header_end_line].to_i - 1
@@ -161,12 +174,13 @@ module RubyVow
       # This deliberately recognizes only local identity and inert literals.
       # Every call, dispatch, state read, write, or compound expression remains
       # unknown until a broader sound source-effect proof is available.
-      def attach_closed_effect_evidence(method, source_parameters)
+      def attach_closed_effect_evidence(method, source_parameters, full_source_body)
         return unless method
         return if method[:unsupported_body]
+        return unless full_source_body.is_a?(String)
         names = method_parameter_names(method)
         return unless safe_parameter_signature?(source_parameters, names)
-        parsed_body = Prism.parse(method[:body].to_s, scopes: [names.map(&:to_sym)])
+        parsed_body = Prism.parse(full_source_body, scopes: [names.map(&:to_sym)])
         return unless parsed_body.success? && parsed_body.value.statements.body.one?
         body_node = parsed_body.value.statements.body.first
         return unless inert_expression?(body_node, method)
