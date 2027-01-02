@@ -648,8 +648,8 @@ module RubyVow
           'source_path' => File.realpath(source_path), 'source_sha256' => Digest::SHA256.hexdigest(source),
           'definition_line' => method_node.location.start_line,
           'yield_counts' => yield_counts,
-          'effect_summary' => { 'status' => 'TESTED', 'basis' => 'callee body is exactly one yield with no other operations',
-            'observed_calls' => [], 'writes' => [], 'raises' => [] } }
+          'callable_body_summary' => { 'source_derived' => true, 'shape' => 'single yield',
+            'scope' => 'caller block exceptions and nonlocal exits are not summarized as callee effects' } }
       rescue StandardError
         nil
       end

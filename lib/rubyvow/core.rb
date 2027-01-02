@@ -360,6 +360,9 @@ module RubyVow
             row
           end
         end
+        # Only source-matched rows from this in-process checker run can back a
+        # guarantee summary. Callers cannot supply these IDs through a report
+        # field; translation additionally needs a generated per-target K cert.
         validated_evidence_ids = target_obligations.filter_map do |row|
           next unless row[:source_digest] == digest && row[:spec_digest].is_a?(String) &&
             row[:spec_digest].match?(/\A[0-9a-f]{64}\z/) && row[:evidence].is_a?(Hash) && !row[:evidence].empty?
