@@ -83,6 +83,95 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     end
   end
 
+  def test_unresolved_dynamic_method_definition_cannot_disappear_from_cli_replay_inventory
+    source = <<~RBV
+      # rubyvow: 1
+      class T50DynamicApi
+        define_method(:hidden) { raise ArgumentError, "untracked exit" }
+
+        verified def self.run(value: Integer) -> Integer
+          requires value >= 0
+          ensures result == value
+          value
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-dynamic") do |directory|
+      path = File.join(directory, "dynamic.rbv")
+      File.write(path, source)
+
+      error = assert_raises(RuntimeError) do
+        RubyVow::EvidenceChecker.expected_coverage_inventory(source)
+      end
+      assert_match(/SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED/, error.message)
+      coverage = RubyVow::EvidenceChecker.verify_source_coverage_inventory(source, [], nil)
+      assert coverage.fetch(:errors).first.match?(/SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED@\d+/)
+      assert_raises(RuntimeError) { RubyVow::EvidenceChecker.expected_exit_inventory(source) }
+      assert_raises(RuntimeError) { RubyVow::EvidenceChecker.expected_call_precondition_inventory(source) }
+      assert_raises(RuntimeError) { RubyVow::EvidenceChecker.expected_from_source(path) }
+
+      [
+        source.sub('define_method(:hidden)', 'send(:define_method, :hidden)'),
+        source.sub('define_method(:hidden)', 'public_send("define_method", :hidden)'),
+        source.sub('define_method(:hidden)', 'public_send("define\\x5fmethod", :hidden)'),
+        source.sub('define_method(:hidden)', 'send(%s{define_method}, :hidden)'),
+        source.sub('define_method(:hidden)', 'send("#{method_name}", :hidden)'),
+        source.sub('define_method(:hidden)', 'send(method_name, :hidden)'),
+        source.sub('define_method(:hidden)', 'send(:send, :define_method, :hidden)'),
+        source.sub('define_method(:hidden)', 'method(:send).call(:define_method, :hidden) { 1 }'),
+        source.sub('define_method(:hidden)', 'm = method(:define_method); m.call(:hidden) { 1 }'),
+        source.sub('define_method(:hidden)', 'method(:define_method)[:hidden] { 1 }'),
+        source.sub('define_method(:hidden)', 'instance_method(:define_method)'),
+        source.sub('define_method(:hidden)', 'public_instance_method(:define_method)'),
+        source.sub('define_method(:hidden)', 'attr :hidden'),
+        source.sub('define_method(:hidden)', 'alias_method(:hidden, :run)'),
+        source.sub('define_method(:hidden)', 'remove_method(:run)'),
+        source.sub('define_method(:hidden)', 'undef_method(:run)'),
+        source.sub('define_method(:hidden)', 'alias hidden run')
+      ].each do |dynamic_source|
+        dynamic_error = assert_raises(RuntimeError) do
+          RubyVow::EvidenceChecker.expected_coverage_inventory(dynamic_source)
+        end
+        assert_match(/SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED/, dynamic_error.message)
+      end
+
+      ordinary_source = <<~RBV
+        # rubyvow: 1
+        class T50OrdinaryCall
+          verified def self.run(value: Integer) -> Integer
+            requires value >= 0
+            ensures result == value
+            message = "define_method(:hidden)"
+            value.to_s
+            value.send(:to_s)
+            value
+          end
+        end
+      RBV
+      ordinary_rows = RubyVow::EvidenceChecker.expected_coverage_inventory(ordinary_source).fetch('rows')
+      assert ordinary_rows.any? do |row|
+        row['kind'] == 'method' && row['target'] == 'T50OrdinaryCall.run'
+      end
+      assert ordinary_rows.any? { |row| row['kind'] == 'callee' && row['callee'] == 'value.to_s' }
+      assert ordinary_rows.any? { |row| row['kind'] == 'callee' && row['callee'] == 'value.send' }
+
+      replay = RubyVow::EvidenceChecker.verify_isolated(path, {})
+      refute replay.fetch(:valid)
+      assert replay.fetch(:errors).any? { |item| item.include?("SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED") }
+
+      code = nil
+      output, = capture_io do
+        code = RubyVow::CLI.run(["verify", path, "--backend", "lean", "--format", "json"])
+      end
+      assert_equal 3, code, output
+      payload = JSON.parse(output)
+      refute_equal "PROVED", payload.fetch("status")
+      assert_equal "REJECTED", payload.fetch("replay_result")
+      assert payload.fetch("errors").flat_map { |item| Array(item["details"]) }
+        .any? { |detail| detail.include?("SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED") }
+    end
+  end
+
   def test_module_namespaces_and_exit_kinds_come_from_source_tree
     source = <<~RBV
       # rubyvow: 1

@@ -504,6 +504,7 @@ module RubyVow
       coverage_view = generic_prism_view(source, require_generic: false)
       parsed = coverage_view ? coverage_view.fetch(:parsed) : Prism.parse(source)
       raise 'SOURCE_COVERAGE_PARSE_FAILED' unless parsed.value
+      reject_unresolved_dynamic_definitions!(source, parsed)
       lines = source.to_s.lines
       marker_line = 0
       marker_line += 1 if lines[marker_line]&.start_with?('#!')
@@ -648,6 +649,50 @@ module RubyVow
       { 'rows' => rows, 'digest' => Digest::SHA256.hexdigest(JSON.generate(canonical_rows)) }
     end
 
+    def reject_unresolved_dynamic_definitions!(source, parsed)
+      dynamic_names = %w[define_method define_singleton_method class_eval module_eval class_exec module_exec
+        instance_eval instance_exec eval alias_method remove_method undef_method attr_reader attr_writer
+        attr_accessor attr module_function private_class_method public_class_method method public_method
+        instance_method public_instance_method]
+      dispatch_names = %w[send public_send __send__]
+      dynamic_definition = nil
+      visit = lambda do |node|
+        next unless node.respond_to?(:type)
+        if node.is_a?(Prism::CallNode)
+          name = node.name.to_s
+          dynamic = dynamic_names.include?(name)
+          if dispatch_names.include?(name)
+            first = node.arguments&.arguments&.first
+            dispatched_name = static_method_name(first)
+            dynamic = dispatched_name.nil? || dynamic_names.include?(dispatched_name) || dispatch_names.include?(dispatched_name)
+          elsif node.name == :call && node.receiver.is_a?(Prism::CallNode) &&
+                %i[method public_method].include?(node.receiver.name)
+            first = node.receiver.arguments&.arguments&.first
+            dispatched_name = static_method_name(first)
+            dynamic = dispatched_name.nil? || dynamic_names.include?(dispatched_name)
+          end
+          if dynamic
+            dynamic_definition = node
+            next
+          end
+        elsif node.is_a?(Prism::AliasMethodNode) || node.is_a?(Prism::UndefNode)
+          dynamic_definition = node
+          next
+        end
+        node.compact_child_nodes.each { |child| visit.call(child) } if node.respond_to?(:compact_child_nodes)
+      end
+      visit.call(parsed.value)
+      if dynamic_definition
+        raise "SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED@#{dynamic_definition.location.start_offset}"
+      end
+      true
+    end
+
+    def static_method_name(node)
+      return node.unescaped.to_s if node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)
+      nil
+    end
+
     def verify_source_coverage_inventory(source, actual_rows, actual_digest)
       expected = expected_coverage_inventory(source)
       errors = []
@@ -687,7 +732,12 @@ module RubyVow
       { valid: errors.empty?, errors: errors, missing_keys: missing, extra_keys: extra,
         missing_exit_keys: missing_exits.map { |item| item.fetch('key') }, expected: expected }
     rescue StandardError => error
-      { valid: false, errors: ["SOURCE_COVERAGE_REPLAY_FAILED:#{error.class}"], missing_keys: [], extra_keys: [] }
+      reason = if error.message.start_with?('SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED@')
+                 error.message
+               else
+                 "SOURCE_COVERAGE_REPLAY_FAILED:#{error.class}"
+               end
+      { valid: false, errors: [reason], missing_keys: [], extra_keys: [] }
     end
 
     # A small independent exit inventory for fault injection. It operates on
@@ -700,6 +750,7 @@ module RubyVow
       raise "SOURCE_ENCODING" unless source.valid_encoding?
       independent_view = generic_prism_view(source, require_generic: false)
       parsed = independent_view ? independent_view.fetch(:parsed) : Prism.parse(source)
+      reject_unresolved_dynamic_definitions!(source, parsed)
       exits = []
       walk = lambda do |node, target|
         return unless node.respond_to?(:type)
@@ -786,6 +837,7 @@ module RubyVow
       end
       rows.sort_by { |item| item.fetch("id") }
     rescue StandardError => error
+      raise error.message if error.message.start_with?('SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED@')
       raise "CALL_PRECONDITION_SOURCE_REPLAY_FAILED:#{error.class}"
     end
 

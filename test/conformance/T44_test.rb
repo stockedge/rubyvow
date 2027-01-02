@@ -15,36 +15,34 @@ class T44TaskScopeReplayTest < Minitest::Test
     sibling_token_queue = Queue.new
     continue_sibling = Queue.new
     events = []
-    Runtime.scope(limit: 2) do |scope|
-      sibling = scope.fork do |token|
-        sibling_token_queue << token
-        continue_sibling.pop
-        token.check!
-      end
-      token = sibling_token_queue.pop
-      failed = scope.fork { |_child_token| raise "child failure" }
-      assert_raises(RuntimeError) { scope.await(failed) }
-      assert token.cancelled?
-      continue_sibling << :continue
-      assert_raises(Runtime::TaskScopeError) { scope.await(sibling) }
-      assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
-    end
+    task_scope = Runtime::TaskScope.new(limit: 2)
 
-    release_events = []
-    gate = Queue.new
     provider = Runtime::ResourceScope.new([
-      { name: "App::Store", needs: [], acquire: ->(_) { release_events << :acquire; :store },
-        release: ->(_) { release_events << :release } }
+      { name: "App::Store", needs: [], acquire: ->(_) { events << :acquire; :store },
+        release: ->(_) { events << :release } }
     ])
-    result = provider.run do
-      Runtime.scope(limit: 1) do |scope|
-        scope.fork { |_token| gate.pop; release_events << :child_finished }
-        gate << :go
-        :parent_done
+    error = assert_raises(RuntimeError) do
+      provider.run do
+        task_scope.run do |scope|
+          sibling = scope.fork do |token|
+            sibling_token_queue << token
+            continue_sibling.pop
+            events << :child_finished
+            token.check!
+          end
+          token = sibling_token_queue.pop
+          scope.fork { |_child_token| raise "child failure" }
+          Timeout.timeout(2) { Thread.pass until token.cancelled? }
+          assert token.cancelled?
+          continue_sibling << :continue
+          assert_raises(Runtime::TaskScopeError) { scope.await(sibling) }
+        end
       end
     end
-    assert_equal :parent_done, result
-    assert_equal [:acquire, :child_finished, :release], release_events
+    assert_equal "child failure", error.message
+    assert task_scope.all_tasks_joined?
+    assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], task_scope.errors.map { |item| item.fetch("class") }
+    assert_equal [:acquire, :child_finished, :release], events
   end
 
   def test_double_await_foreign_handle_and_limit_are_rejected
@@ -104,6 +102,39 @@ class T44TaskScopeReplayTest < Minitest::Test
       assert_raises(RuntimeError) { scope.await(failed) }
       later = scope.fork { |token| token.check!; :ok }
       assert_equal :ok, scope.await(later)
+    end
+  end
+
+  def test_failure_already_being_awaited_does_not_cancel_a_live_sibling
+    sibling_ready = Queue.new
+    sibling_gate = Queue.new
+    failing_gate = Queue.new
+    Runtime::TaskScope.new(limit: 2).run do |scope|
+      sibling = scope.fork do |token|
+        sibling_ready << token
+        sibling_gate.pop
+        token.check!
+        :sibling_completed
+      end
+      sibling_token = sibling_ready.pop
+      failed = scope.fork do |_token|
+        failing_gate.pop
+        raise "explicitly awaited child failure"
+      end
+      waiter = Thread.new do
+        begin
+          scope.await(failed)
+        rescue RuntimeError => error
+          error
+        end
+      end
+      Timeout.timeout(2) { Thread.pass until failed.awaited? }
+      failing_gate << :fail
+      delivered = waiter.value
+      assert_equal "explicitly awaited child failure", delivered.message
+      refute sibling_token.cancelled?
+      sibling_gate << :continue
+      assert_equal :sibling_completed, scope.await(sibling)
     end
   end
 

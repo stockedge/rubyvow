@@ -252,7 +252,11 @@ module RubyVow
         end
         task = Task.new(index, token,
                         on_failure: lambda do |failed_index, error|
-                          cancel_after_child_failure(failed_index, error) unless error.is_a?(TaskCancelled)
+                          # An in-flight await has already taken responsibility
+                          # for receiving this failure; do not cancel siblings.
+                          unless error.is_a?(TaskCancelled) || task.awaited?
+                            cancel_after_child_failure(failed_index, error)
+                          end
                         end,
                         on_finish: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } },
                         on_join: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } }, &block)
