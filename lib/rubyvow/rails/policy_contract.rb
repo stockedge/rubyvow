@@ -158,11 +158,18 @@ module RubyVow
       end
 
       def formula_type(formula, snapshot_fields)
-        return "Bool" if formula.is_a?(Array) && %i[eq ne].include?(formula.first)
-        return "Bool" if formula.is_a?(Array) && %i[and or].include?(formula.first) &&
-          formula.drop(1).all? { |child| formula_type(child, snapshot_fields) == "Bool" }
+        return "Bool" if formula.is_a?(Array) && formula.first == :bool
         if formula.is_a?(Array) && formula.first == :field && formula[1].is_a?(Array) && formula[1].first == :var
           return snapshot_fields.dig(formula[1][1], formula[2])
+        end
+        if formula.is_a?(Array) && %i[eq ne].include?(formula.first)
+          left_type = formula_type(formula[1], snapshot_fields)
+          right_type = formula_type(formula[2], snapshot_fields)
+          return "Bool" if left_type && left_type == right_type
+        end
+        if formula.is_a?(Array) && %i[and or].include?(formula.first) &&
+            formula.drop(1).all? { |child| formula_type(child, snapshot_fields) == "Bool" }
+          return "Bool"
         end
         nil
       end

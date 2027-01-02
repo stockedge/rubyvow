@@ -617,6 +617,16 @@ class T12Test < Minitest::Test
     assert_equal "REJECTED", mutant["status"], mutant.inspect
     assert_equal "POLICY_SOURCE_CONTRACT_MISMATCH", mutant["reason_code"]
 
+    invalid_snapshot_types = Marshal.load(Marshal.dump(snapshot_fields))
+    invalid_snapshot_types.fetch("actor")["admin"] = "Integer"
+    snapshot_type_mismatch = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: implementation, contract_path: contract,
+      target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+      field_mapping: mapping, snapshot_fields: invalid_snapshot_types
+    )
+    assert_equal "UNKNOWN", snapshot_type_mismatch["status"], snapshot_type_mismatch.inspect
+    assert_equal "POLICY_FIELD_TYPES_MISMATCH", snapshot_type_mismatch["reason_code"]
+
     Dir.mktmpdir("rubyvow-t12-contract-mutant") do |directory|
       changed_contract = File.join(directory, "document_policy.rbv")
       contract_bytes = File.binread(contract)
