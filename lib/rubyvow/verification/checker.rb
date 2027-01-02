@@ -142,8 +142,20 @@ module RubyVow
           [checked, candidate]
         end
         all_smt_valid = checked_posts.all? { |checked, candidate| checked[:status] == :unsat && candidate.nil? }
-        lean_src = all_smt_valid && @backend != :smt ? lean_source(params, pre, posts, witness) : nil
-        lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: (@backend == :smt ? 'Lean was not requested' : 'Lean skipped: SMT did not establish all obligations') }
+        explicit_proof = @method[:clauses].find { |clause| clause[:kind] == 'proof' }
+        explicit_proof_error = nil
+        if explicit_proof && @backend != :smt
+          if posts.length != 1
+            lean_src = nil
+            explicit_proof_error = 'EXPLICIT_PROOF_MULTIPLE_POSTS_UNSUPPORTED'
+          else
+            lean_src, explicit_proof_error = explicit_proof_source(params, pre, posts.first, explicit_proof)
+          end
+          lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: explicit_proof_error, failure_kind: 'rejected' }
+        else
+          lean_src = all_smt_valid && @backend != :smt ? lean_source(params, pre, posts, witness) : nil
+          lean = lean_src ? Lean.new.check(lean_src) : { valid: false, output: (@backend == :smt ? 'Lean was not requested' : 'Lean skipped: SMT did not establish all obligations') }
+        end
         obligations = posts.each_with_index.map do |post, ix|
           checked, candidate = checked_posts[ix]
           status = if candidate && checked[:status] == :unsat
@@ -154,6 +166,8 @@ module RubyVow
                      'UNKNOWN'
                    elsif checked[:status] == :unsat && @backend == :smt
                      'SMT_VALID'
+                   elsif explicit_proof && @backend != :smt && checked[:status] != :sat && lean[:valid]
+                     'PROVED'
                    elsif checked[:status] == :unsat && lean[:valid]
                      @backend == :lean ? 'PROVED' : 'SMT_VALID'
                    else
@@ -173,7 +187,7 @@ module RubyVow
             }.merge(valid_state_post_origin?(state_origins[ix], declared_posts[ix]) ?
               { state_postcondition_origin: state_origins[ix] } : {}),
             counterexample: candidate, reason_codes: status == 'UNKNOWN' ?
-              [candidate ? 'SOLVER_REPLAY_CONFLICT' : post_vacuous[ix] ? 'SPECIFICATION_VACUOUS' : unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
+              [candidate ? 'SOLVER_REPLAY_CONFLICT' : post_vacuous[ix] ? 'SPECIFICATION_VACUOUS' : explicit_proof_error || unresolved_reason(lean_src, lean, 'SOLVER_OR_PROOF_UNKNOWN')] : []
           }
         end
         no_raise = @method[:clauses].any? { |c| c[:kind] == 'no_raise' } ? check_no_raise : nil
@@ -556,6 +570,28 @@ module RubyVow
           nil
         end
         recurse.call(0, {})
+      end
+
+      def explicit_proof_source(params, pre, post, clause)
+        theorem = clause[:theorem].to_s
+        return [nil, 'EXPLICIT_PROOF_DECLARATION_INVALID'] unless
+          theorem.match?(/\A[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)+\z/)
+        proof_path = @path.to_s.sub(/\.(?:rbv|rbvs|rb)\z/, '.lean')
+        return [nil, 'EXPLICIT_PROOF_SOURCE_MISSING'] unless File.file?(proof_path)
+        proof_bytes = File.binread(proof_path)
+        proof_text = proof_bytes.dup.force_encoding(Encoding::UTF_8)
+        return [nil, 'EXPLICIT_PROOF_SOURCE_ENCODING_INVALID'] unless proof_text.valid_encoding?
+        types = @method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
+        binders = params.map { |name| "(#{name} : #{types[name] == 'Bool' ? 'Bool' : 'Int'})" }
+        pre_term = lean_integer_term(pre.lean, annotate_literals: true)
+        post_term = lean_integer_term(post.lean, annotate_literals: true)
+        binders << "(hpre : #{pre_term})"
+        prefix = proof_text.end_with?("\n") ? proof_text : "#{proof_text}\n"
+        application = (params + ['hpre']).join(' ')
+        source = "#{prefix}\ntheorem rubyvow_explicit_binding #{binders.join(' ')} : #{post_term} := @_root_.#{theorem} #{application}\n"
+        [source, nil]
+      rescue SystemCallError
+        [nil, 'EXPLICIT_PROOF_SOURCE_UNAVAILABLE']
       end
 
       def lean_source(params, pre, posts, witness)

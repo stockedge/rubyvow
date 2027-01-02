@@ -107,6 +107,7 @@ module RubyVow
       contracts = []
       bodies = {}
       proof_models = {}
+      specfuns = independent_specfun_functions(source)
       visit = lambda do |node, namespace|
         return unless node.respond_to?(:type)
         if node.type == :class_node
@@ -139,9 +140,9 @@ module RubyVow
                 "node" => Prism.parse(parameter.name.to_s).value.statements.body.first }
             end
             requires_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :requires }
-              .map { |stmt| Array(stmt.arguments&.arguments).first }
+              .map { |stmt| independent_specfun_node(slice(source, Array(stmt.arguments&.arguments).first&.location), specfuns) }
             ensures_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures }
-              .map { |stmt| Array(stmt.arguments&.arguments).first }
+              .map { |stmt| independent_specfun_node(slice(source, Array(stmt.arguments&.arguments).first&.location), specfuns) }
             exception_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures_on }
               .filter_map do |stmt|
                 args = Array(stmt.arguments&.arguments)
@@ -175,7 +176,8 @@ module RubyVow
             generic_signature = signature.match?(/\bdef\s+(?:self\.)?[A-Za-z_]\w*\s*\[/)
             return if generic_signature
             claims.each_with_index do |claim, i|
-              found << { "target" => target, "id" => "#{target}:ensures:#{i + 1}", "claim" => claim,
+              expanded_claim = independent_expand_specfun_text(claim, specfuns)
+              found << { "target" => target, "id" => "#{target}:ensures:#{i + 1}", "claim" => expanded_claim,
                          "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
             end
             preconditions.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "requires", "ordinal" => i + 1, "claim" => claim } }
@@ -217,7 +219,13 @@ module RubyVow
     def generic_prism_view(source, require_generic: true)
       lines = source.lines
       metadata = {}
+      proof_metadata = {}
       lines.each_with_index do |line, index|
+        if (proof = line.match(/\A[ \t]*proof[ \t]+lean[ \t]+([A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)+)[ \t]*(?:\r?\n)?\z/))
+          proof_metadata[index + 1] = proof[1]
+          lines[index] = line.gsub(/[^\r\n]/, " ")
+          next
+        end
         match = line.match(/\A([ \t]*)(?:verified|total)\s+def\s+(self\.)?([A-Za-z_]\w*[!?=]?)(\[[^\]]*\])?\s*(?:\((.*?)\))?\s*(?:->\s*([^ \t\r\n]+))?([ \t]*)(\r?\n)?\z/)
         next unless match
         indentation, receiver, name, type_parameters, parameter_text, return_type = match.captures
@@ -236,7 +244,89 @@ module RubyVow
       sanitized = lines.join
       parsed = Prism.parse(sanitized)
       return nil unless parsed.success?
-      { source: sanitized, parsed: parsed, metadata: metadata }
+      { source: sanitized, parsed: parsed, metadata: metadata, proof_metadata: proof_metadata }
+    end
+
+    def independent_specfun_functions(source)
+      functions = {}
+      lines = source.lines
+      lines.each_with_index do |line, index|
+        match = line.strip.match(/\Aspecfun\s+([a-z_]\w*[!?]?)\((.*?)\)\s*->\s*(Integer|Bool)\z/)
+        next unless match
+        name, parameter_text, result_type = match.captures
+        raise "SPECFUN_DUPLICATE" if functions.key?(name)
+        parameters = parameter_text.split(",").map do |item|
+          parameter = item.strip.match(/\A([a-z_]\w*)\s*:\s*(Integer|Bool)\z/)
+          raise "SPECFUN_PARAMETER_INVALID" unless parameter
+          { "name" => parameter[1], "type" => parameter[2] }
+        end
+        body = lines[index + 1].to_s.strip
+        raise "SPECFUN_BODY_INVALID" if body.empty? || lines[index + 2].to_s.strip != "end"
+        functions[name] = { "parameters" => parameters, "return_type" => result_type, "body" => body }
+      end
+      functions
+    end
+
+    def independent_specfun_node(text, functions, stack = [])
+      expanded = independent_expand_specfun_text(text, functions, stack)
+      parsed = Prism.parse(expanded)
+      return nil unless parsed.success? && parsed.value.statements.body.length == 1
+      parsed.value.statements.body.first
+    end
+
+    def independent_expand_specfun_text(text, functions, stack = [])
+      output = +""
+      index = 0
+      while index < text.length
+        match = text[index..].match(/\A([a-z_]\w*[!?]?)\s*\(/)
+        function = match && functions[match[1]]
+        unless function
+          output << text[index]
+          index += 1
+          next
+        end
+        name = match[1]
+        raise "SPECFUN_RECURSION" if stack.include?(name)
+        opening = index + match[0].rindex("(")
+        closing = independent_matching_paren(text, opening)
+        arguments = independent_split_arguments(text[(opening + 1)...closing])
+        parameters = function.fetch("parameters")
+        raise "SPECFUN_ARITY" unless arguments.length == parameters.length
+        body = function.fetch("body").dup
+        parameters.zip(arguments).each do |parameter, argument|
+          body.gsub!(/\b#{Regexp.escape(parameter.fetch('name'))}\b/, "(#{argument})")
+        end
+        output << "(#{independent_expand_specfun_text(body, functions, stack + [name])})"
+        index = closing + 1
+      end
+      output
+    end
+
+    def independent_matching_paren(text, opening)
+      depth = 0
+      (opening...text.length).each do |index|
+        depth += 1 if text[index] == "("
+        depth -= 1 if text[index] == ")"
+        return index if depth.zero?
+      end
+      raise "SPECFUN_UNCLOSED_CALL"
+    end
+
+    def independent_split_arguments(text)
+      return [] if text.strip.empty?
+      depth = 0
+      start = 0
+      arguments = []
+      text.each_char.with_index do |character, index|
+        depth += 1 if character == "("
+        depth -= 1 if character == ")"
+        if character == "," && depth.zero?
+          arguments << text[start...index].strip
+          start = index + 1
+        end
+      end
+      arguments << text[start..].strip
+      arguments
     end
 
     # Generic type syntax is erased from signatures while keeping every line's
@@ -248,6 +338,7 @@ module RubyVow
       proof_models = {}
       targets = []
       generic_parameters = {}
+      specfuns = independent_specfun_functions(source)
       visit = nil
       visit = lambda do |node, namespace|
         return unless node.respond_to?(:type)
@@ -282,13 +373,14 @@ module RubyVow
               expression = Array(statement.arguments&.arguments).first
               if statement.name == :requires && expression
                 claim = slice(source, expression.location)
-                requires << expression
+                requires << independent_specfun_node(claim, specfuns)
                 contracts << { "target" => target, "kind" => "requires", "ordinal" => requires.length, "claim" => claim }
               elsif statement.name == :ensures && expression
                 claim = slice(source, expression.location)
-                ensures << expression
+                expanded_claim = independent_expand_specfun_text(claim, specfuns)
+                ensures << independent_specfun_node(claim, specfuns)
                 unless meta["generic"]
-                  found << { "target" => target, "id" => "#{target}:ensures:#{ensures.length}", "claim" => claim,
+                  found << { "target" => target, "id" => "#{target}:ensures:#{ensures.length}", "claim" => expanded_claim,
                     "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
                 end
                 contracts << { "target" => target, "kind" => "ensures", "ordinal" => ensures.length, "claim" => claim }
@@ -296,7 +388,7 @@ module RubyVow
                 args = Array(statement.arguments&.arguments)
                 if args.length == 2
                   exception = slice(source, args.first.location)
-                  exception_ensures << [exception, args.last]
+                  exception_ensures << [exception, independent_specfun_node(slice(source, args.last.location), specfuns)]
                   ordinal = exception_ensures.count { |name, _node| name == exception }
                   claim = slice(source, args.last.location)
                   found << { "target" => target, "id" => "#{target}:ensures_on:#{exception}:#{ordinal}",
@@ -327,6 +419,10 @@ module RubyVow
               "exception_ensures" => exception_ensures, "fails" => fails,
               "body" => body, "body_statement_count" => executable_statements.length,
               "pure" => clauses.any? { |clause| clause.name == :pure }, "return_type" => meta["return_type"] }
+            declared_proofs = view.fetch(:proof_metadata, {}).select do |line, _name|
+              line > header_line && line <= node.location.end_line
+            end.values
+            proof_models[target]["explicit_proof"] = declared_proofs.first if declared_proofs.length == 1
             no_raise_clauses.each do
               no_raise = no_raise_source_analysis(statements, parameters)
               no_raise_body = bodies[target].to_s
@@ -662,6 +758,8 @@ module RubyVow
         expected_coverage_inventory(source).fetch("rows").each do |site|
           next unless site.fetch("kind") == "callee" && site.fetch("target") == caller.fetch("target")
           offset = site.dig("position", "offset")
+          directive_line = source.byteslice(0, offset).to_s.count("\n")
+          next if source.lines[directive_line].to_s.match?(/\A[ \t]*proof[ \t]+lean[ \t]+[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']+)+[ \t]*\r?\n?\z/)
           next if contract_spans.any? do |span|
             span.fetch("target") == caller.fetch("target") && offset >= span.dig("position", "offset") &&
               offset < span.dig("position", "offset") + span.fetch("content").bytesize
@@ -834,8 +932,9 @@ module RubyVow
       { status: :unknown, detail: "unsupported call contract: #{error.class}" }
     end
 
-    def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil, precondition_association: :left)
+    def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil, precondition_association: :left, proof_path: nil)
       return nil unless proof_source.is_a?(String) && model.is_a?(Hash) && ordinal.positive?
+      return independent_explicit_proof_check_source(proof_source, model, ordinal, source, proof_path) if model["explicit_proof"]
       parameters = model.fetch("parameters")
       names = parameters.map { |item| item.fetch("name") }
       bool_names = parameters.select { |item| item.fetch("type") == "Bool" }.map { |item| item.fetch("name") }
@@ -869,6 +968,43 @@ module RubyVow
       { "source" => checked_source, "expected_type" => expected_type, "theorem" => theorem_name,
         "witness_valid" => independent_witness_valid?(model, source, witness) }
     rescue KeyError, ArgumentError, TypeError
+      nil
+    end
+
+    def independent_explicit_proof_check_source(proof_source, model, ordinal, source, proof_path)
+      return nil unless proof_path
+      theorem = model.fetch("explicit_proof")
+      return nil unless theorem.match?(/\A[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)+\z/)
+      sidecar_path = proof_path.to_s.sub(/\.(?:rbv|rbvs|rb)\z/, ".lean")
+      return nil unless File.file?(sidecar_path)
+      sidecar = File.binread(sidecar_path).force_encoding(Encoding::UTF_8)
+      return nil unless sidecar.valid_encoding?
+      prefix = sidecar.end_with?("\n") ? sidecar : "#{sidecar}\n"
+      return nil unless proof_source.start_with?(prefix)
+      suffix = proof_source.delete_prefix(prefix).sub(/\A(?:\r?\n)+/, "")
+      return nil unless suffix.lines.length == 1 && suffix.match?(/\Atheorem rubyvow_explicit_binding\b.*:=\s*@_root_\.#{Regexp.escape(theorem)}\b.*\r?\n?\z/)
+
+      parameters = model.fetch("parameters")
+      names = parameters.map { |item| item.fetch("name") }
+      bool_names = parameters.select { |item| item.fetch("type") == "Bool" }.map { |item| item.fetch("name") }
+      body = independent_lean_term(model.fetch("body"), source, names, bool_names: bool_names)
+      preconditions = model.fetch("requires").map { |node| independent_lean_term(node, source, names, bool_names: bool_names) }
+      posts = model.fetch("ensures").map do |node|
+        independent_lean_term(node, source, names, result_term: body, bool_names: bool_names)
+      end
+      return nil unless body && preconditions.none?(&:nil?) && posts.none?(&:nil?) && ordinal <= posts.length
+      pre = preconditions.empty? ? "_root_.True" : preconditions.map { |term| "(#{term})" }.join(" ∧ ")
+      binders = parameters.map do |item|
+        lean_type = { "Integer" => "_root_.Int", "Bool" => "_root_.Bool" }.fetch(item.fetch("type"))
+        "(#{item.fetch('name')} : #{lean_type})"
+      end
+      binders << "(hpre : #{pre})"
+      expected_type = "(#{binders.join(' → ')} → #{posts.fetch(ordinal - 1)})"
+      check_name = "rubyvow_explicit_expected_type_check_#{ordinal}"
+      checked_source = proof_source + "theorem #{check_name} : #{expected_type} := @_root_.rubyvow_explicit_binding\n"
+      { "source" => checked_source, "expected_type" => expected_type, "theorem" => theorem,
+        "witness_valid" => true }
+    rescue KeyError, ArgumentError, TypeError, SystemCallError
       nil
     end
 
@@ -1342,7 +1478,8 @@ module RubyVow
             ordinal, proof_model = proof_model_for_obligation(expected.fetch(:proof_models)[want["target"]], want.fetch("id"))
             independent_sources = %i[left right].map do |association|
               independent_proof_check_source(evidence["lean_source"], proof_model, ordinal,
-                expected.fetch(:source), witness: evidence["witness"], precondition_association: association)
+                expected.fetch(:source), witness: evidence["witness"], precondition_association: association,
+                proof_path: path)
             end.compact.uniq { |candidate| candidate.fetch("expected_type") }
             if independent_sources.empty?
               errors << "PROOF_EXPECTED_TYPE_UNSUPPORTED:#{want['id']}"
@@ -1708,7 +1845,7 @@ module RubyVow
           /\b#{Regexp.escape(want.fetch('variable'))}\b/, want.fetch("concrete"))
         candidates = %i[left right].map do |association|
           independent_proof_check_source(proof_source, specialized_model, want.fetch("ordinal"), source,
-            witness: evidence["witness"], precondition_association: association)
+            witness: evidence["witness"], precondition_association: association, proof_path: path)
         end.compact.uniq { |candidate| candidate.fetch("expected_type") }
         return generic_specialized_failure("GENERIC_METHOD_EXPECTED_TYPE_UNSUPPORTED:#{want['id']}") if candidates.empty?
         selected = candidates.find { |candidate| candidate.fetch("witness_valid") }

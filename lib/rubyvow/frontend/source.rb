@@ -1063,6 +1063,13 @@ module RubyVow
             return [nil, i, err('UNKNOWN_CLAUSE', "Unrecognized contract clause #{text.split.first}", i, 0)]
           elsif text == 'pure'
             clauses << { kind: 'pure', text: '', line: i + 1 }
+          elsif (proof = text.match(/\Aproof\s+lean\s+([A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)+)\z/))
+            if clauses.any? { |clause| clause[:kind] == 'proof' }
+              return [nil, i, err('DUPLICATE_PROOF_DECLARATION', 'A method may declare only one explicit Lean proof', i, 0)]
+            end
+            clauses << { kind: 'proof', backend: 'lean', theorem: proof[1], line: i + 1 }
+          elsif text.match?(/\Aproof\b/)
+            return [nil, i, err('INVALID_PROOF_DECLARATION', 'Expected proof lean Namespace.theorem', i, 0)]
           elsif text.empty? || text.start_with?('#')
             # Ignore blank and comment lines in the method body.
           else
@@ -1072,9 +1079,12 @@ module RubyVow
           i += 1
         end
         return [nil, i, err('UNCLOSED_METHOD', 'Method has no closing end', start, 0)] if i >= lines.length
-        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes nondeterministic yields]
+        allowed = %w[requires ensures ensures_commit ensures_rollback decreases fails ensures_on no_raise needs reads writes nondeterministic yields proof]
         bad = clauses.find { |c| !allowed.include?(c[:kind]) && c[:kind] != 'pure' }
         return [nil, i, err('UNSUPPORTED_CLAUSE', "Unsupported clause #{bad[:kind]}", bad[:line] - 1, 0)] if bad
+        if clauses.any? { |clause| clause[:kind] == 'proof' } && !%w[verified total].include?(mode)
+          return [nil, i, err('PROOF_MODE_UNSUPPORTED', 'Explicit Lean proofs are supported only for verified or total methods', start, 0)]
+        end
         validate_pure_effect_rows(clauses, pure_errors = [])
         return [nil, i, pure_errors.first] if pure_errors.any?
         return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' && c[:text] != 'none' }

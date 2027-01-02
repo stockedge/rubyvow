@@ -2,7 +2,9 @@
 
 require 'minitest/autorun'
 require 'tmpdir'
+require 'json'
 require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/evidence_checker'
 
 class T24SpecfunExceptionContractTest < Minitest::Test
   def setup
@@ -10,7 +12,7 @@ class T24SpecfunExceptionContractTest < Minitest::Test
   end
 
   def test_specfun_expands_into_a_source_based_normal_exit_obligation
-    report = check(<<~RBV)
+    source = <<~RBV
       # rubyvow: 1
       specfun remaining(balance: Integer, amount: Integer) -> Integer
         balance - amount
@@ -23,9 +25,18 @@ class T24SpecfunExceptionContractTest < Minitest::Test
         end
       end
     RBV
+    report = check(source)
     assert_equal 'SMT_VALID', report[:status], report.inspect
     assert_equal 'SMT_VALID', report[:obligations].first[:status]
     assert_includes report[:obligations].first[:evidence][:lean_source], 'balance - amount'
+    Dir.mktmpdir('rubyvow-t24-replay') do |directory|
+      path = File.join(directory, 'specfun.rbv')
+      File.write(path, source)
+      replay_report = RubyVow::Core.check(path)
+      replay = RubyVow::EvidenceChecker.verify(path, JSON.parse(JSON.generate(replay_report)))
+      assert replay.fetch(:valid), replay.fetch(:errors).inspect
+      assert_includes replay.fetch(:checked_keys), replay_report[:obligations].first[:id]
+    end
   end
 
   def test_exception_exit_checks_old_and_ensures_on_and_replays_violation
