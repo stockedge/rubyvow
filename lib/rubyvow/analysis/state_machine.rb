@@ -11,6 +11,8 @@ module RubyVow
       STATE_NAME = /\A[A-Z]\w*\z/
       VIA_TARGET = /\A[A-Z]\w*(?:::[A-Z]\w*)*[.#][a-z_]\w*[!?=]?\z/
       INPUT_NAME = /\A[a-z_]\w*\z/
+      MAX_PROJECTION_CONFIGURATIONS = 4096
+      MAX_PROJECTION_CELLS = 100_000
       module_function
 
       def parse(source, errors: [])
@@ -282,6 +284,91 @@ module RubyVow
         { status: 'ACCEPTED', accepted: true, state: transition.fetch(:to), event: event }
       rescue ArgumentError => error
         { status: 'UNKNOWN', accepted: nil, state: state, reason: error.message }
+      end
+
+      # Compare the finite state-machine projection against an explicitly
+      # supplied Ruby behavior callback. The callback is invoked only when the
+      # caller requests this replay; its result is checked as data and never
+      # promoted to a proof beyond the enumerated finite domain.
+      def compare_ruby_projection(machine, ruby_projector:)
+        unless ruby_projector.respond_to?(:call)
+          return { status: 'UNKNOWN', errors: [{ code: 'STATE_MACHINE_RUBY_PROJECTOR_REQUIRED' }] }
+        end
+        states = machine.fetch(:states)
+        domains = machine.fetch(:inputs, {})
+        events = machine.fetch(:transitions).map { |item| item.fetch(:event) }.uniq + ['unknown_event']
+        vectors = input_vectors(domains)
+        configuration_bound = states.length * (2**states.length)
+        cell_bound = configuration_bound * events.length * vectors.length
+        if configuration_bound > MAX_PROJECTION_CONFIGURATIONS || cell_bound > MAX_PROJECTION_CELLS
+          return { status: 'UNKNOWN', scope: 'bounded reachable state/history projection', complete: false,
+            errors: [{ code: 'STATE_MACHINE_PROJECTION_BOUND_EXCEEDED' }], bounds: {
+              reachable_configurations: MAX_PROJECTION_CONFIGURATIONS, projection_cells: MAX_PROJECTION_CELLS,
+              requested_reachable_configurations: configuration_bound, requested_projection_cells: cell_bound
+            } }
+        end
+
+        initial = machine.fetch(:initial)
+        queue = [[initial, [initial], []]]
+        visited = { [initial, [initial].sort] => true }
+        checks = 0
+        until queue.empty?
+          state, history, path = queue.shift
+          events.each do |event|
+            vectors.each do |inputs|
+              expected = project(machine, state: state, event: event, inputs: inputs)
+              transition = machine.fetch(:transitions).find { |item| item.fetch(:event) == event }
+              begin
+                actual = ruby_projector.call(state: state, event: event, inputs: inputs.dup.freeze,
+                  history: history.dup.freeze, via: transition && transition.fetch(:via))
+              rescue StandardError => error
+                return { status: 'UNKNOWN', scope: 'bounded reachable state/history projection', complete: false,
+                  reason_codes: ['STATE_MACHINE_RUBY_PROJECTION_ERROR'], error_class: error.class.name,
+                  counterexample: { trace: path, state: state, event: event, inputs: inputs } }
+              end
+              unless actual.is_a?(Hash) && (actual[:accepted] == true || actual[:accepted] == false) &&
+                  states.include?(actual[:state] || actual['state'])
+                return { status: 'UNKNOWN', scope: 'bounded reachable state/history projection', complete: false,
+                  reason_codes: ['STATE_MACHINE_RUBY_PROJECTION_SHAPE_INVALID'],
+                  counterexample: { trace: path, state: state, event: event, inputs: inputs } }
+              end
+              actual_accepted = actual.key?(:accepted) ? actual[:accepted] : actual['accepted']
+              actual_state = actual.key?(:state) ? actual[:state] : actual['state']
+              checks += 1
+              expected_accepted = expected.fetch(:accepted)
+              expected_state = expected.fetch(:state)
+              unless actual_accepted == expected_accepted && actual_state == expected_state
+                mismatch_step = { state: state, event: event, inputs: inputs,
+                  model: { accepted: expected_accepted, state: expected_state },
+                  ruby: { accepted: actual_accepted, state: actual_state } }
+                return { status: 'REFUTED', scope: 'bounded reachable state/history projection', complete: true,
+                  shortest_counterexample: true, trace: path + [mismatch_step], counterexample: mismatch_step,
+                  checked_before_mismatch: checks - 1, reachable_configurations_checked: visited.length,
+                  model_to_ruby: 'REFUTED', ruby_to_model: 'REFUTED', fairness: 'none' }
+              end
+              next_history = expected_accepted ? (history.include?(expected_state) ? history : history + [expected_state]) : history
+              next_state = expected_state
+              key = [next_state, next_history.sort]
+              next if visited.key?(key)
+              visited[key] = true
+              queue << [next_state, next_history, path + [{ state: state, event: event, inputs: inputs,
+                accepted: expected_accepted, next_state: next_state }]]
+              if visited.length > MAX_PROJECTION_CONFIGURATIONS
+                return { status: 'UNKNOWN', scope: 'bounded reachable state/history projection', complete: false,
+                  reason_codes: ['STATE_MACHINE_PROJECTION_CONFIGURATION_LIMIT'],
+                  reachable_configurations_checked: visited.length }
+              end
+            end
+          end
+        end
+        { status: 'PASS', scope: 'bounded reachable state/history projection', complete: true,
+          shortest_counterexample: nil, reachable_configurations_checked: visited.length,
+          projection_cells_checked: checks, model_to_ruby: 'PASS', ruby_to_model: 'PASS',
+          bounds: { reachable_configurations: MAX_PROJECTION_CONFIGURATIONS, projection_cells: MAX_PROJECTION_CELLS,
+            event_choices: events.length, input_assignments_per_event: vectors.length }, fairness: 'none' }
+      rescue StandardError => error
+        { status: 'UNKNOWN', scope: 'bounded reachable state/history projection', complete: false,
+          reason_codes: ['STATE_MACHINE_PROJECTION_INVALID'], error_class: error.class.name }
       end
 
       # Generate an exhaustive finite Quint step relation. Each step chooses an

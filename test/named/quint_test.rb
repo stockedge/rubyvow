@@ -227,6 +227,41 @@ class NamedQuintTest < Minitest::Test
     assert_empty parsed.errors, parsed.errors.inspect
     machine = parsed.machines.fetch(0)
     assert_equal "PASS", RubyVow::Analysis::StateMachine.validate_via_mapping(machine, ruby_source).fetch(:status)
+    projection = GuardedOrderProjection.new
+    compared = RubyVow::Analysis::StateMachine.compare_ruby_projection(machine, ruby_projector: lambda do |state:, event:, inputs:, history:, via:|
+      case event
+      when "pay"
+        projection.pay!(state: state, approved: inputs.fetch("approved"), count: 0)
+      when "ship"
+        projection.ship!(state: state)
+      else
+        { accepted: false, state: state }
+      end
+    end)
+    assert_equal "PASS", compared.fetch(:status)
+    assert_equal "PASS", compared.fetch(:model_to_ruby)
+    assert_equal "PASS", compared.fetch(:ruby_to_model)
+    assert_equal true, compared.fetch(:complete)
+    assert_equal "none", compared.fetch(:fairness)
+    assert_operator compared.fetch(:reachable_configurations_checked), :>=, 3
+    assert_equal compared.fetch(:reachable_configurations_checked) * 3 * 2, compared.fetch(:projection_cells_checked)
+
+    preservation_mutant = RubyVow::Analysis::StateMachine.compare_ruby_projection(machine, ruby_projector: lambda do |state:, event:, inputs:, history:, via:|
+      if event == "unknown_event"
+        { accepted: false, state: "Paid" }
+      elsif event == "pay"
+        projection.pay!(state: state, approved: inputs.fetch("approved"), count: 0)
+      else
+        projection.ship!(state: state)
+      end
+    end)
+    assert_equal "REFUTED", preservation_mutant.fetch(:status)
+    assert_equal true, preservation_mutant.fetch(:shortest_counterexample)
+    assert_equal 1, preservation_mutant.fetch(:trace).length
+    assert_equal "unknown_event", preservation_mutant.fetch(:counterexample).fetch(:event)
+    assert_equal "Pending", preservation_mutant.fetch(:counterexample).fetch(:model).fetch(:state)
+    assert_equal "Paid", preservation_mutant.fetch(:counterexample).fetch(:ruby).fetch(:state)
+
     seed = "0"
     depth = 3
     metadata = RubyVow::Analysis::StateMachine.model_metadata(machine, seed: seed, depth: depth)
