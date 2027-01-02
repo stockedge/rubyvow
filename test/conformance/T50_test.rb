@@ -690,6 +690,28 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     end
   end
 
+  def test_independent_call_inventory_handles_predicate_method_names
+    source = <<~RBV
+      # rubyvow: 1
+      class T50PredicateCall
+        verified def self.allowed?(enabled: Bool) -> Bool
+          pure
+          requires true
+          ensures result == enabled
+          enabled
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-predicate-call") do |directory|
+      path = File.join(directory, "predicate_call.rbv")
+      File.write(path, source)
+      report = RubyVow::Core.check(path)
+      assert_equal "SMT_VALID", report.fetch(:status), report.inspect
+      replay = RubyVow::EvidenceChecker.verify(path, JSON.parse(JSON.generate(report)))
+      assert replay.fetch(:valid), replay.fetch(:errors).inspect
+    end
+  end
+
   private
 
   def proof_report

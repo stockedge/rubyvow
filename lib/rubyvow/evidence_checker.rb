@@ -218,7 +218,7 @@ module RubyVow
       lines = source.lines
       metadata = {}
       lines.each_with_index do |line, index|
-        match = line.match(/\A([ \t]*)(?:verified|total)\s+def\s+(self\.)?([A-Za-z_]\w*)(\[[^\]]*\])?\s*(?:\((.*?)\))?\s*(?:->\s*([^ \t\r\n]+))?([ \t]*)(\r?\n)?\z/)
+        match = line.match(/\A([ \t]*)(?:verified|total)\s+def\s+(self\.)?([A-Za-z_]\w*[!?=]?)(\[[^\]]*\])?\s*(?:\((.*?)\))?\s*(?:->\s*([^ \t\r\n]+))?([ \t]*)(\r?\n)?\z/)
         next unless match
         indentation, receiver, name, type_parameters, parameter_text, return_type = match.captures
         parameters = parameter_text.to_s.split(",").map { |parameter| parameter.strip.split(":", 2).first.to_s.strip }.reject(&:empty?)
@@ -645,7 +645,7 @@ module RubyVow
       operators = %w[+ - * / % ** == != < <= > >= <=> === =~ !~ [] []= ! ~ +@ -@ && || & | ^ << >>]
       independent_view = generic_prism_view(source, require_generic: false)
       parsed = independent_view ? independent_view.fetch(:parsed) : Prism.parse(source)
-      methods = independent_call_methods(source, parsed.value, independent_view&.fetch(:metadata, {}))
+      methods = independent_call_methods(source, parsed.value, independent_view ? independent_view.fetch(:metadata, {}) : {})
       by_target = methods.to_h { |item| [item.fetch("target"), item] }
       contract_spans = expected_coverage_inventory(source).fetch("rows").select { |row| row.fetch("kind") == "clause" }
       nodes = {}
