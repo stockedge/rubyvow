@@ -503,7 +503,51 @@ module RubyVow
       # PROVED requires independent kernel evidence and no unreviewed assumptions.
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true
+      coverage = result["independent_coverage"]
+      return 3 unless coverage.is_a?(Hash) && coverage["valid"] == true && coverage["decision"] == "PROVED"
+      report_targets = result["target"]
+      return 3 unless report_targets.is_a?(Array) && !report_targets.empty? &&
+        report_targets.all? { |item| item.is_a?(String) && !item.empty? } && report_targets.uniq.length == report_targets.length
+      coverage_rows = coverage["expected_obligations"]
+      return 3 unless coverage_rows.is_a?(Array) && !coverage_rows.empty? &&
+        coverage_rows.all? do |item|
+          item.is_a?(Hash) && item["id"].is_a?(String) && !item["id"].empty? &&
+            item["target"].is_a?(String) && !item["target"].empty? && item["claim"].is_a?(String) && !item["claim"].empty? &&
+            item["scope"].is_a?(String) && !item["scope"].empty? && item["requested_scope"].is_a?(String) && !item["requested_scope"].empty?
+        end
+      coverage_ids = coverage_rows.map { |item| item.fetch("id") }
+      return 3 unless coverage_ids.uniq.length == coverage_ids.length && coverage_ids.sort == obligation_ids.sort
+      coverage_by_id = coverage_rows.to_h { |item| [item.fetch("id"), item] }
+      return 3 unless obligations.all? do |obligation|
+        expected = coverage_by_id.fetch(obligation.fetch("id"))
+        expected_claim = if expected["aggregate_fallback"] || expected.fetch("id").include?(":ensures_on:") ||
+                            expected.fetch("id").end_with?(":no_raise") || expected.fetch("id").include?(":call_precondition@")
+                           expected.fetch("claim")
+                         else
+                           "requires -> #{expected.fetch('claim')}"
+                         end
+        obligation["claim"] == expected_claim && obligation["scope"] == expected.fetch("scope") &&
+          obligation["requested_scope"] == expected.fetch("requested_scope") &&
+          coverage_target_binding?(expected.fetch("id"), expected.fetch("target")) &&
+          report_targets.include?(expected.fetch("target"))
+      end
+      coverage_checked = coverage["checked_keys"]
+      return 3 unless coverage_checked.is_a?(Array) && !coverage_checked.empty? &&
+        coverage_checked.all? { |item| item.is_a?(String) && !item.empty? } &&
+        coverage_checked.uniq.length == coverage_checked.length && coverage_checked.sort == obligation_ids.sort
+      coverage_targets = coverage["expected_targets"]
+      return 3 unless coverage_targets.is_a?(Array) && !coverage_targets.empty? &&
+        coverage_targets.all? { |item| item.is_a?(String) && !item.empty? } && coverage_targets.uniq.length == coverage_targets.length &&
+        coverage_targets.sort == report_targets.sort
       0
+    end
+
+    def self.coverage_target_binding?(obligation_id, target)
+      return true if obligation_id.start_with?("#{target}:")
+      return false unless obligation_id.start_with?("#{target}[")
+
+      bracket_end = obligation_id.rindex("]:")
+      !!(bracket_end && bracket_end > target.length + 1)
     end
 
     def self.integrity_error(result)

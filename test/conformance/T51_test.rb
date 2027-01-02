@@ -6,13 +6,123 @@ require "json"
 require "stringio"
 require_relative "../../lib/rubyvow/core"
 require_relative "../../lib/rubyvow/cli"
+require_relative "../../lib/rubyvow/evidence_checker"
 require_relative "../../lib/rubyvow/verification/process_runner"
 
 class T51SolverStatusAndConflictTest < Minitest::Test
   def test_smt_valid_conditional_and_proved_have_distinct_cli_outcomes
     assert_equal 3, RubyVow::CLI.adjudicate(report_for("SMT_VALID"))
     assert_equal 3, RubyVow::CLI.adjudicate(report_for("CONDITIONAL"))
-    assert_equal 0, RubyVow::CLI.adjudicate(report_for("PROVED"))
+    assert_equal 3, RubyVow::CLI.adjudicate(report_for("PROVED"))
+  end
+
+  def test_proved_requires_matching_independent_replay_inventory
+    report = report_for("PROVED")
+    obligation_ids = report.fetch("obligations").map { |item| item.fetch("id") }
+    report["independent_coverage"] = {
+      "valid" => true, "decision" => "PROVED", "expected_targets" => report.fetch("target"),
+      "expected_obligations" => obligation_ids.map do |id|
+        { "id" => id, "target" => "T51.target", "claim" => "true",
+          "scope" => "ir", "requested_scope" => "ir" }
+      end,
+      "checked_keys" => obligation_ids
+    }
+    assert_equal 0, RubyVow::CLI.adjudicate(report)
+
+    mutations = [
+      ->(coverage) { coverage["checked_keys"] = [] },
+      ->(coverage) { coverage["expected_targets"] = nil },
+      ->(coverage) { coverage["expected_targets"] = [nil] },
+      ->(coverage) { coverage["expected_obligations"] = ["malformed"] },
+      ->(coverage) { coverage["expected_obligations"] << { "id" => "extra" } },
+      ->(coverage) { coverage["checked_keys"] = [1] },
+      ->(coverage) { coverage["expected_obligations"][0]["claim"] = "false" },
+      ->(coverage) { coverage["expected_obligations"][0]["target"] = "Other.target" },
+      ->(coverage) { coverage["expected_obligations"][0]["scope"] = "source" },
+      ->(coverage) { coverage["expected_obligations"][0]["requested_scope"] = "" }
+    ]
+    mutations.each do |mutate|
+      candidate = Marshal.load(Marshal.dump(report))
+      mutate.call(candidate.fetch("independent_coverage"))
+      assert_equal 3, RubyVow::CLI.adjudicate(candidate)
+    end
+  end
+
+  def test_each_proved_obligation_is_bound_to_its_exact_target
+    report = report_for("PROVED")
+    first = report.fetch("obligations").first
+    second = Marshal.load(Marshal.dump(first)).merge(
+      "id" => "T51.second:ensures:1", "claim" => "requires -> false"
+    )
+    report["target"] = ["T51.target", "T51.second"]
+    report["obligations"] = [first, second]
+    report["expected_keys"] = [first.fetch("id"), second.fetch("id")]
+    report["checked_keys"] = report.fetch("expected_keys").dup
+    rows = [
+      { "id" => first.fetch("id"), "target" => "T51.target", "claim" => "true", "scope" => "ir", "requested_scope" => "ir" },
+      { "id" => second.fetch("id"), "target" => "T51.second", "claim" => "false", "scope" => "ir", "requested_scope" => "ir" }
+    ]
+    report["independent_coverage"] = {
+      "valid" => true, "decision" => "PROVED", "expected_targets" => report.fetch("target"),
+      "expected_obligations" => rows, "checked_keys" => report.fetch("expected_keys")
+    }
+    assert_equal 0, RubyVow::CLI.adjudicate(report)
+
+    swapped = Marshal.load(Marshal.dump(report))
+    swapped.fetch("independent_coverage").fetch("expected_obligations").each do |row|
+      row["target"] = row["target"] == "T51.target" ? "T51.second" : "T51.target"
+    end
+    assert_equal 3, RubyVow::CLI.adjudicate(swapped)
+
+    missing = Marshal.load(Marshal.dump(report))
+    missing.fetch("independent_coverage")["expected_targets"] = ["T51.target"]
+    assert_equal 3, RubyVow::CLI.adjudicate(missing)
+  end
+
+  def test_generic_instantiation_id_keeps_its_base_target_binding
+    report = report_for("PROVED")
+    obligation = report.fetch("obligations").first
+    obligation["id"] = "T51.Generic.identity[Integer]:ensures:1"
+    obligation["claim"] = "requires -> true"
+    report["target"] = ["T51.Generic.identity"]
+    report["expected_keys"] = [obligation.fetch("id")]
+    report["checked_keys"] = report.fetch("expected_keys").dup
+    report["independent_coverage"] = {
+      "valid" => true, "decision" => "PROVED", "expected_targets" => report.fetch("target"),
+      "expected_obligations" => [{ "id" => obligation.fetch("id"), "target" => "T51.Generic.identity",
+        "claim" => "true", "scope" => "ir", "requested_scope" => "ir" }],
+      "checked_keys" => report.fetch("expected_keys")
+    }
+    assert_equal 0, RubyVow::CLI.adjudicate(report)
+  end
+
+  def test_real_independent_replay_exposes_source_derived_coverage_rows
+    Dir.mktmpdir("rubyvow-t51-independent-shape") do |dir|
+      path = File.join(dir, "inventory.rbv")
+      File.write(path, <<~RBV)
+        # rubyvow: 1
+        class T51ReplayShape
+          verified def self.identity(value: Integer) -> Integer
+            ensures result == value
+            value
+          end
+        end
+      RBV
+      report = RubyVow::Core.check(path, backend: :smt)
+      replay = RubyVow::EvidenceChecker.verify_isolated(path, RubyVow::CLI.stringify_keys(report))
+
+      assert replay.fetch(:valid), replay.fetch(:errors).inspect
+      expected = replay.fetch(:expected_obligations)
+      refute_empty expected
+      assert expected.all? do |item|
+        item.is_a?(Hash) && item["id"].is_a?(String) && item["target"] == "T51ReplayShape.identity" &&
+          item["claim"].is_a?(String) && !item["claim"].empty? && item["scope"].is_a?(String) &&
+          item["requested_scope"].is_a?(String)
+      end
+      assert_equal ["T51ReplayShape.identity"], replay.fetch(:expected_targets)
+      expected_ids = expected.map { |item| item.fetch("id") }
+      assert (replay.fetch(:checked_keys) - expected_ids).empty?
+    end
   end
 
   def test_conditional_report_stays_visible_but_does_not_exit_successfully
@@ -274,10 +384,10 @@ class T51SolverStatusAndConflictTest < Minitest::Test
 
   def report_for(status)
     obligation = { "id" => "T51.target:ensures:1", "claim" => "requires -> true", "status" => status,
-      "scope" => "ir", "backend" => status == "PROVED" ? "lean" : "smt",
+      "scope" => "ir", "requested_scope" => "ir", "backend" => status == "PROVED" ? "lean" : "smt",
       "assurance" => status == "PROVED" ? "kernel_checked" : "solver_valid", "basis" => status == "PROVED" ? "independent_checker" : "relative_to_tcb",
       "source_digest" => "a" * 64, "spec_digest" => "b" * 64, "assumptions" => [] }
-    { "status" => status, "obligations" => [obligation], "expected_keys" => [obligation["id"]], "checked_keys" => [obligation["id"]],
+    { "status" => status, "target" => ["T51.target"], "obligations" => [obligation], "expected_keys" => [obligation["id"]], "checked_keys" => [obligation["id"]],
       "independent_checker" => true, "complete" => status == "PROVED",
       "replay_result" => status == "PROVED" ? "PROVED" : "UNKNOWN" }
   end

@@ -97,6 +97,12 @@ class T45TracePropertiesTest < Minitest::Test
     empty = A.analyze("property" => "conformance", "model_trace" => [], "observed_trace" => [])
     assert_equal "UNKNOWN", empty.fetch("status")
     assert_equal "CONFORMANCE_ZERO_TARGET", empty.fetch("errors").first.fetch("code")
+    malformed = A.analyze("property" => "conformance", "model_trace" => [nil], "observed_trace" => [nil])
+    assert_equal "UNKNOWN", malformed.fetch("status")
+    assert_equal "CONFORMANCE_EVENT_SHAPE", malformed.fetch("errors").first.fetch("code")
+    empty_event = A.analyze("property" => "conformance", "model_trace" => [{}], "observed_trace" => [{}])
+    assert_equal "UNKNOWN", empty_event.fetch("status")
+    assert_equal "CONFORMANCE_EVENT_SHAPE", empty_event.fetch("errors").first.fetch("code")
   end
 
   def test_conformance_records_real_and_virtual_scheduler_provenance_separately

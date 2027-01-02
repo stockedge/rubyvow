@@ -141,11 +141,12 @@ class T44TaskScopeReplayTest < Minitest::Test
   def test_awaited_child_failure_escaping_parent_cancels_and_joins_sibling
     sibling_ready = Queue.new
     failure_gate = Queue.new
+    trigger_state = Queue.new
     events = []
     scope = Runtime::TaskScope.new(limit: 2)
     trigger = nil
-    error = assert_raises(RuntimeError) do
-      Timeout.timeout(3) do
+    begin
+      error = assert_raises(RuntimeError) do
         scope.run do |owned|
           owned.fork do |token|
             sibling_ready << token
@@ -160,7 +161,13 @@ class T44TaskScopeReplayTest < Minitest::Test
           sibling_ready.pop
           failed = owned.fork { |_token| failure_gate.pop; raise "awaited child failure" }
           trigger = Thread.new do
-            Thread.pass until failed.awaited?
+            state = begin
+              Timeout.timeout(2) { Thread.pass until failed.awaited? }
+              :await_started
+            rescue Timeout::Error
+              :await_start_timeout
+            end
+            trigger_state << state
             failure_gate << :fail
           end
           owned.await(failed)
@@ -168,10 +175,14 @@ class T44TaskScopeReplayTest < Minitest::Test
       end
     ensure
       if trigger&.alive?
-        trigger.kill
-        trigger.join
+        trigger.join(2)
+        if trigger.alive?
+          trigger.kill
+          trigger.join
+        end
       end
     end
+    assert_equal :await_started, trigger_state.pop
     assert_equal "awaited child failure", error.message
     assert_equal [:sibling_cancelled], events
     assert scope.all_tasks_joined?

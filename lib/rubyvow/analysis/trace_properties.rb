@@ -206,6 +206,11 @@ module RubyVow
         model = input["model_trace"]
         observed = input["observed_trace"]
         return result("UNKNOWN", [], [{ "code" => "CONFORMANCE_SHAPE", "message" => "both trace arrays are required" }]) unless model.is_a?(Array) && observed.is_a?(Array)
+        unless (model + observed).all? { |event| event.is_a?(Hash) && !event.empty? }
+          return result("UNKNOWN", [obligation("conformance", "each trace entry is a structured event", "UNKNOWN")],
+                        [{ "code" => "CONFORMANCE_EVENT_SHAPE", "message" => "trace entries must be nonempty event objects" }],
+                        "model_events" => model.length, "observed_events" => observed.length)
+        end
         if model.empty? && observed.empty?
           return result("UNKNOWN", [obligation("conformance", "at least one model and observed event must be supplied", "UNKNOWN")],
                         [{ "code" => "CONFORMANCE_ZERO_TARGET", "message" => "both submitted traces are empty" }],

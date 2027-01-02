@@ -63,13 +63,17 @@ module RubyVow
           proof_environment: timeout,
           errors: failed.flat_map { |item| item[:errors] } } unless failed.empty?
 
+        tcb = %w[Prism RubyVow.FullKProof.contract_encoder RubyVow.KCorrespondence RubyVow.PrismBridge Lean.kernel CRuby.parser_model]
+        if results.any? { |item| item[:proof].to_s.include?('typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid') }
+          tcb << 'RubyVow.AcceptanceSoundness.typed_accept_translation_sound'
+        end
         { status: 'PROVED', complete: true, independent_checker: true,
           replay_result: 'PROVED', promotion_eligible: false, targets: targets,
           source_coverage_inventory: coverage_inventory.fetch(:rows), source_coverage_digest: coverage_inventory.fetch(:digest),
           source_digest: Digest::SHA256.hexdigest(source_bytes), methods: results,
           proof_environment: timeout,
           proof_digest: Digest::SHA256.hexdigest(results.map { |item| item[:proof_digest] }.join("\n")),
-          tcb: %w[Prism RubyVow.FullKProof.contract_encoder RubyVow.KCorrespondence RubyVow.PrismBridge Lean.kernel CRuby.parser_model], errors: [] }
+          tcb: tcb, errors: [] }
       rescue StandardError => error
         rejected(error.message.start_with?('LEAN_TIMEOUT_INVALID:') ? 'LEAN_TIMEOUT_INVALID' : 'FULL_K_PROOF_FAILED', error.message)
       end
@@ -589,13 +593,21 @@ module RubyVow
            "#{' ' * (indent + 4)}rcases rv_admitted_binding_#{index} with ⟨#{name_id}, #{value_id}⟩"] +
             walk_shape.call(value_id, parameter_shapes[index], continuation, indent + 4)
         end
-        binders = if method[:params].any? { |parameter| method[:records].key?(parameter[:type]) }
+        binders = if method[:params].empty?
+                    '_unit'
+                  elsif method[:params].any? { |parameter| method[:records].key?(parameter[:type]) }
                     fields = method[:params].first.then { |parameter| method[:records][parameter[:type]] }
                     fields.each_index.map { |index| "rv_record_field_#{index}" }.join(', ')
                   else
                     method[:params].map { |parameter| parameter[:name] }.join(', ')
                   end
         reverse = walk_bindings.call(0, 'environment', indent + 6).join("\n")
+        if method[:params].empty?
+          # The empty environment still needs an explicit witness for the
+          # admission predicate, represented by Unit rather than an untyped
+          # anonymous existential binder.
+          reverse = reverse.sub('refine ⟨, ?_⟩', 'refine ⟨(), ?_⟩')
+        end
         ["#{' ' * (indent + 2)}admissionExact := by",
           "#{' ' * (indent + 4)}intro environment",
           "#{' ' * (indent + 4)}constructor",
@@ -691,7 +703,8 @@ module RubyVow
                   emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term,
                     expected_source_term, expected_shapes_term, expected_total)
                 end
-        typed_composition = if method[:return_type] == 'Integer' && method[:params].all? { |parameter| parameter[:type] == 'Integer' }
+        typed_composition = if %w[Integer Bool].include?(method[:return_type].to_s) &&
+                               method[:params].all? { |parameter| %w[Integer Bool].include?(parameter[:type].to_s) }
                               emit_typed_acceptance_composition(method, source_tree)
                             end
         proof = append_translation_composition(proof, bridge.fetch(:source_bridge_expression),
@@ -871,7 +884,6 @@ module RubyVow
       end
 
       def validate_boolean_method(method)
-        return 'BOOLEAN_PARAMETER_REQUIRED' if method[:params].empty?
         return 'POSTCONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'ensures' }
         return 'PRECONDITION_REQUIRED' unless method[:clauses].any? { |item| item[:kind] == 'requires' }
         return 'UNSUPPORTED_CLAUSE' unless (method[:clauses].map { |item| item[:kind] } - %w[pure requires ensures]).empty?
@@ -1025,6 +1037,9 @@ module RubyVow
         expected_total ||= 'true'
         environment_bindings = params.map { |name| "(#{lean_string(name)}, .boolean #{name})" }.join(', ')
         existential = params.map { |name| "(#{name} : Bool)" }.join(' ')
+        existential = '(_unit : Unit)' if existential.empty?
+        admitted_environment = params.empty? ? 'environment = []' : "environment = [#{environment_bindings}]"
+        admitted_pattern = params.empty? ? '_unit, henv' : "#{params.join(', ')}, henv"
         witness = find_witness(method[:params], requires)
         raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
         witness_pre = requires.map do |text|
@@ -1048,7 +1063,7 @@ module RubyVow
           def sourceTerm : KExpr := #{source_term}
           def outputTerm : IRExpr := #{output_term}
           def functions : StaticCall := fun _ _ => .invalid
-          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{environment_bindings}]
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, #{admitted_environment}
           def contract : FullKContract := #{contract_term}
           def expectedContract : FullKContract := #{expected_contract_term}
           def expectedSource : KExpr := #{expected_source_term}
@@ -1063,7 +1078,7 @@ module RubyVow
 #{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
-              rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
+              rcases hadmitted with ⟨#{admitted_pattern}⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
@@ -1071,7 +1086,7 @@ module RubyVow
                 contract, boolAt, lookup, assign, evalK, evalIR, outputTerm, rubyTruthy] <;> omega
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
-              · exact ⟨#{witness.map { |value| value ? 'true' : 'false' }.join(', ')}, rfl⟩
+              · exact ⟨#{params.empty? ? '()' : witness.map { |value| value ? 'true' : 'false' }.join(', ')}, rfl⟩
               · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
                   intAt] <;> omega
             totality := by
@@ -1548,6 +1563,9 @@ module RubyVow
           "(#{lean_string(name)}, .integer #{name})"
         end.join(', ')
         existential = params.map { |name| "(#{name} : Int)" }.join(' ')
+        existential = '(_unit : Unit)' if existential.empty?
+        admitted_environment = params.empty? ? 'environment = []' : "environment = [#{env_bindings}]"
+        admitted_pattern = params.empty? ? '_unit, henv' : "#{params.join(', ')}, henv"
         witness = find_witness(params, requires)
         raise ArgumentError, 'NO_NONVACUOUS_INPUT' unless witness
         witness_pre_prop = requires.map do |text|
@@ -1572,7 +1590,7 @@ module RubyVow
           def sourceTerm : KExpr := #{k_term}
           def outputTerm : IRExpr := #{ir_term}
           def functions : StaticCall := fun _ _ => .invalid
-          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, environment = [#{env_bindings}]
+          def isAdmitted (environment : Environment) : Prop := ∃ #{existential}, #{admitted_environment}
           def contract : FullKContract := #{contract_term}
           def expectedContract : FullKContract := #{expected_contract_term}
           def expectedSource : KExpr := #{expected_source_term}
@@ -1590,7 +1608,7 @@ module RubyVow
 #{lean_admission_exact(method, indent: 10)}
             contractAllowed := by
               intro environment hadmitted hpre outcome observed
-              rcases hadmitted with ⟨#{params.join(', ')}, henv⟩
+              rcases hadmitted with ⟨#{admitted_pattern}⟩
               subst environment
               simp [observationsIR] at observed
               subst outcome
@@ -1598,7 +1616,7 @@ module RubyVow
                 contract, intAt, lookup, assign, evalK, evalIR, outputTerm] at hpre ⊢ <;> omega
             nonVacuous := by
               refine ⟨[#{witness_bindings}], ?_, ?_⟩
-              · exact ⟨#{witness.join(', ')}, rfl⟩
+              · exact ⟨#{params.empty? ? '()' : witness.join(', ')}, rfl⟩
               · simp [precondition, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup,
                   intAt] <;> omega
             totality := by
@@ -1676,28 +1694,34 @@ module RubyVow
       end
 
       def emit_typed_acceptance_composition(method, source_tree)
-        return nil if method[:params].empty?
         context = method[:params].reduce('emptyTypeContext') do |current, parameter|
-          "(extendTypeContext #{current} #{lean_string(parameter[:name])} .integer)"
+          "(extendTypeContext #{current} #{lean_string(parameter[:name])} #{lean_k_type_term(parameter[:type] == 'Bool' ? :boolean : :integer)})"
         end
-        variable_types = method[:params].to_h { |parameter| [parameter[:name].to_s, :integer] }
+        variable_types = method[:params].to_h do |parameter|
+          [parameter[:name].to_s, parameter[:type] == 'Bool' ? :boolean : :integer]
+        end
+        outcome_type = method[:return_type] == 'Bool' ? :boolean : :integer
         source_proof = lean_typed_control_proof(source_tree, 'typedContext', variable_types)
-        return nil unless source_proof && lean_k_control_type(source_tree, variable_types) == :integer
+        return nil unless source_proof && lean_k_control_type(source_tree, variable_types) == outcome_type
         witness = find_witness(method[:params], method[:clauses].select { |clause| clause[:kind] == 'requires' }.map { |clause| clause[:text] })
         return nil unless witness
         witness_bindings = method[:params].zip(witness).map do |parameter, value|
-          "(#{lean_string(parameter[:name])}, .integer (#{Integer(value)}))"
+          "(#{lean_string(parameter[:name])}, #{lean_typed_value_term(value, parameter[:type])})"
         end.join(', ')
-        witness_terms = witness.map { |value| Integer(value).to_s }.join(', ')
+        witness_terms = method[:params].zip(witness).map do |parameter, value|
+          lean_typed_value_term(value, parameter[:type]).delete_prefix('.integer ').delete_prefix('.boolean ')
+        end.join(', ')
+        witness_terms = '()' if method[:params].empty?
         typed_environment_proof = lean_typed_environment_proof(method[:params], witness)
+        output_type_term = lean_k_type_term(outcome_type)
 
         <<~LEAN
 
           def typedContext : TypeContext := #{context}
           def typedSignatures : KCallContext := fun _ => none
-          def typedSource : KOutcomeTyped typedContext typedSignatures sourceTerm (.normal .integer) :=
+          def typedSource : KOutcomeTyped typedContext typedSignatures sourceTerm (.normal #{output_type_term}) :=
             KOutcomeTyped.normal (#{source_proof})
-          def typedContract : TypedOutcomeContract typedContext typedSignatures (.normal .integer) := {
+          def typedContract : TypedOutcomeContract typedContext typedSignatures (.normal #{output_type_term}) := {
             pre := fun environment => fullKPre functions contract environment,
             post := fun environment outcome => fullKAllowed functions contract environment outcome
           }
@@ -1708,7 +1732,7 @@ module RubyVow
           }
           def typedWitnessEnvironment : Environment := [#{witness_bindings}]
           theorem typedWitnessAdmitted : typedPolicy.admitted typedWitnessEnvironment := by
-            exact ⟨#{witness_terms}, rfl⟩
+            exact ⟨#{witness_terms}#{witness_terms.empty? ? '' : ', '}rfl⟩
           theorem typedWitnessHasType : HasTypedEnvironment typedWitnessEnvironment typedContext := by
             #{typed_environment_proof.lines.map { |line| "#{line}" }.join}
           theorem typedWitnessPrecondition : typedContract.pre typedWitnessEnvironment := by
@@ -1840,6 +1864,10 @@ module RubyVow
         { integer: '.integer', boolean: '.boolean', nil: '.nil' }.fetch(type.to_sym)
       end
 
+      def lean_typed_value_term(value, type)
+        type.to_s == 'Bool' || type.to_sym == :boolean ? ".boolean #{value ? 'true' : 'false'}" : ".integer (#{Integer(value)})"
+      end
+
       def lean_typed_environment_proof(params, witness)
         lines = ['intro name type contextHasType']
         emit_case = nil
@@ -1852,9 +1880,16 @@ module RubyVow
           parameter = params.fetch(index)
           lines << "#{indent}by_cases sameName#{index} : name = #{lean_string(parameter[:name])}"
           lines << "#{indent}· subst name"
-          lines << "#{indent}  have sameType : type = .integer := (Option.some.inj (by simpa [typedContext, extendTypeContext, emptyTypeContext] using contextHasType)).symm"
+          type_term = lean_k_type_term(parameter[:type] == 'Bool' ? :boolean : :integer)
+          lines << "#{indent}  have sameType : type = #{type_term} := (Option.some.inj (by simpa [typedContext, extendTypeContext, emptyTypeContext] using contextHasType)).symm"
           lines << "#{indent}  subst type"
-          lines << "#{indent}  exact ⟨.integer (#{Integer(witness[index])}), by simp [typedWitnessEnvironment, lookup], .integer (#{Integer(witness[index])})⟩"
+          value_term = lean_typed_value_term(witness[index], parameter[:type])
+          value_type_proof = if parameter[:type] == 'Bool'
+                               ".boolean #{witness[index] ? 'true' : 'false'}"
+                             else
+                               ".integer (#{Integer(witness[index])})"
+                             end
+          lines << "#{indent}  exact ⟨#{value_term}, by simp [typedWitnessEnvironment, lookup], #{value_type_proof}⟩"
           lines << "#{indent}·"
           emit_case.call(index + 1, "#{indent}  ")
         end

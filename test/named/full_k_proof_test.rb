@@ -58,6 +58,92 @@ class FullKProofTest < Minitest::Test
     refute rejected_output[:valid], 'Lean accepted a mutated generated return with the old source and certificate'
   end
 
+  def test_zero_parameter_boolean_constant_uses_typed_translation_acceptance
+    source = <<~RBV
+      # rubyvow: 1
+      class BooleanConstant
+        verified def self.truth() -> Bool
+          pure
+          requires true
+          ensures result == true
+          true
+        end
+      end
+    RBV
+    proof = prove_changed_source(source)
+
+    assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+    assert_equal true, proof[:complete]
+    assert_equal true, proof[:independent_checker]
+    assert_equal 'PROVED', proof[:replay_result]
+    assert_includes proof[:tcb], 'RubyVow.AcceptanceSoundness.typed_accept_translation_sound'
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'PROVED', method[:status]
+    assert_includes method.fetch(:proof), 'def typedWitnessEnvironment : Environment := []'
+    assert_includes method.fetch(:proof), 'typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid'
+    assert_equal Digest::SHA256.hexdigest(method.fetch(:proof)), method.fetch(:proof_digest)
+  end
+
+  def test_zero_parameter_integer_constant_uses_typed_translation_acceptance
+    source = <<~RBV
+      # rubyvow: 1
+      class IntegerConstant
+        verified def self.answer() -> Integer
+          pure
+          requires true
+          ensures result == 42
+          42
+        end
+      end
+    RBV
+    proof = prove_changed_source(source)
+
+    assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+    assert_equal true, proof[:independent_checker]
+    assert_equal 'PROVED', proof[:replay_result]
+    assert_includes proof[:tcb], 'RubyVow.AcceptanceSoundness.typed_accept_translation_sound'
+    method = proof.fetch(:methods).fetch(0)
+    assert_equal 'PROVED', method[:status]
+    assert_includes method.fetch(:proof), 'def typedWitnessEnvironment : Environment := []'
+    assert_includes method.fetch(:proof), 'typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid'
+    assert_equal Digest::SHA256.hexdigest(method.fetch(:proof)), method.fetch(:proof_digest)
+  end
+
+  def test_boolean_true_and_false_witnesses_bind_typed_return_and_source
+    [true, false].each do |value|
+      literal = value ? 'true' : 'false'
+      source = <<~RBV
+        # rubyvow: 1
+        class BooleanProjection
+          verified def self.project(flag: Bool) -> Bool
+            pure
+            requires flag == #{literal}
+            ensures result == #{literal}
+            flag
+          end
+        end
+      RBV
+      proof = prove_changed_source(source)
+
+      assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+      assert_equal true, proof[:independent_checker]
+      assert_equal 'PROVED', proof[:replay_result]
+      assert_includes proof[:tcb], 'RubyVow.AcceptanceSoundness.typed_accept_translation_sound'
+      method = proof.fetch(:methods).fetch(0)
+      assert_equal 'PROVED', method[:status]
+      assert_includes method.fetch(:proof), "def typedWitnessEnvironment : Environment := [(\"flag\", .boolean #{literal})]"
+      assert_includes method.fetch(:proof), 'typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid'
+      assert_equal Digest::SHA256.hexdigest(method.fetch(:proof)), method.fetch(:proof_digest)
+
+      output_definition = method.fetch(:proof).lines.find { |line| line.match?(/\bdef outputTerm : IRExpr :=/) }
+      refute_nil output_definition
+      replacement = output_definition.include?('IRExpr.variable "flag"') ? 'IRExpr.boolean false' : 'IRExpr.boolean true'
+      altered = method.fetch(:proof).sub(output_definition, output_definition.sub(/:=[^\r\n]*/, ":= #{replacement}"))
+      refute_equal method.fetch(:proof), altered
+      refute RubyVow::Verification::Lean.new.check(altered, timeout_seconds: 480)[:valid]
+    end
+  end
+
   def test_proves_nonvacuous_boolean_contract_with_nil_value_semantics
     source = <<~RBV
       # rubyvow: 1
