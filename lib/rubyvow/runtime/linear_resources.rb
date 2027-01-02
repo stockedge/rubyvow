@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'resources'
+require 'digest'
 
 module RubyVow
   module Runtime
@@ -86,7 +87,11 @@ module RubyVow
           record[:deferred] = instruction.fetch('op')
           @deferred << [name, instruction.fetch('op'), instruction.fetch('call')]
         when 'call'
-          execute_call(instruction.fetch('call'))
+          if instruction['block']
+            execute_call(instruction.fetch('call'), block: instruction.fetch('block'))
+          else
+            execute_call(instruction.fetch('call'))
+          end
         when 'return_owned'
           name = instruction.fetch('name')
           record = resource(name)
@@ -180,7 +185,7 @@ module RubyVow
         value
       end
 
-      def execute_call(call, cleanup: false)
+      def execute_call(call, cleanup: false, block: nil)
         receiver = @bindings.fetch(call.fetch(:receiver)) do
           raise LinearResourceError, "unbound resource operation receiver #{call[:receiver]}"
         end
@@ -212,13 +217,51 @@ module RubyVow
             raise LinearSourceUnsupported, "unsupported argument kind #{argument[:kind].inspect}"
           end
         end
+        block_callback = nil
+        verified_callable = nil
+        callback_active = true
+        yield_count = 0
+        block_failure = nil
+        if block
+          verified_callable = verify_callable_summary!(receiver, method, block.fetch('summary'))
+          instructions = block.fetch('instructions')
+          block_callback = proc do |*yielded|
+            unless callback_active
+              block_failure ||= LinearSourceUnsupported.new('verified callable invoked its block after returning')
+              raise block_failure
+            end
+            if yield_count >= 1
+              block_failure ||= LinearSourceUnsupported.new('verified callable yielded more than once')
+              raise block_failure
+            end
+            raise LinearSourceUnsupported, 'verified callable yielded unsupported arguments' unless yielded.empty?
+            yield_count += 1
+            begin
+              execute_block_scope(instructions)
+            rescue Exception => error
+              block_failure ||= error
+              raise
+            end
+          end
+        end
         begin
-          result = receiver.public_send(method, *args)
+          result = if block
+            verified_callable.call(*args, &block_callback)
+          else
+            receiver.public_send(method, *args)
+          end
         rescue Exception => call_error
           if borrowed_alias_visible?(borrowed_records, receiver, call_error)
             record_borrow_alias_error(call_error, call[:receiver], method)
           end
+          raise block_failure if block_failure
           raise
+        ensure
+          callback_active = false
+        end
+        if block
+          raise block_failure if block_failure
+          raise LinearSourceUnsupported, 'verified callable did not yield exactly once' unless yield_count == 1
         end
         if borrowed_alias_visible?(borrowed_records, receiver, result)
           raise LinearResourceError, "allowed resource operation #{call[:receiver]}.#{method} retained a borrowed linear resource"
@@ -231,6 +274,79 @@ module RubyVow
           record[:deferred] = nil
         end
         result
+      end
+
+      def verify_callable_summary!(receiver, method, summary)
+        if summary['receiver_name'] && (!receiver.respond_to?(:name) || receiver.name != summary.fetch('receiver_name'))
+          raise LinearSourceUnsupported, 'yielding callable receiver does not match the analyzed constant'
+        end
+        callable = receiver.method(method)
+        if summary.fetch('singleton')
+          raise LinearSourceUnsupported, 'yielding callable receiver does not own the analyzed singleton method' unless
+            callable.owner.equal?(receiver.singleton_class)
+        end
+        location = callable.source_location
+        raise LinearSourceUnsupported, 'yielding callable has no Ruby source location' unless location.is_a?(Array) && location.length == 2
+        path, line = location
+        real_path = File.realpath(path)
+        raise LinearSourceUnsupported, 'yielding callable source path changed after analysis' unless real_path == summary.fetch('source_path')
+        raise LinearSourceUnsupported, 'yielding callable definition line changed after analysis' unless line == summary.fetch('definition_line')
+        raise LinearSourceUnsupported, 'yielding callable source digest changed after analysis' unless
+          Digest::SHA256.file(real_path).hexdigest == summary.fetch('source_sha256')
+        iseq = defined?(RubyVM::InstructionSequence) && RubyVM::InstructionSequence.of(callable)
+        raise LinearSourceUnsupported, 'yielding callable bytecode is unavailable for independent binding' unless iseq
+        body = iseq.to_a.last
+        opcodes = body.is_a?(Array) ? body.grep(Array).map(&:first).select { |opcode| opcode.is_a?(Symbol) && !opcode.to_s.start_with?('RUBY_EVENT_') } : []
+        unless opcodes == %i[invokeblock leave]
+          raise LinearSourceUnsupported, 'loaded yielding callable is not the analyzed single-yield body'
+        end
+        callable
+      rescue Errno::ENOENT, Errno::EACCES => error
+        raise LinearSourceUnsupported, "cannot verify yielding callable source: #{error.message}"
+      end
+
+      def execute_block_scope(instructions)
+        start = @deferred.length
+        primary = nil
+        value = nil
+        begin
+          value = execute_instruction_sequence(instructions)
+        rescue Exception => error
+          primary = error
+          raise
+        ensure
+          finish_block_scope(start, primary)
+        end
+        value
+      end
+
+      def finish_block_scope(start, primary)
+        entries = @deferred.slice!(start..).to_a.reverse
+        failures = []
+        fatal_cleanup = nil
+        entries.each do |name, kind, call|
+          record = @resources[name]
+          next unless record && record[:live]
+          if kind == 'errdefer' && !primary
+            record[:deferred] = nil
+            next
+          end
+          begin
+            execute_call(call, cleanup: true)
+          rescue Exception => error
+            record[:deferred] = nil
+            failures << { 'name' => name, 'class' => error.class.name, 'message' => error.message, 'exception' => error }
+            fatal_cleanup ||= error unless error.is_a?(StandardError)
+          end
+        end
+        if primary
+          ResourceScope.new([]).send(:record_release_errors, primary, failures) unless failures.empty?
+          raise fatal_cleanup, cause: primary if fatal_cleanup
+        elsif fatal_cleanup
+          raise fatal_cleanup, cause: failures.first.fetch('exception')
+        elsif !failures.empty?
+          raise ResourceReleaseError.new(failures), cause: failures.first.fetch('exception')
+        end
       end
 
       def borrowed_alias_visible?(records, receiver, result = nil)

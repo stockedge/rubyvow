@@ -284,9 +284,47 @@ module RubyVow
             return failure('LINEAR_SOURCE_CONTROL_FLOW', 'branches, loops, blocks, and explicit ensure are outside the linear source subset')
           end
           if node.is_a?(Prism::CallNode) && node.block
-            return refutation('RESOURCE_ESCAPE', 'linear resource is captured by an unverified block') if
-              references_linear_value?(node.block, linear)
-            return failure('LINEAR_SOURCE_BLOCK', 'block invocation count and control-flow effects are unverified')
+            callable = operation_template(node, linear, allowed_operations)
+            return failure('LINEAR_SOURCE_BLOCK', 'block call needs a statically resolved allowlisted operation') unless callable
+            summary = callable_yield_summary(callable[:receiver], callable[:method], allowed_operations)
+            unless summary
+              return refutation('RESOURCE_ESCAPE', 'linear resource is captured by an unverified block') if
+                references_linear_value?(node.block, linear)
+              return failure('LINEAR_SOURCE_BLOCK', 'callable operation needs source-bound exactly-once yield evidence')
+            end
+            return failure('LINEAR_SOURCE_BLOCK', 'yielding callable accepts no arguments in the supported block subset') unless callable[:args].empty?
+            return failure('LINEAR_SOURCE_BLOCK', 'block parameters are outside the supported block subset') if node.block.parameters
+            block_source = node.block.body&.location&.slice.to_s
+            block_lowered = lower(block_source.empty? ? 'nil' : block_source,
+              linear_locals: linear.to_a, local_names: locals.to_a,
+              allowed_operations: allowed_operations, result_locals: result_locals,
+              inside_loop: inside_loop, yield_bound: yield_bound)
+            return failure('LINEAR_SOURCE_BLOCK', block_lowered[:message]) unless block_lowered[:status] == 'TESTED'
+            block_deferred = deferred_instructions(block_lowered.fetch(:instructions))
+            return failure('LINEAR_SOURCE_BLOCK', 'block cleanup conflicts with an already deferred resource') if
+              block_deferred.any? { |instruction| deferred.key?(instruction.fetch('name')) }
+            return failure('LINEAR_SOURCE_BLOCK', 'block may not return or perform nonlocal control flow') if
+              block_lowered.fetch(:paths).any? { |path| !%w[normal exception].include?(path.fetch('outcome')) }
+            prefixes = normal_paths || [events]
+            normal_block_paths = block_lowered.fetch(:paths).select { |path| path.fetch('outcome') == 'normal' }
+            exception_block_paths = block_lowered.fetch(:paths).select { |path| path.fetch('outcome') == 'exception' }
+            normal_paths = prefixes.flat_map do |prefix|
+              normal_block_paths.map do |path|
+                suffix = block_scope_events(path.fetch('events'), exceptional: false)
+                prefix + suffix.map(&:dup)
+              end
+            end
+            exception_block_paths.each do |path|
+              suffix = block_scope_events(path.fetch('events'), exceptional: true)
+              prefixes.each do |prefix|
+                exception_paths << { 'outcome' => 'exception', 'events' => prefix + suffix.map(&:dup) + [{ 'op' => 'scope_exit' }] }
+              end
+            end
+            events = normal_paths.first if normal_paths.any?
+            instructions << { 'op' => 'call', 'call' => callable,
+              'block' => { 'instructions' => block_lowered.fetch(:instructions), 'summary' => summary } }
+            break if normal_paths.empty?
+            next
           end
           if node.is_a?(Prism::YieldNode)
             return failure('LINEAR_SOURCE_YIELD', 'yield requires a verified yields cardinality') unless yield_bound
@@ -511,6 +549,47 @@ module RubyVow
       end
       private_class_method :deferred_instructions
 
+      def callable_operation_summaries(instructions)
+        Array(instructions).flat_map do |instruction|
+          summaries = []
+          if instruction['op'] == 'call' && instruction['block']
+            summaries << instruction.dig('block', 'summary')
+            summaries.concat(callable_operation_summaries(instruction.dig('block', 'instructions')))
+          end
+          %w[then else body handler].each do |key|
+            summaries.concat(callable_operation_summaries(instruction[key])) if instruction[key].is_a?(Array)
+          end
+          summaries
+        end.compact
+      end
+      private_class_method :callable_operation_summaries
+
+      # A yielded block has its own defer lifetime. Discharge those obligations
+      # at block return so the enclosing method cannot mistake the cleanup for
+      # a method-scope defer. The source-derived block path still records any
+      # explicit move/release before this point.
+      def block_scope_events(events, exceptional:)
+        output = []
+        pending = []
+        Array(events).each do |event|
+          case event['op']
+          when 'acquire', 'scope_exit'
+            next
+          when 'defer', 'errdefer'
+            pending << event
+            output << event
+          else
+            output << event
+          end
+        end
+        pending.reverse_each do |event|
+          next if event['op'] == 'errdefer' && !exceptional
+          output << { 'op' => 'release', 'name' => event.fetch('name') }
+        end
+        output
+      end
+      private_class_method :block_scope_events
+
       def references_linear_value?(node, linear)
         return false unless node
         return true if node.is_a?(Prism::LocalVariableReadNode) && linear.include?(node.name.to_s)
@@ -523,7 +602,7 @@ module RubyVow
         return nil if node.respond_to?(:block_argument) && node.block_argument
         receiver = constant_name(node.receiver)
         return nil unless receiver
-        return nil unless Array(allowed_operations).map(&:to_s).include?("#{receiver}.#{node.name}")
+        return nil unless allowed_operation_names(allowed_operations).include?("#{receiver}.#{node.name}")
         args = Array(node.arguments&.arguments).map do |argument|
           if argument.is_a?(Prism::CallNode) && %i[move borrow].include?(argument.name)
             name = local_argument(argument)
@@ -537,6 +616,67 @@ module RubyVow
         { receiver: receiver, method: node.name.to_s, args: args }
       end
       private_class_method :operation_template
+
+      def allowed_operation_names(allowed_operations)
+        allowed_operations.is_a?(Hash) ? allowed_operations.keys.map(&:to_s) : Array(allowed_operations).map(&:to_s)
+      end
+      private_class_method :allowed_operation_names
+
+      def callable_yield_summary(receiver, method, allowed_operations)
+        operation_name = "#{receiver}.#{method}"
+        return nil unless allowed_operations.is_a?(Hash)
+        record = allowed_operations[operation_name] || allowed_operations[operation_name.to_sym]
+        return nil unless record.is_a?(Hash)
+        source_path = record['source_path'] || record[:source_path]
+        target = record['target'] || record[:target]
+        return nil unless source_path.is_a?(String) && File.absolute_path(source_path) == source_path && target == operation_name
+        return nil unless File.file?(source_path) && !File.symlink?(source_path)
+        source = File.binread(source_path)
+        parsed = Prism.parse(source)
+        return nil unless parsed.success?
+        nodes = callable_method_nodes(parsed.value, target)
+        return nil unless nodes.one?
+        method_node = nodes.first
+        return nil unless method_node.parameters.nil? || method_node.parameters.compact_child_nodes.empty?
+        body_nodes = method_node.body&.is_a?(Prism::StatementsNode) ? method_node.body.body : [method_node.body].compact
+        return nil unless body_nodes.one? && body_nodes.first.is_a?(Prism::YieldNode)
+        yield_counts = YieldCounts.analyze(source, target: target, bound: 'once')
+        return nil unless yield_counts.fetch('status') == 'TESTED' && yield_counts.fetch('normal_counts') == [1]
+        target_owner = target.split('.', 2).first
+        { 'operation' => operation_name, 'target' => target, 'receiver_name' => target_owner,
+          'singleton' => target.include?('.'),
+          'source_path' => File.realpath(source_path), 'source_sha256' => Digest::SHA256.hexdigest(source),
+          'definition_line' => method_node.location.start_line,
+          'yield_counts' => yield_counts,
+          'effect_summary' => { 'status' => 'TESTED', 'basis' => 'callee body is exactly one yield with no other operations',
+            'observed_calls' => [], 'writes' => [], 'raises' => [] } }
+      rescue StandardError
+        nil
+      end
+      private_class_method :callable_yield_summary
+
+      def callable_method_nodes(root, target)
+        match = target.to_s.match(/\A(?:(.*?)([.#]))?([^.#]+)\z/)
+        return [] unless match
+        owner, separator, name = match.captures
+        rows = []
+        walk = lambda do |node, namespace|
+          return unless node.is_a?(Prism::Node)
+          if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+            part = constant_name(node.constant_path)
+            walk.call(node.body, [namespace, part].reject(&:empty?).join('::')) if node.body
+            return
+          end
+          if node.is_a?(Prism::DefNode) && node.name.to_s == name && (owner.nil? || namespace == owner)
+            singleton = node.receiver.is_a?(Prism::SelfNode)
+            rows << node if separator.nil? || (separator == '.' ? singleton : !singleton)
+          end
+          node.child_nodes.compact.each { |child| walk.call(child, namespace) }
+        end
+        walk.call(root, '')
+        rows
+      end
+      private_class_method :callable_method_nodes
 
       def local_argument(node)
         args = node.arguments&.arguments || []
@@ -649,12 +789,19 @@ module RubyVow
             'target' => header[:name], 'errors' => [{ 'code' => lowered.fetch(:code), 'message' => lowered.fetch(:message) }] }
         end
         return unknown(lowered[:code], lowered[:message], source: source) unless lowered[:status] == 'TESTED'
+        callable_summaries = callable_operation_summaries(lowered.fetch(:instructions))
+        block_scope = if yield_summary
+          'yield cardinality checked; caller block effects are not attributed or proven'
+        elsif callable_summaries.any?
+          'yielding callable body is source-bound; effects of allowlisted operations in the caller block remain unproven'
+        end
         Services.analyze('resource_paths' => lowered.fetch(:paths)).merge(
           'source_derived' => true, 'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
           'target' => header[:name], 'runtime_program' => lowered[:instructions], 'parameters' => header[:local_names],
           'linear_locals' => lowered[:linear_locals],
           'yield_count_summary' => yield_summary,
-          'block_effect_scope' => yield_summary ? 'yield cardinality checked; caller block effects are not attributed or proven' : nil
+          'callable_operation_summaries' => callable_summaries,
+          'block_effect_scope' => block_scope
         )
       rescue StandardError => error
         unknown('LINEAR_SOURCE_ANALYSIS', "#{error.class}: #{error.message}")

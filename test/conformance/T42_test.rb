@@ -735,6 +735,137 @@ class T42LinearCleanupTest < Minitest::Test
     assert_equal "UNKNOWN", yield_report.fetch("status")
   end
 
+  def test_source_bound_once_yielding_operation_runs_linear_block_cleanup
+    Dir.mktmpdir("rubyvow-linear-yield-") do |directory|
+      callable_path = File.join(directory, "callable.rb")
+      File.write(callable_path, <<~RUBY)
+        module T42YieldCallable
+          def self.with
+            yield
+          end
+
+          def self.close(resource)
+            $t42_yield_events << resource
+          end
+        end
+      RUBY
+      load callable_path
+      $t42_yield_events = []
+      source = <<~RBV
+        # rubyvow: 2.0
+        verified def use(handle: linear Handle) -> Bool
+          T42YieldCallable.with do
+            defer T42YieldCallable.close(move(handle))
+            true
+          end
+          true
+        end
+      RBV
+      allowed = {
+        "T42YieldCallable.with" => { "source_path" => callable_path, "target" => "T42YieldCallable.with" },
+        "T42YieldCallable.close" => {}
+      }
+      report = RubyVow::Analysis::LinearResources.analyze_source(source, target: "use",
+        allowed_operations: allowed)
+      assert_equal "TESTED", report.fetch("status"), report.inspect
+      summary = report.fetch("callable_operation_summaries").fetch(0)
+      assert_equal "T42YieldCallable.with", summary.fetch("target")
+      assert_equal [1], summary.dig("yield_counts", "normal_counts")
+      assert_match(/effects of allowlisted operations .* remain unproven/, report.fetch("block_effect_scope"))
+      handle = Object.new
+      result = Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: handle, T42YieldCallable: T42YieldCallable }, target: "use",
+        allowed_operations: allowed)
+      assert_equal true, result
+      assert_equal [handle], $t42_yield_events
+
+      wrong_receiver = Module.new
+      wrong_receiver.define_singleton_method(:with) { yield }
+      assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: Object.new, T42YieldCallable: wrong_receiver }, target: "use",
+          allowed_operations: allowed)
+      end
+      assert_equal [handle], $t42_yield_events
+
+      # A same-path, same-line eval cannot replace the loaded one-yield body
+      # with a repeated yield and inherit the analyzed file digest.
+      T42YieldCallable.singleton_class.class_eval("def with; yield; yield; end", callable_path, 2)
+      assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: Object.new, T42YieldCallable: T42YieldCallable }, target: "use",
+          allowed_operations: allowed)
+      end
+      assert_equal [handle], $t42_yield_events
+      T42YieldCallable.singleton_class.class_eval("def with; nil; end", callable_path, 2)
+      assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: Object.new, T42YieldCallable: T42YieldCallable }, target: "use",
+          allowed_operations: allowed)
+      end
+      assert_equal [handle], $t42_yield_events
+      load callable_path
+
+      T42YieldCallable.singleton_class.class_eval(
+        "def close(resource); $t42_yield_events << resource; raise 'cleanup failure'; end", callable_path, 7)
+      exceptional = <<~RBV
+        # rubyvow: 2.0
+        verified def use(handle: linear Handle) -> Bool
+          T42YieldCallable.with do
+            defer T42YieldCallable.close(move(handle))
+            raise "primary block failure"
+          end
+          true
+        end
+      RBV
+      primary_handle = Object.new
+      primary = assert_raises(RuntimeError) do
+        Runtime::LinearScope.new.execute_source(exceptional,
+          bindings: { handle: primary_handle, T42YieldCallable: T42YieldCallable }, target: "use",
+          allowed_operations: allowed)
+      end
+      assert_equal "primary block failure", primary.message
+      assert_equal [handle, primary_handle], $t42_yield_events
+      load callable_path
+
+      twice_path = File.join(directory, "twice.rb")
+      File.write(twice_path, <<~RUBY)
+        module T42TwiceCallable
+          def self.with
+            yield
+            yield
+          end
+        end
+      RUBY
+      load twice_path
+      twice_allowed = { "T42TwiceCallable.with" => { "source_path" => twice_path, "target" => "T42TwiceCallable.with" },
+        "T42YieldCallable.close" => {} }
+      twice = RubyVow::Analysis::LinearResources.analyze_source(source.sub("T42YieldCallable.with", "T42TwiceCallable.with"),
+        target: "use", allowed_operations: twice_allowed)
+      refute_equal "TESTED", twice.fetch("status"), twice.inspect
+
+      # Runtime checks the analyzed source identity immediately before calling
+      # the operation, so a post-analysis redefinition cannot inherit the proof.
+      rebound_source = File.join(directory, "rebound.rb")
+      File.write(rebound_source, <<~RUBY)
+        module T42YieldCallable
+          def self.with
+            yield
+          end
+        end
+      RUBY
+      load rebound_source
+      assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: Object.new, T42YieldCallable: T42YieldCallable }, target: "use",
+          allowed_operations: allowed)
+      end
+      assert_equal [handle, primary_handle], $t42_yield_events
+    ensure
+      $t42_yield_events = nil
+    end
+  end
+
   def test_source_yield_uses_verified_cardinality_and_requires_no_live_linear_capture
     once = <<~RBV
       # rubyvow: 2.0
