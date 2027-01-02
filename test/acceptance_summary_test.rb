@@ -510,6 +510,7 @@ class AcceptanceSummaryTest < Minitest::Test
       test/analysis/property_cli_test.rb
       test/analysis/contract_repair_test.rb
       test/frontend_lexical_preservation_test.rb
+      test/verification/rv01_sidecar_resolution_test.rb
       test/frontend_effect_rows_test.rb
       test/analysis/source_effect_soundness_test.rb
       test/analysis/effect_row_override_test.rb
