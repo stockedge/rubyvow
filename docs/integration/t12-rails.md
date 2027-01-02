@@ -13,7 +13,9 @@ After installation, the harness rewrites the disposable app controller to
 capture explicitly typed User and Document columns before passing immutable
 snapshots to the unchanged policy. It separately rejects a partial ActiveRecord
 row and an association capture without issuing a lazy SELECT, and checks the
-snapshot path after Zeitwerk reload. Baseline, gem-only, and contract-stage requests
+snapshot path after Zeitwerk reload. It also validates the previous policy
+proof binding after reload and confirms that the runtime guard rejects it before
+dispatch. Baseline, gem-only, and contract-stage requests
 must each return 403 and leave the document pending. The mutant that checks
 `admin` before tenant equality returns 204 and changes the document to
 approved for the cross-tenant administrator. The app explicitly uses

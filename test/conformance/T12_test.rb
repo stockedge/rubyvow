@@ -324,9 +324,20 @@ class T12Test < Minitest::Test
     abort "contract stage changed request behavior" unless contract_stage.status == baseline.status && contract_state == baseline_state
 
     before_reload = DocumentPolicy
+    policy_binding = RubyVow::Runtime::ProofBinding.capture(target: "DocumentPolicy.allowed?",
+      dependencies: ["RubyVow::Rails::Snapshot::Value#method_missing"])
+    abort "runtime policy binding was not captured: #{policy_binding.inspect}" unless policy_binding["status"] == "BOUND"
     Rails.application.reloader.reload!
     after_reload = DocumentPolicy
     abort "Zeitwerk reload reused stale DocumentPolicy" if before_reload.equal?(after_reload)
+    reload_binding = RubyVow::Runtime::ProofBinding.validate(policy_binding)
+    abort "Rails reload did not stale the old policy binding: #{reload_binding.inspect}" unless reload_binding["status"] == "STALE"
+    begin
+      RubyVow::Runtime::ProofBinding.guard(policy_binding) { DocumentPolicy.allowed?(actor, document) }
+      abort "runtime guard reused a DocumentPolicy binding after Rails reload"
+    rescue RubyVow::Runtime::ProofBinding::StaleProofBinding
+      # The old proof lease is quarantined before dispatch after class reload.
+    end
     reload_stage = request.call
     reload_state = Document.find(document.id).status
     abort "reload changed authorization behavior: status=#{reload_stage.status} body=#{reload_stage.body.inspect} state=#{reload_state}" unless

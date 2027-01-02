@@ -221,6 +221,14 @@ module RubyVow
       metadata = {}
       proof_metadata = {}
       lines.each_with_index do |line, index|
+        if line.strip.start_with?("specfun ")
+          specfun = line.strip.match(/\Aspecfun\s+[a-z_]\w*[!?]?\s*\(.*\)\s*->\s*(?:Integer|Bool)\s*\z/)
+          body = lines[index + 1]
+          ending = lines[index + 2]
+          return nil unless specfun && body && !body.strip.empty? && ending&.strip == "end"
+          lines[index, 3] = [line, body, ending].map { |item| item.gsub(/[^\r\n]/, " ") }
+          next
+        end
         if (proof = line.match(/\A[ \t]*proof[ \t]+lean[ \t]+([A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)+)[ \t]*(?:\r?\n)?\z/))
           proof_metadata[index + 1] = proof[1]
           lines[index] = line.gsub(/[^\r\n]/, " ")
@@ -416,6 +424,11 @@ module RubyVow
               statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name)
             end
             proof_models[target] = { "parameters" => parameters, "requires" => requires, "ensures" => ensures,
+              "ensure_claims" => statements.filter_map do |statement|
+                next unless statement.type == :call_node && statement.name == :ensures
+                expression = Array(statement.arguments&.arguments).first
+                slice(source, expression.location) if expression
+              end,
               "exception_ensures" => exception_ensures, "fails" => fails,
               "body" => body, "body_statement_count" => executable_statements.length,
               "pure" => clauses.any? { |clause| clause.name == :pure }, "return_type" => meta["return_type"] }
@@ -1755,8 +1768,8 @@ module RubyVow
           item["id"].to_s.start_with?(service_prefix) && item["status"] == "CONDITIONAL"
         end
         next unless conditional_binding
-        model.fetch("ensures").each_with_index do |expression, index|
-          claim = slice(source, expression.location)
+        model.fetch("ensures").each_with_index do |_expression, index|
+          claim = model.fetch("ensure_claims").fetch(index)
           derived << { "id" => "#{target}[#{concrete}]:ensures:#{index + 1}[generic:#{concrete}]",
             "claim" => "#{variable}=#{concrete}: requires -> #{claim}", "model" => model,
             "target" => target, "variable" => variable, "concrete" => concrete, "ordinal" => index + 1 }

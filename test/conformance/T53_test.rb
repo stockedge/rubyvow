@@ -123,6 +123,49 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
     end
   end
 
+  def test_generic_specialized_specfun_claim_keeps_source_text_and_replays_expansion
+    Dir.mktmpdir("rubyvow-t53-generic-specfun") do |dir|
+      source = File.join(dir, "policy.rbv")
+      File.write(source, <<~RBV)
+        # rubyvow: 2.0
+        specfun reflexive(value: Integer) -> Bool
+          value == value
+        end
+        verified def self.pick[T](left: T, right: T) -> T
+          requires true
+          ensures result == left && reflexive(left)
+          left
+        end
+      RBV
+      File.write(source.sub(/\.rbv\z/, ".services.json"), JSON.generate("schema" => 1, "bindings" => [
+        { "method_target" => ".pick", "type_parameter" => "T", "type" => "Integer" }
+      ]))
+      expected = RubyVow::EvidenceChecker.expected_from_source(source)
+      proof = "import Std\ntheorem rubyvow_post_1 (left : Int) (right : Int) (hpre : True) : left = left ∧ left = left := by constructor <;> rfl\n"
+      row = { "id" => ".pick[Integer]:ensures:1[generic:Integer]",
+        "claim" => "T=Integer: requires -> result == left && reflexive(left)", "status" => "SMT_VALID",
+        "scope" => "ir", "requested_scope" => "ir", "source_digest" => "a" * 64, "dependency_ids" => [],
+        "backend" => "smt", "assurance" => "solver_validated_with_lean_model_proof", "basis" => "relative_to_tcb",
+        "axioms" => [], "assumptions" => [], "artifact_digest" => Digest::SHA256.hexdigest(proof),
+        "evidence" => { "lean_source" => proof, "witness" => { "left" => 0, "right" => 7 } } }
+      report = { "policy_digest" => "a" * 64, "verification_backend" => nil, "obligations" => [row],
+        "proof_ref" => [{ "obligation_id" => row.fetch("id"), "artifact_digest" => row.fetch("artifact_digest") }] }
+      service_expected = %w[preconditions guarantees effects termination laws].map do |kind|
+        { "id" => ".pick[Integer]:#{kind}", "status" => "CONDITIONAL", "scope" => "generic service instantiation" }
+      end
+
+      valid = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, report, expected, 90, service_expected)
+      assert valid.fetch(:valid), valid.inspect
+      assert_equal row.fetch("claim"), valid.fetch(:expected_obligations).first.fetch("claim")
+
+      altered = Marshal.load(Marshal.dump(report))
+      altered.fetch("obligations").first["claim"] = "T=Integer: requires -> result == right && reflexive(right)"
+      rejected = RubyVow::EvidenceChecker.verify_generic_specialized_rows(source, altered, expected, 90, service_expected)
+      refute rejected.fetch(:valid), rejected.inspect
+      assert_includes rejected.fetch(:errors).join(" "), "CLAIM_MISMATCH"
+    end
+  end
+
   def test_evidence_replay_rechecks_every_snapshotted_byte_before_success
     Dir.mktmpdir("rubyvow-t53-replay-race") do |dir|
       input = File.join(dir, "evidence.json")
@@ -285,6 +328,25 @@ class T53AtomicAcceptancePublicationTest < Minitest::Test
         errors: [{ code: "TRUSTED_CHECKER_APPROVAL_INVALID", message: "test-only invalidated approval" }] }
     end
     assert_includes calls.fetch(:result).dig("errors", 0, "reason_codes"), "TRUSTED_CHECKER_APPROVAL_INVALID"
+  end
+
+  def test_verified_build_rejects_runtime_redefinition_before_publication
+    singleton = RubyVow::CLI.singleton_class
+    original_material = singleton.instance_method(:publication_material)
+    calls = with_dependency_closure_revalidation do |state|
+      state[:count] += 1
+      if state[:count] == 1
+        singleton.define_method(:publication_material) do |result|
+          original_material.bind_call(self, result)
+        end
+      end
+      valid_closure
+    end
+    assert_equal "BUILD_PUBLICATION_INVALIDATED", calls.fetch(:result).dig("errors", 0, "code")
+    assert_includes calls.fetch(:result).dig("errors", 0, "reason_codes"), "RUNTIME_PROOF_BINDING_STALE"
+    refute File.exist?(calls.fetch(:output))
+  ensure
+    singleton.define_method(:publication_material, original_material) if singleton && original_material
   end
 
   def test_repeat_valid_closure_with_reissued_approval_keeps_same_publication_material

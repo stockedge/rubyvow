@@ -22,6 +22,7 @@ require_relative "analysis/offline_synthesis"
 require_relative "analysis/contract_synthesis"
 require_relative "analysis/contract_repair"
 require_relative "build"
+require_relative "runtime/proof_binding"
 
 module RubyVow
   module CLI
@@ -727,6 +728,7 @@ module RubyVow
     end
 
     def self.build_verified(opts)
+      runtime_binding = nil
       unless opts[:verified]
         return emit({ schema: 3, status: "UNSUPPORTED", command: "build",
           message: "build requires --verified" }, 3, opts[:format])
@@ -745,6 +747,13 @@ module RubyVow
       unless File.directory?(parent)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_OUTPUT_PARENT_MISSING",
           message: "verified build output parent directory must already exist" }] }, 2, opts[:format])
+      end
+      runtime_binding = RubyVow::Runtime::ProofBinding.capture_static(target: "RubyVow::CLI.build_verified")
+      unless runtime_binding["status"] == "BOUND"
+        return emit({ schema: 3, status: "UNKNOWN", command: "build", errors: [{
+          code: "RUNTIME_PROOF_BINDING_UNAVAILABLE",
+          message: "verified build runtime dependencies could not be bound",
+          reason: runtime_binding["reason"] }] }, 3, opts[:format])
       end
       lock_path = "#{output}.lock"
       lock_token = SecureRandom.hex(24)
@@ -887,7 +896,12 @@ module RubyVow
             raise PublicationInvalidated.new("verified build output appeared during staging",
               reason_codes: ["BUILD_OUTPUT_APPEARED_DURING_STAGING"])
           end
-          File.rename(stage, output)
+          begin
+            RubyVow::Runtime::ProofBinding.guard(runtime_binding) { File.rename(stage, output) }
+          rescue RubyVow::Runtime::ProofBinding::StaleProofBinding => error
+            raise PublicationInvalidated.new("verified build runtime binding changed before publication",
+              reason_codes: ["RUNTIME_PROOF_BINDING_STALE"])
+          end
         rescue StandardError
           FileUtils.rm_rf(stage) if File.exist?(stage)
           raise
@@ -902,6 +916,7 @@ module RubyVow
       rescue StandardError => error
         emit({ schema: 3, status: "ERROR", errors: [{ code: "BUILD_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4, opts[:format])
       ensure
+        RubyVow::Runtime::ProofBinding.release!(runtime_binding) if runtime_binding
         publication_lock.close unless publication_lock.nil? || publication_lock.closed?
         begin
           File.delete(lock_path) if File.file?(lock_path) && File.binread(lock_path) == lock_token

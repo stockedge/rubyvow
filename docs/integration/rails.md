@@ -27,6 +27,30 @@ are not treated as pure. Rails itself remains an optional host dependency;
 requiring this adapter does not boot Rails, connect to a database, or start
 services.
 
+`RubyVow::Runtime::ProofBinding.capture(target:, dependencies:)` creates an
+in-process lease for explicitly named methods such as
+`DocumentPolicy.allowed?` and `Snapshot::Value#method_missing`. It binds the
+current class object, method definition identities, method lookup order, source
+file bytes, loaded gem specifications and loaded feature bytes, and the
+configured verifier environment. `guard(binding) { ... }` rechecks that lease
+before dispatch and raises `StaleProofBinding` after a class reload, method
+redefinition, prepend, listed callee change, loaded gem implementation change,
+or verifier environment change. Unresolved or autoload-only targets remain
+`UNKNOWN`. Bindings are in-process leases and do not survive a process restart.
+They retain exact method identities while live; call `release!` when the lease
+is no longer needed to drop those references. A released lease returns
+`UNKNOWN` if checked again.
+`capture_static(target:)` scans the loaded method source for direct calls to
+RubyVow methods and binds each resolved target. An unresolved RubyVow method
+call returns `UNKNOWN`. Calls through local values and non-RubyVow constants
+are outside this scan and still need an explicit dependency list when relevant.
+Dynamic or unlisted dispatch is not covered. Validation is an explicit check,
+not continuous monitoring, so a change between validation and use can still
+race. This runtime guard does not upgrade a static proof into a proof of all
+application execution. The verified build command uses this scan for its
+publication handler and rechecks the lease immediately before renaming staged
+output into place.
+
 `RubyVow::Rails::ActiveRecordTrace.capture` can wrap a block in the host
 ActiveRecord transaction and collect `sql.active_record` notifications. The
 supported SQL subset recognizes leading `SELECT`, `SHOW`, and `EXPLAIN` as
