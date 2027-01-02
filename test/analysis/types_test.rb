@@ -9,6 +9,7 @@ require_relative '../../lib/rubyvow/frontend/source'
 require_relative '../../lib/rubyvow/core'
 require_relative '../../lib/rubyvow/evidence_checker'
 require_relative '../../lib/rubyvow/runtime/boundary'
+require_relative 'rbs_input_replay_test'
 
 class RubyVowTypesTest < Minitest::Test
   TYPES = {

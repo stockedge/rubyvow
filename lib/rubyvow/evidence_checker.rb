@@ -91,9 +91,15 @@ module RubyVow
 
     # This intentionally uses Prism's tree directly. It does not consume the
     # producer's lowered methods, expected_keys, or path/obligation selection.
-    def expected_from_source(path)
-      source = File.binread(path).force_encoding(Encoding::UTF_8)
+    def expected_from_source(path, source_override: nil)
+      source = (source_override || File.binread(path)).dup.force_encoding(Encoding::UTF_8)
       raise "SOURCE_ENCODING" unless source.valid_encoding?
+      if File.extname(path) == '.rbvs'
+        parsed = RubyVow::Frontend::Source.new(path, source).parse
+        raise "SIDECAR_PARSE_ERROR" unless parsed.errors.empty? && parsed.implementation_source
+        generated = independent_inline_source_from_sidecar(parsed.methods)
+        return expected_from_source("#{path}.replay.rbv", source_override: generated)
+      end
       if source.match?(/^\s*(?:verified|total)\s+def\s+(?:self\.)?[A-Za-z_]\w*\s*\[/)
         view = generic_prism_view(source)
         raise "GENERIC_PRISM_INVENTORY_UNSUPPORTED" unless view
@@ -216,6 +222,30 @@ module RubyVow
       { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found + call_obligations,
         call_preconditions: call_obligations, contracts: contracts, bodies: bodies,
         proof_models: proof_models, coverage_inventory: expected_coverage_inventory(source) }
+    end
+
+    def independent_inline_source_from_sidecar(methods)
+      lines = ["# rubyvow: 2.0"]
+      Array(methods).each do |method|
+        class_name = method[:class_name].to_s
+        raise "SIDECAR_TARGET_UNSUPPORTED" if class_name.empty?
+        params = Array(method[:params]).map do |parameter|
+          "#{parameter[:name]}: #{parameter[:type]}"
+        end.join(', ')
+        receiver = method[:singleton] ? 'self.' : ''
+        lines << "class #{class_name}"
+        lines << "  #{method[:mode]} def #{receiver}#{method[:name]}(#{params}) -> #{method[:return_type]}"
+        Array(method[:clauses]).each do |clause|
+          kind = clause[:kind].to_s
+          text = clause[:text].to_s
+          text = "#{clause[:exception]} #{text}" if kind == 'ensures_on'
+          lines << "    #{kind}#{text.empty? ? '' : " #{text}"}"
+        end
+        lines << method[:body].to_s.lines.map { |line| "    #{line.chomp}" }
+        lines << '  end'
+        lines << 'end'
+      end
+      lines.flatten.join("\n") + "\n"
     end
 
     def generic_prism_view(source, require_generic: true)
@@ -1414,9 +1444,12 @@ module RubyVow
       expected = expected_from_source(path)
       errors = []
       adjacent_rbs = RubyVow::Analysis::RBSTypes.sidecar_path(path)
+      expected_rbs_input_paths = nil
       if adjacent_rbs && File.file?(adjacent_rbs)
         parsed_types = RubyVow::Frontend::Source.new(path, File.binread(path)).parse
-        rbs_check = RubyVow::Analysis::RBSTypes.check(File.binread(adjacent_rbs), parsed_types.methods)
+        implementation_source = parsed_types.implementation_source || (File.extname(path) == '.rb' ? File.binread(path) : nil)
+        rbs_check = RubyVow::Analysis::RBSTypes.check(File.binread(adjacent_rbs), parsed_types.methods,
+          implementation_source: implementation_source)
         errors.concat(Array(rbs_check[:errors]).map { |item| "RBS_REPLAY_#{item[:code]}" })
         expected_inputs = [File.expand_path(path)]
         if File.extname(path) == '.rbvs'
@@ -1429,6 +1462,7 @@ module RubyVow
         end
         expected_inputs << File.expand_path(generic_manifest) if constrained_generic && File.file?(generic_manifest)
         expected_inputs << File.expand_path(adjacent_rbs)
+        expected_rbs_input_paths = expected_inputs
         expected[:digest] = Digest::SHA256.hexdigest(expected_inputs.map do |input_path|
           "#{input_path}\0#{Digest::SHA256.file(input_path).hexdigest}"
         end.join("\n"))
@@ -1621,9 +1655,12 @@ module RubyVow
         rbs_inputs = Array(manifest).select { |item| item.is_a?(Hash) && item['path'].to_s.end_with?('.rbs') }
         if adjacent_rbs && File.file?(adjacent_rbs)
           expected_rbs_entries = rbs_inputs.select { |item| File.expand_path(item['path'].to_s) == File.expand_path(adjacent_rbs) }
+          file_entries = Array(manifest).reject { |item| item.is_a?(Hash) && item['path'].to_s.start_with?('rubyvow:') }
+          file_paths = file_entries.map { |item| item.is_a?(Hash) ? File.expand_path(item['path'].to_s) : nil }
           errors << "RBS_INPUT_MANIFEST_MISMATCH" unless expected_rbs_entries.length == 1 &&
             expected_rbs_entries.first['digest'] == Digest::SHA256.file(adjacent_rbs).hexdigest &&
-            Array(manifest).reject { |item| item.is_a?(Hash) && item['path'].to_s.start_with?('rubyvow:') }.last.equal?(expected_rbs_entries.first) && rbs_inputs.length == 1
+            file_entries.last.equal?(expected_rbs_entries.first) && rbs_inputs.length == 1 &&
+            file_paths == expected_rbs_input_paths
         elsif rbs_inputs.any?
           errors << "RBS_INPUT_MANIFEST_MISMATCH"
         end

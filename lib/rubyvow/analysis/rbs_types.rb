@@ -15,13 +15,14 @@ module RubyVow
         path.to_s.sub(/\.(?:rb|rbv|rbvs)\z/, '.rbs')
       end
 
-      def check(source, methods)
+      def check(source, methods, implementation_source: nil)
         require 'rbs'
         text = source.to_s.b.dup.force_encoding(Encoding::UTF_8)
         raise EncodingError, 'RBS input must be valid UTF-8' unless text.valid_encoding?
         _buffer, _comments, declarations = RBS::Parser.parse_signature(text)
         errors = []
         seen_targets = {}
+        implementation_methods = implementation_source ? implementation_method_index(implementation_source) : nil
         visit = lambda do |declaration, namespace|
           case declaration
           when RBS::AST::Declarations::Class, RBS::AST::Declarations::Module
@@ -40,7 +41,20 @@ module RubyVow
             end
             seen_targets[target] = true
             candidates = methods.select { |method| method[:target] == target }
-            next if candidates.empty? # RBS may describe unrelated runtime methods.
+            if candidates.empty?
+              if implementation_methods
+                implementation = implementation_methods[target]
+                if implementation.nil?
+                  errors << { code: 'RBS_SOURCE_METHOD_MISSING', message: "RBS method #{target} has no implementation in the adjacent Ruby source" }
+                  next
+                end
+                signature = declaration.overloads.first.method_type.type
+                if implementation != signature.required_positionals.length
+                  errors << { code: 'RBS_ARITY_MISMATCH', message: "RBS method #{target} has a different arity from the Ruby implementation" }
+                end
+              end
+              next
+            end
             if candidates.length != 1
               errors << { code: 'RBS_SOURCE_DUPLICATE_METHOD', message: "RubyVow method #{target} is declared more than once" }
               next
@@ -81,6 +95,36 @@ module RubyVow
       rescue StandardError => error
         code = defined?(RBS::ParsingError) && error.is_a?(RBS::ParsingError) || error.is_a?(EncodingError) ? 'RBS_PARSE_ERROR' : 'RBS_INPUT_ERROR'
         { errors: [{ code: code, message: error.message }], digest: Digest::SHA256.hexdigest(source.to_s.b), signature_count: 0 }
+      end
+
+      def implementation_method_index(source)
+        text = source.to_s.dup.force_encoding(Encoding::UTF_8)
+        raise EncodingError, 'Ruby implementation must be valid UTF-8' unless text.valid_encoding?
+        parsed = Prism.parse(text)
+        raise ArgumentError, 'Ruby implementation parse failed' unless parsed.success?
+        methods = {}
+        visit = lambda do |node, namespace|
+          return unless node.respond_to?(:type)
+          case node.type
+          when :class_node, :module_node
+            name = text.byteslice(node.constant_path.location.start_offset, node.constant_path.location.length)
+            child = namespace.empty? ? name : "#{namespace}::#{name}"
+            visit.call(node.body, child)
+          when :def_node
+            receiver = node.receiver ? '.' : '#'
+            target = "#{namespace}#{receiver}#{node.name}"
+            parameters = node.parameters
+            count = parameters.requireds.length + parameters.optionals.length + parameters.posts.length
+            count += parameters.keywords.length
+            count += 1 if parameters.keyword_rest
+            count += 1 if parameters.rest
+            methods[target] = count
+          else
+            node.compact_child_nodes.each { |child| visit.call(child, namespace) }
+          end
+        end
+        parsed.value.compact_child_nodes.each { |node| visit.call(node, '') }
+        methods
       end
 
       def type_name(type)

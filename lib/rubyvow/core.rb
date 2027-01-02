@@ -66,7 +66,7 @@ module RubyVow
       lib/rubyvow/runtime/services.rb lib/rubyvow/runtime/tasks.rb
       lib/rubyvow/frontend/source.rb
       lib/rubyvow/ir/expression.rb lib/rubyvow/ir/ruby_flow.rb lib/rubyvow/ir/relational.rb
-      lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/override_checker.rb
+      lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/rbs_types.rb lib/rubyvow/analysis/override_checker.rb
       lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
       lib/rubyvow/analysis/call_preconditions.rb
@@ -224,7 +224,8 @@ module RubyVow
                       end
       errors = source_errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
       if rbs_source
-        rbs_result = Analysis::RBSTypes.check(rbs_source, input.methods)
+        implementation_source = input.implementation_source || (File.extname(path) == '.rb' ? source : nil)
+        rbs_result = Analysis::RBSTypes.check(rbs_source, input.methods, implementation_source: implementation_source)
         errors.concat(rbs_result[:errors].map { |item| error(item[:code], item[:message], nil, nil).merge(file: File.expand_path(rbs_path)) })
       end
       override_source = input.implementation_source || source
