@@ -928,6 +928,10 @@ module RubyVow
       raise IR::ParseError, parsed.errors.map { |error| error[:message] }.join('; ') unless parsed.errors.empty?
       method = parsed.methods.find { |candidate| candidate[:target] == target }
       if method
+        declared_clauses = Array(method[:clauses])
+        effectful_kinds = %w[needs reads writes fails nondeterministic yields]
+        raise IR::ParseError, 'equivalence requires an explicitly pure method' unless declared_clauses.any? { |clause| clause[:kind] == 'pure' }
+        raise IR::ParseError, 'effectful methods require trace equivalence' if declared_clauses.any? { |clause| effectful_kinds.include?(clause[:kind].to_s) }
         raise IR::ParseError, 'equivalence supports only Integer parameters and results' unless
           method[:return_type] == 'Integer' && method[:params].all? { |parameter| parameter[:type] == 'Integer' }
         params = method[:params].map { |parameter| parameter[:name] }

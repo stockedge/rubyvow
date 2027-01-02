@@ -131,6 +131,18 @@ class T17SourceEquivalenceTest < Minitest::Test
     end
   end
 
+  def test_declared_effects_are_not_erased_by_return_value_equivalence
+    Dir.mktmpdir('rubyvow-t17-effectful') do |dir|
+      left_path = File.join(dir, 'left.rbv')
+      right_path = File.join(dir, 'right.rbv')
+      File.write(left_path, contracted_source('true', body: 'x', extra_clause: 'writes none'))
+      File.write(right_path, contracted_source('true', body: 'x', extra_clause: 'writes state'))
+      report = RubyVow::Core.equivalent(left_path, right_path, target_a: 'DomainRule.value', target_b: 'DomainRule.value')
+      assert_equal 'UNKNOWN', report[:status]
+      assert_includes report[:reason_codes], 'EQUIVALENCE_UNSUPPORTED'
+    end
+  end
+
   def test_unknown_domain_solver_result_is_not_reported_as_changed
     z3_class = RubyVow::Verification::Z3
     lean_class = RubyVow::Verification::Lean
@@ -153,12 +165,15 @@ class T17SourceEquivalenceTest < Minitest::Test
 
   private
 
-  def contracted_source(precondition, body: 'x', parameter: 'x', type: 'Integer')
+  def contracted_source(precondition, body: 'x', parameter: 'x', type: 'Integer', extra_clause: nil)
+    extra = extra_clause ? "          #{extra_clause}\n" : ''
     <<~RBV
       # rubyvow: 1
       class DomainRule
         verified def self.value(#{parameter}: #{type}) -> Integer
+          pure
           requires #{precondition}
+      #{extra.rstrip}
           ensures result == x
           #{body}
         end

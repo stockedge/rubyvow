@@ -40,6 +40,8 @@ class T16SpecDiffTest < Minitest::Test
       assert_equal "UNAPPROVED_CHANGE", report.fetch("status")
       assert_equal "x > 0", report.fetch("changes").first.fetch("old_claim")
       assert_equal "x >= 0", report.fetch("changes").first.fetch("new_claim")
+      assert_equal "input_domain_widened", report.fetch("changes").first.fetch("classification")
+      refute report.fetch("changes").first.fetch("review_required")
     ensure
       $stdout = previous
     end
@@ -64,6 +66,7 @@ class T16SpecDiffTest < Minitest::Test
       assert_equal ["APPROVAL_REQUIRED"], report.fetch("reason_codes")
       assert_equal "result == x", report.fetch("changes").first.fetch("old_claim")
       assert_equal "result == result", report.fetch("changes").first.fetch("new_claim")
+      assert_equal "guarantee_weakened", report.fetch("changes").first.fetch("classification")
       assert_equal lock_before, Digest::SHA256.file(lock_path).hexdigest
       assert_empty JSON.parse(File.read(lock_path)).fetch("approvals")
     ensure
@@ -72,12 +75,111 @@ class T16SpecDiffTest < Minitest::Test
   end
 
   def test_precondition_strengthening_is_reported_without_mutating_lock
-    assert_contract_change(source('result == x', requires: 'x >= 0'), source('result == x', requires: 'x > 0'), 'x >= 0', 'x > 0')
+    change = assert_contract_change(source('result == x', requires: 'x >= 0'), source('result == x', requires: 'x > 0'), 'x >= 0', 'x > 0')
+    assert_equal 'input_domain_narrowed', change.fetch('classification')
+  end
+
+  def test_effect_row_changes_are_part_of_the_specification_diff
+    need_change = assert_contract_change(source('result == x', extra: 'needs none', pure: false),
+      source('result == x', extra: 'needs network', pure: false), 'none', 'network')
+    assert_equal 'assumption_increase', need_change.fetch('classification')
+    write_change = assert_contract_change(source('result == x', extra: 'writes none', pure: false),
+      source('result == x', extra: 'writes database', pure: false), 'none', 'database')
+    assert_equal 'effect_expansion', write_change.fetch('classification')
+  end
+
+  def test_input_domain_signature_changes_are_reported
+    Dir.mktmpdir('rubyvow-t16-domain-signature') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      File.write(old_path, source('result == x'))
+      File.write(new_path, source('result == x', parameter_type: 'Bool'))
+      report = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: File.join(dir, 'approval.lock.json'))
+      change = report.fetch(:changes).find { |row| row.fetch('id').end_with?(':input_domain') }
+      assert_equal 'UNAPPROVED_CHANGE', report.fetch(:status)
+      refute_nil change
+      assert_includes change.fetch('old_claim'), 'Integer'
+      assert_includes change.fetch('new_claim'), 'Bool'
+      assert_equal 'input_domain_changed_requires_review', change.fetch('classification')
+      assert_equal true, change.fetch('review_required')
+    end
+  end
+
+  def test_exception_postcondition_type_changes_are_reported
+    Dir.mktmpdir('rubyvow-t16-exception-post') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      source = lambda do |exception|
+        <<~RBV
+          # rubyvow: 1
+          class Example
+            verified def self.value(x: Integer) -> Integer
+              fails #{exception}
+              ensures_on #{exception}, true
+              x
+            end
+          end
+        RBV
+      end
+      File.write(old_path, source.call('ArgumentError'))
+      File.write(new_path, source.call('TypeError'))
+      report = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: File.join(dir, 'approval.lock.json'))
+      assert_equal 'UNAPPROVED_CHANGE', report.fetch(:status)
+      assert report.fetch(:changes).any? { |row| row.fetch('id').include?('ensures_on') }
+    end
+  end
+
+  def test_unresolved_implication_is_explicit_and_requires_review
+    Dir.mktmpdir('rubyvow-t16-unknown-implication') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      File.write(old_path, source('result == x', requires: 'x == true', parameter_type: 'Bool'))
+      File.write(new_path, source('result == x', requires: 'x != true', parameter_type: 'Bool'))
+      report = RubyVow::SpecDiff.compare(old_path, new_path, approval_path: File.join(dir, 'approval.lock.json'))
+      change = report.fetch(:changes).find { |row| row.fetch('kind') == 'requires' }
+      assert_equal 'implication_unknown_requires_review', change.fetch('classification')
+      assert_equal true, change.fetch('review_required')
+      assert_includes report.fetch(:reason_codes), 'SPEC_CHANGE_REVIEW_REQUIRED'
+    end
+  end
+
+  def test_mode_changes_and_duplicate_inventory_targets_fail_closed_through_cli
+    Dir.mktmpdir('rubyvow-t16-mode') do |dir|
+      old_path = File.join(dir, 'old.rbv')
+      new_path = File.join(dir, 'new.rbv')
+      File.write(old_path, source('result == x'))
+      File.write(new_path, source('result == x', mode: 'total'))
+      out = StringIO.new
+      previous = $stdout
+      $stdout = out
+      code = RubyVow::CLI.run(['spec-diff', old_path, new_path, '--format', 'json'])
+      report = JSON.parse(out.string)
+      assert_equal 3, code
+      mode_change = report.fetch('changes').find { |row| row.fetch('kind') == 'mode' }
+      assert_equal 'verification_mode_changed_requires_review', mode_change.fetch('classification')
+
+      duplicate = File.join(dir, 'duplicate.rbv')
+      File.write(duplicate, source('result == x') + source('result == x'))
+      out.truncate(0)
+      out.rewind
+      code = RubyVow::CLI.run(['spec-diff', duplicate, duplicate, '--format', 'json'])
+      assert_equal 2, code
+      assert_equal 'ERROR', JSON.parse(out.string).fetch('status')
+    ensure
+      $stdout = previous
+    end
   end
 
   def test_guarantee_weakening_and_return_reversal_are_contract_changes
-    assert_contract_change(source('result == x'), source('result >= x'), 'result == x', 'result >= x')
+    change = assert_contract_change(source('result == x'), source('result >= x'), 'result == x', 'result >= x')
+    assert_equal 'guarantee_weakened', change.fetch('classification')
     assert_contract_change(source('result == x'), source('result == -x'), 'result == x', 'result == -x')
+  end
+
+  def test_duplicate_contract_ids_are_rejected_before_map_construction
+    rows = [{ 'id' => 'A#f:ensures', 'claim' => 'true' }, { 'id' => 'A#f:ensures', 'claim' => 'false' }]
+    error = assert_raises(ArgumentError) { RubyVow::SpecDiff.send(:unique_contract_map, rows) }
+    assert_includes error.message, 'duplicate contract inventory ids'
   end
 
   def test_spec_diff_ignores_body_only_changes_for_equiv_to_check
@@ -99,14 +201,17 @@ class T16SpecDiffTest < Minitest::Test
 
   private
 
-  def source(claim, requires: nil)
+  def source(claim, requires: nil, extra: nil, parameter_type: 'Integer', pure: true, mode: 'verified')
     requirement = requires ? "          requires #{requires}\n" : ""
+    extra_clause = extra ? "          #{extra}\n" : ""
+    pure_clause = pure ? "          pure\n" : ""
     <<~RUBY
       # rubyvow: 1
       class Example
-        verified def self.value(x: Integer) -> Integer
-          pure
+        #{mode} def self.value(x: #{parameter_type}) -> Integer
+      #{pure_clause.rstrip}
       #{requirement.rstrip}
+      #{extra_clause.rstrip}
           ensures #{claim}
           x
         end
@@ -128,6 +233,7 @@ class T16SpecDiffTest < Minitest::Test
       assert_equal 'UNAPPROVED_CHANGE', report[:status]
       assert_equal [old_claim, new_claim], [report.dig(:changes, 0, 'old_claim'), report.dig(:changes, 0, 'new_claim')]
       assert_equal lock_before, Digest::SHA256.file(lock_path).hexdigest
+      report.dig(:changes, 0)
     end
   end
 end
