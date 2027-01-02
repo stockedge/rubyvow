@@ -14,22 +14,22 @@ Plan target: full-spec
 | V01 | VERIFYING |
 <!-- RUBYVOW_PLAN_STATES_END -->
 
-## Initial implementation slice
+## Representative implementation and test coverage
 
 | Area | State | Evidence / limitation |
 |---|---|---|
-| Gem metadata and executable | Implemented, not accepted | Local build/install is rerun for this tree |
-| CLI status mapping | Implemented, tested independently | PROVED requires strict schema and independent checker flags |
-| Independent source coverage | Implemented and tamper tested | Prism derives verified/total targets and ensures claims; report keys, claims, and digests are independently compared |
-| Evidence schema 3 | Implemented fail-closed replay | Clean replay reruns supported suites; final proof replay still requires source reports and independent kernel acceptance |
-| Agent plan/status/next | Implemented | Plan lists all 97 required IDs; V00, V01, and T01 have evidence records in VERIFYING, and none is DONE |
-| Acceptance and replay | Implemented fail-closed | Supported suites report concrete run counts; unsupported gates remain in the denominator and cannot count as complete |
-| T01 ordinary Ruby pass-through | VERIFYING | The suite evidence records 2/2 checks with zero failures; independent review and approval remain outstanding |
-| Ruby parser, proof kernel, Rails integration | In progress elsewhere | Not represented as complete here |
+| Loop and scalar-state checks | Implemented as restricted source adapters | T27 covers the sum-loop forms and loop mutations; T28 covers the withdrawal example and failure-state controls. Their translated models retain stated source-lowering assumptions. |
+| Ownership and relation models | Implemented with explicit subsets | T29 covers source-derived ownership paths. T30 has SQLite/PostgreSQL integration gates; its database-backed gate requires the isolated local services and is not satisfied by model-only tests. |
+| Transaction, state-machine, concurrency, and effect checks | Mixed implementation and integration gates | T31 separates transaction model evidence from database execution. T32 and T34 require real Quint/Rails and PostgreSQL respectively. Missing environment prerequisites do not count as passed evidence. |
+| K correspondence and full-K release proof | Restricted and incomplete | T35 exercises supported K/source/IR cases. The FullK encoder does not cover all K syntax, nested control flow, or general call composition; these tests do not establish whole-language soundness. |
+| Synthesis, package monitoring, and LSP | Implemented within named scopes | T36 proposals are not auto-approved. T37 package integrity/monitor results are not contract proofs. T38 exercises the JSON-RPC and editor paths, including stale-document cases. |
+| Installed-gem reports and end-to-end scenarios | Implemented with protected evidence boundaries | T39 and T40 exercise installed-gem commands and scenarios. A T40 receipt covers its named tests; it does not alone establish the full cumulative regression suite. |
+| V01 capture and plan state | Capture remains unreviewed | V01 capture reports raw test counts and independently replayed consistency, but does not write or replace plan evidence, alter the ledger, or record approval. V00, V01, and T01 remain VERIFYING; no plan item is DONE. |
+| Full acceptance and clean replay | Not completed on this tree | Focused test coverage and saved reports are diagnostic. A fresh full-spec aggregate, clean replay, independent review, and approval are still required for plan completion. |
 
 ## Aggregate and replay
 
-Acceptance reports record observed suite and test counts, including unknown counts for unimplemented suites. A final aggregate and clean replay have not been rerun on the current tree. Local reports belong under ignored `artifacts/`; clean replay reruns supported suites and preserves unsupported gates in the result.
+Acceptance reports record observed suite and test counts, including unknown counts for unimplemented suites. The saved T35 and aggregate reports noted in [work/resume.md](work/resume.md) do not bind to the current source and plan digests, so they are not current-tree evidence. Local reports belong under ignored `artifacts/`; clean replay reruns supported suites and preserves unsupported gates in the result.
 
 ## Resume
 

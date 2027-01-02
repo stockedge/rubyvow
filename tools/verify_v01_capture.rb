@@ -34,15 +34,22 @@ module RubyVowV01CaptureChecker
       %w[source_sha256 report_sha256].each do |key|
         errors << "V01_COMPONENT_DIGEST" unless component[key].is_a?(String) && /\A[0-9a-f]{64}\z/.match?(component[key])
       end
-      begin
-        raw = Base64.strict_decode64(component.fetch("report_bytes_base64"))
-        errors << "V01_REPORT_DIGEST" unless Digest::SHA256.hexdigest(raw) == component["report_sha256"]
-        stdout = Base64.strict_decode64(component.fetch("stdout_bytes_base64"))
-        stderr = Base64.strict_decode64(component.fetch("stderr_bytes_base64"))
-        errors << "V01_REPORT_BYTES" unless raw == stdout + stderr
-        errors << "V01_REPORT_SEMANTICS" unless retained_report_matches?(component, stdout)
-      rescue StandardError
-        errors << "V01_REPORT_BYTES"
+      has_retained_bytes = %w[report_bytes_base64 stdout_bytes_base64 stderr_bytes_base64].all? do |key|
+        component[key].is_a?(String)
+      end
+      if has_retained_bytes
+        begin
+          raw = Base64.strict_decode64(component.fetch("report_bytes_base64"))
+          errors << "V01_REPORT_DIGEST" unless Digest::SHA256.hexdigest(raw) == component["report_sha256"]
+          stdout = Base64.strict_decode64(component.fetch("stdout_bytes_base64"))
+          stderr = Base64.strict_decode64(component.fetch("stderr_bytes_base64"))
+          errors << "V01_REPORT_BYTES" unless raw == stdout + stderr
+          errors << "V01_REPORT_SEMANTICS" unless retained_report_matches?(component, stdout)
+        rescue StandardError
+          errors << "V01_REPORT_BYTES"
+        end
+      else
+        errors << "V01_RETAINED_REPORT_BYTES_REQUIRED"
       end
     end
     expected_total = components.sum { |item| item.is_a?(Hash) && item["expected"].is_a?(Integer) ? item["expected"] : 0 }
@@ -105,9 +112,30 @@ module RubyVowV01CaptureChecker
       end
     }
     summary["independent_check"] = verify(summary, root: root)
-    summary["status"] = summary.dig("independent_check", "status") == "PASSED" ? "COMPLETE" : "INCOMPLETE"
-    summary["complete"] = summary["status"] == "COMPLETE"
+    summary["status"] = summary.dig("independent_check", "status") == "PASSED" ? "CAPTURED_UNREVIEWED" : "INCOMPLETE"
+    summary["complete"] = summary["status"] == "CAPTURED_UNREVIEWED"
+    summary["approved"] = false
+    summary["plan_state_effect"] = "NONE"
+    summary["authoritative"] = false
+    summary["capture_output_scope"] = "informational redacted capture; raw report bytes are omitted"
     summary
+  end
+
+  # Captured process output is retained in memory for independent semantic
+  # replay, but the CLI only emits hashes and normalized counts. Raw output can
+  # contain host paths, environment details, or other local data.
+  def public_summary(value)
+    case value
+    when Hash
+      value.each_with_object({}) do |(key, child), result|
+        next if key.to_s.end_with?("_bytes_base64")
+        result[key] = public_summary(child)
+      end
+    when Array
+      value.map { |child| public_summary(child) }
+    else
+      value
+    end
   end
 
   def capture_components(root)
@@ -155,13 +183,13 @@ module RubyVowV01CaptureChecker
     raise ArgumentError, "choose --capture or --input PATH" unless do_capture ^ !input.nil?
     if do_capture
       summary = capture
-      puts JSON.generate(summary)
+      puts JSON.generate(public_summary(summary))
       summary["complete"] ? 0 : 1
     else
       raise ArgumentError, "--input must be a file" unless File.file?(input)
       summary = JSON.parse(File.read(input), allow_duplicate_key: false)
       result = verify(summary)
-      puts JSON.generate(result)
+      puts JSON.generate(public_summary(result))
       result["status"] == "PASSED" ? 0 : 1
     end
   rescue StandardError => error

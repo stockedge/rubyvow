@@ -6,6 +6,8 @@ require "optparse"
 require "fileutils"
 require "open3"
 require "rbconfig"
+require "base64"
+require_relative "../tools/verify_v01_capture"
 
 module RubyVowEvidenceAudit
   module_function
@@ -262,7 +264,10 @@ module RubyVowEvidenceAudit
           "expected" => expected, "executed" => executed,
           "assertions" => count ? count[1].to_i : 0, "failed" => failed, "skipped" => skipped,
           "source_sha256" => source_digest,
-          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s),
+          "report_bytes_base64" => Base64.strict_encode64(stdout.to_s + stderr.to_s),
+          "stdout_bytes_base64" => Base64.strict_encode64(stdout.to_s),
+          "stderr_bytes_base64" => Base64.strict_encode64(stderr.to_s) }
       else
         report = JSON.parse(stdout)
         suite = Array(report["suites"]).find { |entry| entry["name"] == argv[3] }
@@ -281,22 +286,26 @@ module RubyVowEvidenceAudit
           "expected" => expected, "executed" => executed,
           "assertions" => suite && suite["assertions"] || 0, "failed" => failures, "skipped" => skipped,
           "source_sha256" => source_digest,
-          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+          "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s),
+          "report_bytes_base64" => Base64.strict_encode64(stdout.to_s + stderr.to_s),
+          "stdout_bytes_base64" => Base64.strict_encode64(stdout.to_s),
+          "stderr_bytes_base64" => Base64.strict_encode64(stderr.to_s) }
       end
     rescue JSON::ParserError, Errno::ENOENT
       { "criterion" => criterion, "status" => "ERROR", "exit_code" => 2,
         "expected" => 1, "executed" => 0, "assertions" => 0, "failed" => 1, "skipped" => 0,
-        "source_sha256" => nil, "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s) }
+        "source_sha256" => nil, "report_sha256" => Digest::SHA256.hexdigest(stdout.to_s + stderr.to_s),
+        "report_bytes_base64" => Base64.strict_encode64(stdout.to_s + stderr.to_s),
+        "stdout_bytes_base64" => Base64.strict_encode64(stdout.to_s),
+        "stderr_bytes_base64" => Base64.strict_encode64(stderr.to_s) }
     end
     observed = components.count { |component| component.fetch("status") == "TESTED" }
-    independent_check = { "status" => "NOT_RUN" }
-    complete = observed == commands.length && independent_check.fetch("status") == "PASSED"
+    independent_check = { "status" => "PENDING" }
     source_digests = components.map { |component| component["source_sha256"] }.compact
     summary = {
       "schema" => 1, "kind" => "task_evidence_summary", "item_id" => "V01",
       "command" => "ruby work/collect-evidence.rb --capture V01",
-      "status" => complete ? "TESTED" : "INCOMPLETE", "complete" => complete,
-      "exit_code" => complete ? 0 : 1,
+      "status" => "INCOMPLETE", "complete" => false,
       "source_sha256" => Digest::SHA256.hexdigest(JSON.generate(source_digests)),
       "components" => components,
       "obligations" => { "expected" => commands.length, "observed" => observed },
@@ -305,20 +314,16 @@ module RubyVowEvidenceAudit
       end,
       "independent_check" => independent_check
     }
-    relative = "work/evidence/V01.json"
-    evidence_path = File.join(root, relative)
-    FileUtils.mkdir_p(File.dirname(evidence_path))
-    write_lf(evidence_path, JSON.pretty_generate(summary) + "\n")
-    previous_state = item.fetch("state")
-    item["state"] = "VERIFYING" if item["state"] == "TODO"
-    item["evidence"] = { "path" => relative, "sha256" => Digest::SHA256.file(evidence_path).hexdigest,
-      "command" => summary.fetch("command"), "exit_code" => summary.fetch("exit_code"),
-      "expected_obligations" => commands.length, "observed_obligations" => observed }
-    write_lf(plan_path, JSON.pretty_generate(plan) + "\n")
-    update_ledger_states(root, plan.fetch("items"))
-    sanitize(summary.merge("plan_state_preserved" => previous_state == item.fetch("state") ? previous_state : item.fetch("state"),
-      "plan_state" => item.fetch("state"), "evidence_path" => relative,
-      "evidence_sha256" => item.fetch("evidence").fetch("sha256")))
+    independent_check = RubyVowV01CaptureChecker.verify(summary, root: root)
+    complete = observed == commands.length && independent_check.fetch("status") == "PASSED"
+    summary["independent_check"] = independent_check
+    summary["status"] = complete ? "CAPTURED_UNREVIEWED" : "INCOMPLETE"
+    summary["complete"] = complete
+    summary["exit_code"] = complete ? 0 : 1
+    summary["authoritative"] = false
+    summary["capture_output_scope"] = "informational redacted capture; raw report bytes are omitted"
+    sanitize(summary.merge("plan_state_preserved" => item.fetch("state"), "evidence_written" => false,
+      "ledger_written" => false, "old_evidence_preserved" => true))
   end
   private_class_method :capture_v01
 
@@ -339,7 +344,7 @@ module RubyVowEvidenceAudit
   private_class_method :update_ledger_states
 
   def sanitize(value)
-    value
+    RubyVowV01CaptureChecker.public_summary(value)
   end
   private_class_method :sanitize
 
