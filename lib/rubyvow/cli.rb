@@ -116,6 +116,7 @@ module RubyVow
                left_target: "call", right_target: "call",
                before: nil,
                target: nil, contract_repair: false, counterexamples: nil,
+               observations: nil,
                max_candidates: nil, pins: nil,
                verified: false, evidence: nil, manifest: nil, output: nil,
                store: File.expand_path("../../.rubyvow/spec-packages", __dir__), approval_lock: File.expand_path("../../.rubyvow/approval.lock.json", __dir__) }
@@ -136,6 +137,7 @@ module RubyVow
         o.on("--manifest PATH") { |v| opts[:effect_manifest] = v; opts[:manifest] = v }
         o.on("--output PATH") { |v| opts[:output] = v }
         o.on("--target NAME") { |v| opts[:target] = v }
+        o.on("--observations PATH") { |v| opts[:observations] = v }
         o.on("--repair") { opts[:contract_repair] = true }
         o.on("--counterexamples PATH") { |v| opts[:counterexamples] = v }
         o.on("--max-candidates INTEGER", Integer) { |v| opts[:max_candidates] = v }
@@ -157,10 +159,18 @@ module RubyVow
       if (command == "synthesize" && opts[:target]) || (command == "verify" && opts[:contract_repair])
         return contract_synthesis_command(command, args, opts)
       end
+      if opts[:observations] && command != "infer"
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "--observations is only valid with infer" }] }, 2, opts[:format])
+      end
+      if command == "infer" && (!opts[:observations] || !opts[:target])
+        return emit({ schema: 3, status: "ERROR", command: "infer",
+          errors: [{ code: "INFER_INPUT_REQUIRED", message: "infer requires --target and --observations JSON" }] }, 2, opts[:format])
+      end
       if opts[:property] && !%w[model-check counterexample].include?(command)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "PROPERTY_COMMAND", message: "--property is only supported by model-check and counterexample" }] }, 2, opts[:format])
       end
-      if opts[:contract_repair] || opts[:counterexamples] || opts[:pins] || opts[:max_candidates] || opts[:target]
+      if opts[:contract_repair] || opts[:counterexamples] || opts[:pins] ||
+          ((opts[:max_candidates] || opts[:target]) && command != "infer")
         return emit({ schema: 1, status: "ERROR", errors: [{ code: "CLI_ARGUMENT", message: "contract synthesis options require synthesize --target or verify --repair --target" }] }, 2, opts[:format])
       end
       if command == "synthesize" && args.first.to_s.downcase.end_with?(".rbv")
@@ -352,6 +362,10 @@ module RubyVow
       unless %w[check verify effects report proof-report assumptions infer spec-diff equiv].include?(command)
         return emit({ schema: 3, status: "ERROR", errors: [{ code: "COMMAND_INVALID", message: command }] }, 2, opts[:format])
       end
+      if command == "infer"
+        result, code = infer_from_observations(path, opts)
+        return emit(result, code, opts[:format])
+      end
       if command == "proof-report"
         proof_report = stringify_keys(RubyVow::Verification::FullKProof.release_report(path))
         proof_report["command"] = "proof-report"
@@ -460,6 +474,138 @@ module RubyVow
       rescue StandardError => e
         emit({ schema: 3, status: "ERROR", errors: [{ code: "CORE_FAILURE", message: "#{e.class}: #{e.message}" }] }, 4, opts[:format])
       end
+    end
+
+    # Infer a bounded, unapproved contract proposal from caller supplied
+    # observations. This path is intentionally offline: it parses the source
+    # and observation JSON but never loads or executes the application.
+    def self.infer_from_observations(path, opts)
+      source_bytes = File.binread(path)
+      source = source_bytes.dup.force_encoding(Encoding::UTF_8)
+      raise EncodingError, "source is not valid UTF-8" unless source.valid_encoding?
+      observation_path = opts.fetch(:observations)
+      raise ArgumentError, "observations file does not exist" unless File.file?(observation_path)
+      input = JSON.parse(File.read(observation_path, encoding: "UTF-8"), allow_duplicate_key: false)
+      raise ArgumentError, "observations must be a JSON object" unless input.is_a?(Hash)
+      rows = input["examples"] || input["observations"]
+      raise ArgumentError, "observations must contain an examples array" unless rows.is_a?(Array)
+      raise ArgumentError, "at least one observation is required" if rows.empty?
+      # Observation outcomes are deliberately not coerced. In particular an
+      # exception is not treated as false, since that would invent evidence.
+      normalized = rows.map.with_index do |row, index|
+        raise ArgumentError, "observation #{index} must be an object" unless row.is_a?(Hash)
+        raise ArgumentError, "observation #{index} must contain input" unless row.key?("input")
+        raise ArgumentError, "observation #{index} input must be an object" unless row["input"].is_a?(Hash)
+        if row.key?("exception") || row.key?("error") || (row.key?("outcome") && row["outcome"] != "returned")
+          return [{ schema: 1, status: "OBSERVATION_FAILURE", command: "infer", target: opts[:target],
+            approved: false, reason_codes: ["NONRETURN_OBSERVATION"],
+            failed_observation: { index: index, kind: row.key?("exception") || row.key?("error") ? "exception" : row["outcome"] } }, 1]
+        end
+        raise ArgumentError, "observation #{index} must contain expected for returned outcomes" unless row.key?("expected")
+        { input: row.fetch("input"), expected: row.fetch("expected") }
+      end
+      methods, parse_errors = infer_method_inventory(source)
+      unless parse_errors.empty?
+        raise ArgumentError, "source has Prism parse errors: #{parse_errors.map { |error| error.message }.join('; ')}"
+      end
+      target = opts.fetch(:target).to_s
+      matches = methods.select { |method| method.fetch(:target) == target }
+      raise ArgumentError, "target #{target} was not found in source" if matches.empty?
+      raise ArgumentError, "target #{target} has duplicate definitions" if matches.length > 1
+      parameter_names = matches.first.fetch(:parameters)
+      raise ArgumentError, "target has an unsupported parameter shape for observations" unless parameter_names
+      unless normalized.all? { |example| example.fetch(:input).keys.all? { |name| name.is_a?(String) } && example.fetch(:input).keys.sort == parameter_names.sort }
+        raise ArgumentError, "every observation input must contain exactly the target's parameters: #{parameter_names.join(', ')}"
+      end
+      allowed_value = ->(value) { value.is_a?(Integer) || value == true || value == false }
+      unless normalized.all? { |example| example.fetch(:input).values.all?(&allowed_value) && allowed_value.call(example.fetch(:expected)) }
+        raise ArgumentError, "observation values must be Integer or Bool"
+      end
+      value_kind = ->(value) { value.is_a?(Integer) ? :integer : :boolean }
+      unless parameter_names.all? do |name|
+        normalized.map { |example| value_kind.call(example.fetch(:input).fetch(name)) }.uniq.length == 1
+      end && normalized.map { |example| value_kind.call(example.fetch(:expected)) }.uniq.length == 1
+        raise ArgumentError, "observation parameter and result types must be consistent"
+      end
+      max_candidates = opts[:max_candidates] || 10_000
+      raise ArgumentError, "--max-candidates must be positive" unless max_candidates.positive?
+      synthesis = RubyVow::Analysis::OfflineSynthesis.new.synthesize(examples: normalized, max_candidates: max_candidates)
+      result = stringify_keys(synthesis)
+      result["schema"] = 1
+      result["command"] = "infer"
+      result["target"] = opts[:target]
+      result["approved"] = false
+      result["normative_approved"] = false
+      result["source_digest"] = Digest::SHA256.hexdigest(source_bytes)
+      result["observations_digest"] = Digest::SHA256.file(observation_path).hexdigest
+      result["evidence_kind"] = "finite_observations"
+      result["candidate_scope"] = "fixed_expression_grammar"
+      result["suggested_contracts"] = Array(result["candidates"]).map do |expression|
+        { "mode" => "suggested", "ensures" => "result == (#{expression})", "approved" => false }
+      end
+      code = case result["status"]
+             when "UNIQUE_CANDIDATE", "AMBIGUOUS" then 0
+             when "CONTRADICTORY_SPEC", "NO_CANDIDATE" then 1
+             when "UNKNOWN", "SEARCH_LIMIT" then 3
+             else 4
+             end
+      [result, code]
+    rescue JSON::ParserError, KeyError, ArgumentError, SystemCallError, EncodingError => error
+      [{ schema: 1, status: "ERROR", command: "infer",
+        errors: [{ code: "INFER_INPUT_INVALID", message: error.message }] }, 2]
+    rescue StandardError => error
+      [{ schema: 1, status: "ERROR", command: "infer",
+        errors: [{ code: "INFER_FAILURE", message: "#{error.class}: #{error.message}" }] }, 4]
+    end
+
+    # Independent, read-only Prism inventory for ordinary Ruby files. Only
+    # lexical class/module ownership and explicit singleton receivers are
+    # resolved; dynamic definitions are not guessed.
+    def self.infer_method_inventory(source)
+      parsed = Prism.parse(source)
+      errors = Array(parsed.errors)
+      methods = []
+      constant_name = lambda do |node|
+        case node
+        when Prism::ConstantReadNode then node.name.to_s
+        when Prism::ConstantPathNode
+          parent = node.parent ? constant_name.call(node.parent) : ""
+          [parent, node.name].compact.reject(&:empty?).join("::")
+        else nil
+        end
+      end
+      visit = lambda do |node, namespace|
+        case node
+        when Prism::ClassNode, Prism::ModuleNode
+          name = constant_name.call(node.constant_path)
+          current = name ? [namespace, name].compact.reject(&:empty?).join("::") : namespace
+          Array(node.body&.body).each { |child| visit.call(child, current) }
+        when Prism::DefNode
+          receiver = node.receiver
+          singleton = receiver.is_a?(Prism::SelfNode)
+          explicit_owner = receiver && !singleton ? constant_name.call(receiver) : nil
+          owner = explicit_owner || namespace
+          if owner && !owner.empty?
+            methods << { target: "#{owner}#{singleton || explicit_owner ? '.' : '#'}#{node.name}",
+              parameters: infer_parameter_names(node.parameters) }
+          end
+        else
+          Array(node.child_nodes).each { |child| visit.call(child, namespace) }
+        end
+      end
+      visit.call(parsed.value, nil)
+      [methods, errors]
+    end
+
+    def self.infer_parameter_names(parameters)
+      return [] unless parameters
+      return nil unless parameters.optionals.empty? && parameters.rest.nil? && parameters.posts.empty? &&
+        parameters.keyword_rest.nil? && parameters.block.nil? &&
+        parameters.keywords.all? { |parameter| parameter.class.name.end_with?("RequiredKeywordParameterNode") }
+      supported = parameters.requireds + parameters.keywords
+      supported.map do |parameter|
+        parameter.respond_to?(:name) ? parameter.name.to_s : nil
+      end.compact
     end
 
     def self.adjudicate(result)

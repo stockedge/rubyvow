@@ -17,6 +17,72 @@ class AcceptanceSummaryTest < Minitest::Test
     def success? = ok
   end
 
+  def test_local_suite_checkpoint_is_bound_to_source_test_and_target_mutations
+    Dir.mktmpdir("rubyvow-checkpoint-binding") do |root|
+      FileUtils.mkdir_p(File.join(root, "test/conformance"))
+      FileUtils.mkdir_p(File.join(root, "lib/rubyvow"))
+      test_path = File.join(root, "test/conformance/T01_test.rb")
+      File.write(test_path, "puts 'original test'\n")
+      File.write(File.join(root, "lib/rubyvow/source.rb"), "VALUE = 1\n")
+      File.write(File.join(root, "Gemfile.lock"), "DEPENDENCY VERSION 1\n")
+      first = RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+      assert_equal first, RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+      refute_equal first, RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "2.0", root: root)
+
+      checkpoint_dir = File.join(root, "checkpoints")
+      result = { name: "t01", status: "TESTED", expected: 1, executed: 1, failed: 0,
+        skipped: 0, exit_code: 0, output: "1 runs, 1 assertions, 0 failures, 0 errors, 0 skips" }
+      RubyVow::Acceptance.write_suite_checkpoint(checkpoint_dir, "t01", first, result)
+      assert_equal "t01", RubyVow::Acceptance.read_suite_checkpoint(checkpoint_dir, "t01", first)[:name]
+      refute RubyVow::Acceptance.read_suite_checkpoint(checkpoint_dir, "t01", "0" * 64)
+
+      File.write(test_path, "puts 'mutated test'\n")
+      mutated_test = RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+      refute_equal first, mutated_test
+      refute RubyVow::Acceptance.read_suite_checkpoint(checkpoint_dir, "t01", mutated_test)
+
+      File.write(File.join(root, "lib/rubyvow/source.rb"), "VALUE = 2\n")
+      mutated_source = RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+      refute_equal mutated_test, mutated_source
+
+      File.write(File.join(root, "Gemfile.lock"), "DEPENDENCY VERSION 2\n")
+      mutated_toolchain = RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+      refute_equal mutated_source, mutated_toolchain
+
+      original_lean = ENV["RUBYVOW_LEAN"]
+      begin
+        ENV["RUBYVOW_LEAN"] = "lean-checkpoint-mutant"
+        changed_environment = RubyVow::Acceptance.checkpoint_fingerprint("t01", target: "full-spec", root: root)
+        refute_equal mutated_toolchain, changed_environment
+      ensure
+        original_lean ? ENV["RUBYVOW_LEAN"] = original_lean : ENV.delete("RUBYVOW_LEAN")
+      end
+    end
+  end
+
+  def test_acceptance_cli_rejects_checkpoints_for_single_suite
+    root = RubyVow::Acceptance.repository_root
+    Dir.mktmpdir("rubyvow-checkpoint-cli") do |directory|
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, File.join(root, "bin/acceptance"),
+        "--suite", "t01", "--checkpoint-dir", directory)
+      assert_equal 2, status.exitstatus
+      assert_match(/available only for --all runs/, JSON.parse(stdout).dig("errors", 0, "message"))
+      assert_equal "", stderr
+    end
+  end
+
+  def test_final_assurance_validator_rejects_resumed_report_even_if_complete_is_tampered
+    summary = RubyVow::Acceptance.final_report_assurance
+    report = { "complete" => true, "status" => "PROVED", "local_diagnostic_resume" => true,
+      "final_report_assurance" => summary,
+      "final_report_assurance_digest" => RubyVow::Acceptance.final_report_assurance_digest(summary) }
+    refute RubyVow::Acceptance.validate_final_report_assurance!(report)
+
+    report.delete("local_diagnostic_resume")
+    report["suites"] = [{ "name" => "t01", "resumed" => true }]
+    refute RubyVow::Acceptance.validate_final_report_assurance!(report)
+  end
+
   def test_end_to_end_counts_only_outer_minitest_summary_after_embedded_child_output
     child_summary = "2 runs, 18 assertions, 0 failures, 0 errors, 0 skips"
     output = <<~TEXT
@@ -519,6 +585,7 @@ class AcceptanceSummaryTest < Minitest::Test
       test/plan_validation_test.rb
       test/cli_contract_synthesis_test.rb
       test/verification/rv39_solver_conflict_test.rb
+      test/cli_infer_test.rb
     ], RubyVow::Acceptance::CLI_TESTS
     assert_equal %w[
       test/core_test.rb

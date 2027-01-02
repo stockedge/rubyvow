@@ -105,6 +105,7 @@ module RubyVow
       test/plan_validation_test.rb
       test/cli_contract_synthesis_test.rb
       test/verification/rv39_solver_conflict_test.rb
+      test/cli_infer_test.rb
     ].freeze
     CORE_TESTS = %w[
       test/core_test.rb
@@ -196,8 +197,11 @@ module RubyVow
     end
 
     def self.validate_final_report_assurance!(report, root: repository_root)
+      return false unless report.is_a?(Hash)
+      return false if report["local_diagnostic_resume"] == true ||
+        Array(report["suites"]).any? { |suite| suite.is_a?(Hash) && (suite["resumed"] == true || suite[:resumed] == true) }
       expected = final_report_assurance(root: root)
-      return false unless report.is_a?(Hash) && report["final_report_assurance"] == expected
+      return false unless report["final_report_assurance"] == expected
       report["final_report_assurance_digest"] == final_report_assurance_digest(expected)
     rescue StandardError
       false
@@ -205,12 +209,15 @@ module RubyVow
 
     def self.run(argv)
       suite = nil; all = false; target = "full-spec"; output = nil; profile = nil
+      checkpoint_dir = nil; resume_checkpoints = false
       OptionParser.new do |o|
         o.on("--suite NAME") { |v| suite = v }
         o.on("--all") { all = true }
         o.on("--profile NAME") { |v| profile = v }
         o.on("--target VERSION") { |v| target = v }
         o.on("--output PATH") { |v| output = v }
+        o.on("--checkpoint-dir PATH", "Atomically save completed suites for local diagnostics") { |v| checkpoint_dir = v }
+        o.on("--resume-checkpoints", "Reuse matching local diagnostic suite checkpoints") { resume_checkpoints = true }
       end.parse!(argv)
       raise "profile must be base" if profile && profile != "base"
       raise "--profile base requires --all and cannot be combined with --suite" if profile == "base" && (!all || suite)
@@ -221,16 +228,33 @@ module RubyVow
       unknown = names - (SUITES + BASE_SUITES + SUITE_ALIASES)
       raise "unknown suite(s): #{unknown.join(', ')}" unless unknown.empty?
       names = names.map { |name| canonical_suite_name(name) }.uniq
+      raise "--resume-checkpoints requires --checkpoint-dir" if resume_checkpoints && !checkpoint_dir
+      raise "suite checkpoints are available only for --all runs" if checkpoint_dir && (!all || suite || profile)
+      if resume_checkpoints && %w[1 true yes].include?(ENV["RUBYVOW_ACCEPTANCE_AUTHORITATIVE"].to_s.downcase)
+        raise "checkpoint reuse is disabled for authoritative acceptance runs"
+      end
+      if resume_checkpoints && %w[1 true yes].include?(ENV["RUBYVOW_CLEAN_GATE"].to_s.downcase)
+        raise "checkpoint reuse is disabled for clean gates"
+      end
       results = names.map do |name|
-        if supported_suite?(name)
-          run_test_suite(name)
+        fingerprint = checkpoint_fingerprint(name, target: target) if checkpoint_dir
+        cached = read_suite_checkpoint(checkpoint_dir, name, fingerprint) if resume_checkpoints
+        if cached
+          cached.merge(resumed: true)
+        elsif supported_suite?(name)
+          result = run_test_suite(name)
+          write_suite_checkpoint(checkpoint_dir, name, fingerprint, result) if checkpoint_dir
+          result
         else
           is_test_id = name.match?(/\At\d{2}\z/)
-          { name: name, status: "UNSUPPORTED", expected: (is_test_id ? 1 : nil), executed: 0,
+          result = { name: name, status: "UNSUPPORTED", expected: (is_test_id ? 1 : nil), executed: 0,
             unexecuted_suites: 1, unexecuted_tests: (is_test_id ? 1 : nil), failed: 0, skipped: 1,
             reason: unsupported_suite_reason(name) }
+          write_suite_checkpoint(checkpoint_dir, name, fingerprint, result) if checkpoint_dir
+          result
         end
       end
+      diagnostic_resume = resume_checkpoints && results.any? { |r| r[:resumed] }
       code = if results.any? { |r| r[:failed].to_i.positive? }
                1
              elsif all && profile != "base"
@@ -238,10 +262,13 @@ module RubyVow
              else
                results.all? { |r| %w[TESTED PROVED].include?(r[:status]) } ? 0 : 3
              end
+      # Replayed checkpoints are useful for local recovery only. They can never
+      # turn a final or clean-gate invocation into an authoritative pass.
+      code = 3 if diagnostic_resume
       aggregate = code == 1 ? "REFUTED" : (results.all? { |r| r[:status] == "PROVED" } ? "PROVED" : (code.zero? ? "TESTED" : "UNKNOWN"))
       inventory = source_inventory
       assurance_summary = final_report_assurance
-      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: "full-spec", status: aggregate, complete: results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
+      report = { schema: 3, run_id: "local-#{Process.pid}-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}", target: "full-spec", status: (diagnostic_resume ? "UNKNOWN" : aggregate), complete: !diagnostic_resume && results.all? { |r| r[:failed].to_i.zero? && r[:skipped].to_i.zero? }, source_digest: source_inventory_digest(inventory), repository_manifest: inventory, repository_manifest_digest: source_inventory_digest(inventory), plan_digest: plan_digest, suites: results,
         final_report_assurance: assurance_summary,
         final_report_assurance_digest: final_report_assurance_digest(assurance_summary),
         totals: {
@@ -255,6 +282,8 @@ module RubyVow
           tests_failed: results.sum { |r| r[:failed].to_i },
           unknown_test_count_suites: results.count { |r| r[:status] == "UNSUPPORTED" && r[:expected].nil? }
         } }
+      report[:local_diagnostic_resume] = true if diagnostic_resume
+      report[:checkpoint_mode] = "fresh" if checkpoint_dir && !diagnostic_resume
       report[:profile] = "base" if profile == "base"
       if output
         atomic_write(output, JSON.pretty_generate(report) + "\n")
@@ -288,6 +317,84 @@ module RubyVow
       destination
     rescue Errno::EEXIST
       raise "acceptance output is locked by a concurrent writer: #{destination}"
+    end
+
+    # Local recovery checkpoints are deliberately separate from acceptance
+    # reports. Their key covers the full tracked source inventory, the exact
+    # suite test list, target, Ruby runtime and locked dependencies.
+    def self.checkpoint_fingerprint(name, target:, root: repository_root)
+      root = File.expand_path(root)
+      tests = suite_test_paths(name).map do |relative|
+        path = File.expand_path(relative, root)
+        { "path" => relative.tr("\\", "/"),
+          "sha256" => File.file?(path) ? Digest::SHA256.file(path).hexdigest : "MISSING" }
+      end
+      lock = File.join(root, "Gemfile.lock")
+      configured_tools = {
+        "ruby" => ENV.fetch("RUBYVOW_RUBY", RbConfig.ruby),
+        "lean" => ENV["RUBYVOW_LEAN"].to_s.empty? ? File.join(ENV.fetch("USERPROFILE", ""), ".elan", "toolchains", "leanprover--lean4---v4.37.1", "bin", "lean.exe") : ENV["RUBYVOW_LEAN"],
+        "z3" => ENV.fetch("RUBYVOW_Z3", "z3"),
+        "quint" => ENV.fetch("RUBYVOW_QUINT", "quint")
+      }
+      tools = configured_tools.transform_values { |command| executable_digest(command) }
+      safe_environment = %w[RUBYVOW_RUBY RUBYVOW_LEAN RUBYVOW_Z3 RUBYVOW_QUINT RUBYVOW_LEAN_TIMEOUT_SECONDS RUBYVOW_T37_ARTIFACT_DIR RUBYVOW_T37_GEM_HOME].to_h do |key|
+        value = ENV[key]
+        [key, value.nil? ? nil : Digest::SHA256.hexdigest(value)]
+      end
+      safe_environment["RUBYVOW_PG_URL_configured"] = !ENV["RUBYVOW_PG_URL"].to_s.empty?
+      identity = {
+        "schema" => 1, "suite" => name, "target" => target,
+        "source_inventory_digest" => source_inventory_digest(source_inventory(root: root)),
+        "tests" => tests,
+        "toolchain" => { "ruby" => RUBY_VERSION, "engine" => RUBY_ENGINE,
+          "engine_version" => RUBY_ENGINE_VERSION, "platform" => RUBY_PLATFORM,
+          "ruby_executable" => File.expand_path(RbConfig.ruby),
+          "gemfile_lock_sha256" => File.file?(lock) ? Digest::SHA256.file(lock).hexdigest : nil,
+          "executables" => tools, "environment" => safe_environment }
+      }
+      Digest::SHA256.hexdigest(JSON.generate(identity))
+    end
+
+    def self.executable_digest(command)
+      candidate = command.to_s
+      extensions = Gem.win_platform? ? (ENV.fetch("PATHEXT", ".EXE;.BAT;.CMD").split(";") + [""]) : [""]
+      candidates = if candidate.include?(File::SEPARATOR) || candidate.include?("/")
+                     extensions.map { |extension| candidate + extension }
+                   else
+                     ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).flat_map do |directory|
+                       extensions.map { |extension| File.join(directory, candidate + extension) }
+                     end
+                   end
+      path = candidates.find { |item| File.file?(item) && File.executable?(item) }
+      path ? Digest::SHA256.file(path).hexdigest : "MISSING"
+    rescue StandardError
+      "MISSING"
+    end
+
+    def self.checkpoint_path(directory, name)
+      File.join(File.expand_path(directory), "suite-#{name}.json")
+    end
+
+    def self.read_suite_checkpoint(directory, name, fingerprint)
+      path = checkpoint_path(directory, name)
+      return nil unless File.file?(path) && !File.symlink?(path)
+      record = JSON.parse(File.read(path), allow_duplicate_key: false)
+      return nil unless record.is_a?(Hash) && record["schema"] == 1 &&
+        record["suite"] == name && record["fingerprint"] == fingerprint
+      result = record["result"]
+      return nil unless result.is_a?(Hash) && result["name"] == name &&
+        %w[TESTED PROVED].include?(result["status"]) && result["failed"].to_i.zero? &&
+        result["skipped"].to_i.zero? && result["exit_code"].to_i.zero?
+      result.transform_keys(&:to_sym)
+    rescue StandardError
+      nil
+    end
+
+    def self.write_suite_checkpoint(directory, name, fingerprint, result)
+      return unless %w[TESTED PROVED].include?(result[:status]) && result[:failed].to_i.zero? &&
+        result[:skipped].to_i.zero? && result[:exit_code].to_i.zero?
+      record = { schema: 1, suite: name, fingerprint: fingerprint, result: result }
+      atomic_write(checkpoint_path(directory, name), JSON.pretty_generate(record) + "\n")
     end
 
     def self.run_test_suite(name)
