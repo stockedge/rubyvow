@@ -694,6 +694,94 @@ class FullKProofTest < Minitest::Test
     end
   end
 
+  def test_full_k_proves_nonrecursive_same_class_static_helper_calls_from_source
+    root = File.expand_path('../..', __dir__)
+    Dir.mktmpdir('rubyvow-full-k-static-call-', File.join(root, 'work')) do |directory|
+      path = File.join(directory, 'static_call.rbv')
+      source = <<~RBV
+        # rubyvow: 2.0
+        class Rv37StaticCall
+          verified def self.forward(value: Integer) -> Integer
+            pure
+            requires value >= 0
+            ensures result == value
+            Rv37StaticCall.identity(value)
+          end
+
+          def self.identity(value)
+            value
+          end
+        end
+      RBV
+      File.write(path, source, mode: 'wb')
+      proof = RubyVow::Verification::FullKProof.prove(path, lean_timeout_seconds: 90)
+      assert_equal 'PROVED', proof.fetch(:status), proof.fetch(:errors).inspect
+      assert_equal ['PROVED'], proof.fetch(:methods).map { |method| method.fetch(:status) }
+      assert proof.fetch(:methods).all? { |method| method.fetch(:bridge_status) == 'KERNEL_CHECKED' }
+
+      # The caller's proof binds to the helper body parsed from the same source.
+      # Changing that body invalidates the caller's source-derived postcondition.
+      changed = source.sub("    value\n  end\nend\n", "    value + 1\n  end\nend\n")
+      refute_equal source, changed
+      File.write(path, changed, mode: 'wb')
+      rejected = RubyVow::Verification::FullKProof.prove(path, lean_timeout_seconds: 90)
+      refute_equal 'PROVED', rejected.fetch(:status)
+      refute rejected.fetch(:methods).all? { |method| method.fetch(:status) == 'PROVED' }
+    end
+  end
+
+  def test_full_k_static_helper_resolution_rejects_ambiguous_redefinitions_and_dynamic_dispatch
+    duplicate = <<~RB
+      class Rv37HelperGuard
+        def self.identity(value); value; end
+        def self.identity(value); value + 1; end
+      end
+    RB
+    unsupported_redefinition = <<~RB
+      class Rv37HelperGuard
+        def self.identity(value); value; end
+        def self.identity(value); external(value); end
+      end
+    RB
+    dynamic_redefinition = <<~RB
+      class Rv37HelperGuard
+        def self.identity(value); value; end
+        define_singleton_method(:identity) { |value| value + 1 }
+      end
+    RB
+    visibility_change = <<~RB
+      class Rv37HelperGuard
+        def self.identity(value); value; end
+        private_class_method :identity
+      end
+    RB
+
+    [duplicate, unsupported_redefinition, dynamic_redefinition, visibility_change].each do |source|
+      helpers = RubyVow::Verification::FullKProof.prism_static_methods(source, 'Rv37HelperGuard.forward')
+      refute helpers.key?('identity'), 'ambiguous or dynamic helper resolution retained a stale implementation'
+    end
+  end
+
+  def test_full_k_static_helper_calls_reject_effectful_arguments_and_bodies
+    method = {
+      body: 'Rv37HelperGuard.identity(compute(value))', class_name: 'Rv37HelperGuard',
+      params: [{ name: 'value', type: 'Integer' }]
+    }
+    refute RubyVow::Verification::FullKProof.static_integer_helper_call?(method),
+      'effectful argument expression entered the inlined call slice'
+
+    source = <<~RB
+      class Rv37HelperGuard
+        def self.identity(value)
+          puts value
+          value
+        end
+      end
+    RB
+    helpers = RubyVow::Verification::FullKProof.prism_static_methods(source, 'Rv37HelperGuard.forward')
+    refute helpers.key?('identity'), 'effectful helper body entered the inlined call slice'
+  end
+
   def test_isolated_full_k_replay_rejects_nontrivial_withdraw_generated_return_mutation
     root = File.expand_path('../..', __dir__)
     path = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)

@@ -223,6 +223,7 @@ module RubyVow
         yield_count = 0
         block_failure = nil
         if block
+          raise LinearSourceUnsupported, 'yielding operation has no verified moved-resource ownership contract' if pending_moves.any?
           verified_callable = verify_callable_summary!(receiver, method, block.fetch('summary'))
           instructions = block.fetch('instructions')
           block_callback = proc do |*yielded|
@@ -244,9 +245,17 @@ module RubyVow
             end
           end
         end
+        consumption_summary = call[:consumption_summary]
+        if consumption_summary
+          raise LinearSourceUnsupported, 'verified consuming operation must receive exactly one moved resource' unless
+            pending_moves.length == 1 && args.length == 1
+          verified_callable = verify_consuming_callable!(receiver, method, consumption_summary)
+        end
         begin
           result = if block
             verified_callable.call(*args, &block_callback)
+          elsif consumption_summary
+            verified_callable.call(*args)
           else
             receiver.public_send(method, *args)
           end
@@ -303,6 +312,49 @@ module RubyVow
         callable
       rescue Errno::ENOENT, Errno::EACCES => error
         raise LinearSourceUnsupported, "cannot verify yielding callable source: #{error.message}"
+      end
+
+      def verify_consuming_callable!(receiver, method, summary)
+        receiver_name = receiver.is_a?(Module) ? receiver.name : receiver.class.name
+        raise LinearSourceUnsupported, 'consuming operation receiver differs from analyzed source' unless
+          receiver_name == summary.fetch('receiver_name') && !receiver_name.to_s.empty?
+        callable = receiver.method(method)
+        singleton = summary.fetch('singleton')
+        expected_owner = singleton ? receiver.singleton_class : receiver.class
+        raise LinearSourceUnsupported, 'consuming operation owner differs from analyzed source' unless
+          callable.owner.equal?(expected_owner)
+        location = callable.source_location
+        raise LinearSourceUnsupported, 'consuming operation has no Ruby source location' unless
+          location.is_a?(Array) && location.length == 2
+        path, line = location
+        real_path = File.realpath(path)
+        raise LinearSourceUnsupported, 'consuming operation source path changed after analysis' unless
+          real_path == summary.fetch('source_path')
+        raise LinearSourceUnsupported, 'consuming operation definition line changed after analysis' unless
+          line == summary.fetch('definition_line')
+        raise LinearSourceUnsupported, 'consuming operation source digest changed after analysis' unless
+          Digest::SHA256.file(real_path).hexdigest == summary.fetch('source_sha256')
+        analyzer = RubyVow::Analysis::LinearResources
+        record = { 'consumes_linear' => true, 'source_path' => real_path,
+          'target' => summary.fetch('target'), 'source_sha256' => summary.fetch('source_sha256') }
+        expected = analyzer.send(:consuming_operation_summary, summary.fetch('receiver_name'), method,
+          { "#{summary.fetch('receiver_name')}.#{method}" => record })
+        raise LinearSourceUnsupported, 'consuming operation source no longer has the analyzed direct-close shape' unless
+          expected == summary
+        iseq = defined?(RubyVM::InstructionSequence) && RubyVM::InstructionSequence.of(callable)
+        raise LinearSourceUnsupported, 'consuming operation bytecode is unavailable for independent binding' unless iseq
+        instructions = iseq.disasm.lines.filter_map do |line_text|
+          match = line_text.match(/^\s*\d+\s+([a-zA-Z0-9_]+)(?:\s+(.*?))?\s*$/)
+          match && [match[1], match[2].to_s]
+        end
+        opcodes = instructions.map(&:first)
+        unless opcodes == %w[getlocal_WC_0 opt_send_without_block leave] &&
+            instructions[1][1].match?(/mid:close, argc:0/)
+          raise LinearSourceUnsupported, 'loaded consuming operation is not the analyzed direct-close method'
+        end
+        callable
+      rescue Errno::ENOENT, Errno::EACCES => error
+        raise LinearSourceUnsupported, "cannot verify consuming operation source: #{error.message}"
       end
 
       def execute_block_scope(instructions)

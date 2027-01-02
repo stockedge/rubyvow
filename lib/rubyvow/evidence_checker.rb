@@ -1924,7 +1924,7 @@ module RubyVow
         return generic_parametric_failure("GENERIC_PARAMETRIC_THEOREM_MISMATCH:#{want['id']}") unless source == expected_source
         return generic_parametric_failure("GENERIC_PARAMETRIC_EVIDENCE_MISMATCH:#{want['id']}") unless
           evidence["projection"] == want.fetch("projected_name") && evidence["type_variable"] == want.fetch("type_name") &&
-          evidence["postcondition"] == slice(expected.fetch(:source), want.fetch("model").fetch("ensures")[want.fetch("id").split(":ensures:", 2).last.to_i - 1].location)
+          evidence["postcondition"] == Array(want.fetch("model").fetch("ensure_claims"))[want.fetch("id").split(":ensures:", 2).last.to_i - 1]
         checked = Verification::Lean.new.check(expected_source, timeout_seconds: lean_timeout || 90)
         return generic_parametric_failure("GENERIC_PARAMETRIC_KERNEL_REPLAY_FAILED:#{want['id']}") unless checked[:valid]
         return generic_parametric_failure("GENERIC_PARAMETRIC_AXIOMS_MISMATCH:#{want['id']}") unless

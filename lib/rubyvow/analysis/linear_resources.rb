@@ -286,6 +286,8 @@ module RubyVow
           if node.is_a?(Prism::CallNode) && node.block
             callable = operation_template(node, linear, allowed_operations)
             return failure('LINEAR_SOURCE_BLOCK', 'block call needs a statically resolved allowlisted operation') unless callable
+            return failure('LINEAR_SOURCE_OPAQUE_OWNERSHIP', 'move into a yielding call needs a separate verified ownership contract') if
+              callable[:args].any? { |argument| argument[:kind] == 'move' }
             summary = callable_yield_summary(callable[:receiver], callable[:method], allowed_operations)
             unless summary
               return refutation('RESOURCE_ESCAPE', 'linear resource is captured by an unverified block') if
@@ -376,6 +378,12 @@ module RubyVow
             end
             next
           end
+          if [Prism::GlobalVariableWriteNode, Prism::InstanceVariableWriteNode,
+              Prism::ClassVariableWriteNode, Prism::ConstantWriteNode, Prism::ConstantPathWriteNode].any? do |type|
+               node.is_a?(type)
+             end && references_linear_value?(node, linear)
+            return refutation('RESOURCE_ESCAPE', 'linear resource cannot be stored in global, instance, class, or constant state')
+          end
           if node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[defer errdefer].include?(node.name)
             inner = node.arguments&.arguments&.fetch(0, nil)
             return failure('LINEAR_SOURCE_DEFER', 'defer requires one static consuming operation') unless node.arguments&.arguments&.length == 1
@@ -435,9 +443,11 @@ module RubyVow
             return failure('LINEAR_SOURCE_MOVE_ARITY', 'one operation may move at most one linear resource') if moved.length > 1
             return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', 'deferred linear resource can only be borrowed before scope exit') if
               moved.any? { |arg| deferred.key?(arg[:name]) && deferred[arg[:name]] != 'errdefer' }
-            # A moved resource is consumed only when the operation completes.
-            # Its exceptional exit still owns the resource, so errdefer must
-            # remain armed on that path.
+            if moved.any?
+              summary = consuming_operation_summary(call.fetch(:receiver), call.fetch(:method), allowed_operations)
+              return failure('LINEAR_SOURCE_OPAQUE_OWNERSHIP', 'move to an ordinary call needs a source-bound direct-close consuming-operation contract') unless summary
+              call[:consumption_summary] = summary
+            end
             exception_events = normal_paths ? normal_paths.map(&:dup) : [events.dup]
             moved.each { |arg| emit.call({ 'op' => 'release', 'name' => arg.fetch(:name) }) }
             borrowed.each { |arg| emit.call({ 'op' => 'borrow', 'name' => arg.fetch(:name) }) }
@@ -564,6 +574,22 @@ module RubyVow
       end
       private_class_method :callable_operation_summaries
 
+      def consuming_operation_summaries(instructions)
+        Array(instructions).flat_map do |instruction|
+          summaries = []
+          call = instruction['call'] || instruction[:call]
+          summary = call.is_a?(Hash) ? (call['consumption_summary'] || call[:consumption_summary]) : nil
+          summaries << summary if summary.is_a?(Hash)
+          %w[then else body handler].each do |key|
+            summaries.concat(consuming_operation_summaries(instruction[key])) if instruction[key].is_a?(Array)
+          end
+          summaries.concat(consuming_operation_summaries(instruction.dig('block', 'instructions'))) if
+            instruction.dig('block', 'instructions').is_a?(Array)
+          summaries
+        end
+      end
+      private_class_method :consuming_operation_summaries
+
       # A yielded block has its own defer lifetime. Discharge those obligations
       # at block return so the enclosing method cannot mistake the cleanup for
       # a method-scope defer. The source-derived block path still records any
@@ -654,6 +680,54 @@ module RubyVow
         nil
       end
       private_class_method :callable_yield_summary
+
+      # A move may cross a call boundary only when the configured operation
+      # maps to a source-pinned method with one required resource parameter
+      # and a single direct close call. This deliberately excludes opaque
+      # forwarding, storage, branching, and callbacks.
+      def consuming_operation_summary(receiver, method, allowed_operations)
+        return nil unless allowed_operations.is_a?(Hash)
+        operation_name = "#{receiver}.#{method}"
+        record = allowed_operations[operation_name] || allowed_operations[operation_name.to_sym]
+        return nil unless record.is_a?(Hash) && (record['consumes_linear'] || record[:consumes_linear]) == true
+        source_path = record['source_path'] || record[:source_path]
+        target = record['target'] || record[:target]
+        expected_digest = record['source_sha256'] || record[:source_sha256]
+        return nil unless source_path.is_a?(String) && File.absolute_path(source_path) == source_path &&
+          target.is_a?(String) && [operation_name, "#{receiver}##{method}"].include?(target) &&
+          expected_digest.is_a?(String) && expected_digest.match?(/\A[0-9a-f]{64}\z/)
+        return nil if File.symlink?(source_path)
+        real_path = File.realpath(source_path)
+        return nil unless real_path == source_path && File.file?(real_path)
+        source = File.binread(real_path)
+        source_digest = Digest::SHA256.hexdigest(source)
+        return nil unless source_digest == expected_digest
+        parsed = Prism.parse(source)
+        return nil unless parsed.success?
+        nodes = callable_method_nodes(parsed.value, target)
+        return nil unless nodes.one?
+        method_node = nodes.first
+        parameters = method_node.parameters
+        required = parameters&.requireds || []
+        return nil unless required.length == 1 && parameters.optionals.empty? && parameters.rest.nil? &&
+          parameters.posts.empty? && parameters.keywords.empty? && parameters.keyword_rest.nil? && parameters.block.nil?
+        parameter = required.first
+        return nil unless parameter.is_a?(Prism::RequiredParameterNode)
+        body = method_node.body
+        return nil unless body.is_a?(Prism::StatementsNode) && body.body.length == 1
+        call = body.body.first
+        return nil unless call.is_a?(Prism::CallNode) && call.name == :close && call.arguments.nil? && !call.block &&
+          call.receiver.is_a?(Prism::LocalVariableReadNode) && call.receiver.name == parameter.name
+        owner, separator, = target.match(/\A(.*?)([.#])[^.#]+\z/)&.captures
+        return nil unless owner && separator
+        { 'target' => target, 'receiver_name' => owner, 'method' => method.to_s,
+          'singleton' => separator == '.', 'parameter_name' => parameter.name.to_s,
+          'source_path' => real_path, 'source_sha256' => source_digest,
+          'definition_line' => method_node.location.start_line }
+      rescue StandardError
+        nil
+      end
+      private_class_method :consuming_operation_summary
 
       def callable_method_nodes(root, target)
         match = target.to_s.match(/\A(?:(.*?)([.#]))?([^.#]+)\z/)
@@ -790,6 +864,7 @@ module RubyVow
         end
         return unknown(lowered[:code], lowered[:message], source: source) unless lowered[:status] == 'TESTED'
         callable_summaries = callable_operation_summaries(lowered.fetch(:instructions))
+        consuming_summaries = consuming_operation_summaries(lowered.fetch(:instructions))
         block_scope = if yield_summary
           'yield cardinality checked; caller block effects are not attributed or proven'
         elsif callable_summaries.any?
@@ -801,6 +876,9 @@ module RubyVow
           'linear_locals' => lowered[:linear_locals],
           'yield_count_summary' => yield_summary,
           'callable_operation_summaries' => callable_summaries,
+          'consuming_operation_summaries' => consuming_summaries,
+          'consumption_scope' => consuming_summaries.empty? ? nil :
+            'source-bound direct close is checked; the resource close method remains an external ownership boundary',
           'block_effect_scope' => block_scope
         )
       rescue StandardError => error

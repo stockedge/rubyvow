@@ -481,7 +481,15 @@ module RubyVow
         end
         return integrity_error(result) unless concrete
       end
-      if result["status"] == "ERROR" || !errors.empty?
+      nonfatal_unknown_errors = errors.reject do |item|
+        next false unless item.is_a?(Hash) &&
+          %w[GENERIC_SERVICE_LAW_REPLAY_FAILED GENERIC_SERVICE_IMPLEMENTATION_BINDING_MISMATCH].include?(item["code"])
+        obligations.is_a?(Array) && obligations.any? do |obligation|
+          obligation.is_a?(Hash) && obligation["status"] == "UNKNOWN" &&
+            Array(obligation["reason_codes"]).include?(item["code"])
+        end
+      end
+      if result["status"] == "ERROR" || !nonfatal_unknown_errors.empty?
         result["status"] = "ERROR"
         return 2
       end

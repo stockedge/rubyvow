@@ -334,39 +334,169 @@ class T42LinearCleanupTest < Minitest::Test
       allowed_operations: allowed).fetch("status")
   end
 
-  def test_explicit_consumption_commits_only_after_success_and_preserves_errdefer_on_failure
-    source = <<~RBV
+  def test_opaque_calls_cannot_claim_linear_consumption_or_store_a_moved_resource
+    Dir.mktmpdir("rubyvow-t42-consumer-") do |directory|
+      helper_path = File.join(directory, "consumer.rb")
+      File.write(helper_path, <<~RUBY)
+        module T42LinearConsumer
+          def self.consume(resource)
+            resource.close
+          end
+        end
+      RUBY
+      load helper_path
+      allowed = {
+        "T42LinearConsumer.consume" => {
+          "consumes_linear" => true,
+          "source_path" => helper_path,
+          "target" => "T42LinearConsumer.consume",
+          "source_sha256" => Digest::SHA256.file(helper_path).hexdigest
+        },
+        "Handles.close" => {}
+      }
+      source = <<~RBV
+        # rubyvow: 2.0
+        verified def consume(handle: linear Handle) -> Bool
+          errdefer Handles.close(move(handle))
+          T42LinearConsumer.consume(move(handle))
+          true
+        end
+      RBV
+      report = RubyVow::Analysis::LinearResources.analyze_source(source, allowed_operations: allowed)
+      assert_equal "TESTED", report.fetch("status"), report.inspect
+      consumer_summary = report.fetch("consuming_operation_summaries").fetch(0)
+      assert_equal "T42LinearConsumer.consume", consumer_summary.fetch("target")
+      assert_equal Digest::SHA256.file(helper_path).hexdigest, consumer_summary.fetch("source_sha256")
+      assert_match(/resource close method remains an external ownership boundary/, report.fetch("consumption_scope"))
+      exception_path = report.fetch("resource_cleanup_order").find { |path| path.first.fetch("outcome") == "exception" }
+      assert_equal ["handle"], exception_path.map { |item| item.fetch("resource") }
+      assert_equal "errdefer", exception_path.first.fetch("kind")
+
+      consume_events = []
+      handle = Object.new
+      handle.define_singleton_method(:close) { consume_events << :consume }
+      cleanup_events = []
+      handles = Object.new
+      handles.define_singleton_method(:close) { |value| cleanup_events << value }
+      assert_equal true, Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: handle, Handles: handles, T42LinearConsumer: T42LinearConsumer },
+        target: "consume", allowed_operations: allowed)
+      assert_equal [:consume], consume_events
+      assert_empty cleanup_events, "successful consumption cancels errdefer"
+
+      consume_events.clear
+      handle.define_singleton_method(:close) { consume_events << :consume; raise "consume failed" }
+      error = assert_raises(RuntimeError) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: handle, Handles: handles, T42LinearConsumer: T42LinearConsumer },
+          target: "consume", allowed_operations: allowed)
+      end
+      assert_equal "consume failed", error.message
+      assert_equal [:consume], consume_events
+      assert_equal [handle], cleanup_events
+
+      T42LinearConsumer.singleton_class.class_eval(
+        "def consume(resource); $rubyvow_t42_consumer_escape = resource; end", helper_path, 2)
+      identity_handle = Object.new
+      identity_error = assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(source,
+          bindings: { handle: identity_handle, Handles: handles, T42LinearConsumer: T42LinearConsumer },
+          target: "consume", allowed_operations: allowed)
+      end
+      assert_match(/not the analyzed direct-close method/, identity_error.message)
+      assert_nil $rubyvow_t42_consumer_escape, "same-path, same-line replacement must be rejected before it stores the resource"
+
+      opaque_source = source.sub("T42LinearConsumer.consume", "OpaqueStore.keep")
+      opaque = Object.new
+      stored = []
+      opaque.define_singleton_method(:keep) { |value| stored << value }
+      opaque_report = RubyVow::Analysis::LinearResources.analyze_source(opaque_source,
+        allowed_operations: ["OpaqueStore.keep", "Handles.close"])
+      assert_equal "UNKNOWN", opaque_report.fetch("status")
+      assert_equal "LINEAR_SOURCE_OPAQUE_OWNERSHIP", opaque_report.fetch("errors").first.fetch("code")
+      opaque_error = assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(opaque_source,
+          bindings: { handle: handle, Handles: handles, OpaqueStore: opaque }, target: "consume",
+          allowed_operations: ["OpaqueStore.keep", "Handles.close"])
+      end
+      assert_match(/source-bound direct-close/, opaque_error.message)
+      assert_empty stored
+
+      yielding_source = <<~RBV
+        # rubyvow: 2.0
+        verified def yield_owned(handle: linear Handle) -> Bool
+          OpaqueStore.with(move(handle)) do
+            true
+          end
+          true
+        end
+      RBV
+      yielding_report = RubyVow::Analysis::LinearResources.analyze_source(yielding_source,
+        allowed_operations: ["OpaqueStore.with"])
+      assert_equal "UNKNOWN", yielding_report.fetch("status")
+      assert_equal "LINEAR_SOURCE_OPAQUE_OWNERSHIP", yielding_report.fetch("errors").first.fetch("code")
+      assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(yielding_source,
+          bindings: { handle: Object.new, OpaqueStore: opaque }, target: "yield_owned",
+          allowed_operations: ["OpaqueStore.with"])
+      end
+      assert_empty stored, "yielding opaque call must not receive moved ownership"
+
+      borrowed_as_value = RubyVow::Analysis::LinearResources.analyze_source(
+        opaque_source.sub("OpaqueStore.keep(move(handle))", "OpaqueStore.keep(handle)"),
+        allowed_operations: ["OpaqueStore.keep", "Handles.close"])
+      assert_equal "REFUTED", borrowed_as_value.fetch("status")
+      assert_includes borrowed_as_value.fetch("errors").map { |item| item.fetch("code") }, "RESOURCE_ESCAPE"
+
+      File.write(helper_path, File.read(helper_path).sub("resource.close", "$rubyvow_t42_consumer_escape = resource"))
+      stale_allowlist = allowed.merge("T42LinearConsumer.consume" => allowed.fetch("T42LinearConsumer.consume").merge(
+        "source_sha256" => Digest::SHA256.file(helper_path).hexdigest))
+      stale_report = RubyVow::Analysis::LinearResources.analyze_source(source, allowed_operations: stale_allowlist)
+      assert_equal "UNKNOWN", stale_report.fetch("status"), "source storage is not a consuming implementation"
+      assert_equal "LINEAR_SOURCE_OPAQUE_OWNERSHIP", stale_report.fetch("errors").first.fetch("code")
+    ensure
+      Object.send(:remove_const, :T42LinearConsumer) if Object.const_defined?(:T42LinearConsumer, false)
+      $rubyvow_t42_consumer_escape = nil
+    end
+
+    global_source = <<~RBV
       # rubyvow: 2.0
-      verified def consume(handle: linear Handle) -> Bool
-        errdefer Handles.close(move(handle))
-        Handles.consume(move(handle))
+      verified def leak(handle: linear Handle) -> Bool
+        $rubyvow_t42_escape_probe = handle
         true
       end
     RBV
-    allowed = %w[Handles.consume Handles.close]
-    report = RubyVow::Analysis::LinearResources.analyze_source(source, allowed_operations: allowed)
-    assert_equal "TESTED", report.fetch("status"), report.inspect
-    exceptional = report.fetch("resource_cleanup_order").find { |path| path.first.fetch("outcome") == "exception" }
-    assert_equal ["handle"], exceptional.map { |item| item.fetch("resource") }
-    assert_equal "errdefer", exceptional.first.fetch("kind")
-
-    events = []
-    handles = Object.new
-    handles.define_singleton_method(:consume) { |_value| events << :consume; raise "consume failed" }
-    handles.define_singleton_method(:close) { |value| events << [:close, value] }
-    handle = Object.new
-    error = assert_raises(RuntimeError) do
-      Runtime::LinearScope.new.execute_source(source,
-        bindings: { handle: handle, Handles: handles }, target: "consume", allowed_operations: allowed)
+    global_report = RubyVow::Analysis::LinearResources.analyze_source(global_source)
+    assert_equal "REFUTED", global_report.fetch("status"), global_report.inspect
+    assert_equal "RESOURCE_ESCAPE", global_report.fetch("errors").first.fetch("code")
+    ["@rubyvow_t42_escape_probe", "@@rubyvow_t42_escape_probe"].each do |target|
+      stored_source = global_source.sub("$rubyvow_t42_escape_probe", target)
+      stored_report = RubyVow::Analysis::LinearResources.analyze_source(stored_source)
+      assert_equal "REFUTED", stored_report.fetch("status"), stored_report.inspect
+      assert_equal "RESOURCE_ESCAPE", stored_report.fetch("errors").first.fetch("code")
     end
-    assert_equal "consume failed", error.message
-    assert_equal [:consume, [:close, handle]], events
+    previous_global = $rubyvow_t42_escape_probe
+    begin
+      global_error = assert_raises(Runtime::LinearSourceUnsupported) do
+        Runtime::LinearScope.new.execute_source(global_source, bindings: { handle: Object.new }, target: "leak")
+      end
+      assert_match(/linear resource cannot be stored/, global_error.message)
+      assert_nil $rubyvow_t42_escape_probe if previous_global.nil?
+      assert_equal previous_global, $rubyvow_t42_escape_probe unless previous_global.nil?
+    ensure
+      $rubyvow_t42_escape_probe = previous_global
+    end
 
-    events.clear
-    handles.define_singleton_method(:consume) { |_value| events << :consume; :ok }
-    assert_equal true, Runtime::LinearScope.new.execute_source(source,
-      bindings: { handle: handle, Handles: handles }, target: "consume", allowed_operations: allowed)
-    assert_equal [:consume], events
+    cleanup = "# rubyvow: 2.0\nverified def close(handle: linear Handle) -> Bool\n  defer Handles.close(move(handle))\n  true\nend\n"
+    close_events = []
+    handles = Object.new
+    handles.define_singleton_method(:close) { |value| close_events << value }
+    cleanup_handle = Object.new
+    assert_equal "TESTED", RubyVow::Analysis::LinearResources.analyze_source(cleanup,
+      allowed_operations: ["Handles.close"]).fetch("status")
+    assert_equal true, Runtime::LinearScope.new.execute_source(cleanup,
+      bindings: { handle: cleanup_handle, Handles: handles }, target: "close", allowed_operations: ["Handles.close"])
+    assert_equal [cleanup_handle], close_events
   end
 
   def test_malformed_or_unallowlisted_resource_source_fails_closed
