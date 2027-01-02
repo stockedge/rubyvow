@@ -6,11 +6,42 @@ module RubyVow
     # multiplicity and models SQL WHERE truth (only true rows survive).
     module Relational
       TYPES = {
-        "Integer" => ->(value) { value.is_a?(Integer) },
-        "Bool" => ->(value) { value == true || value == false },
-        "String" => ->(value) { value.is_a?(String) }
+        "Integer" => ->(value) { primitive_instance?(value, Integer) },
+        "Bool" => ->(value) { boolean_value?(value) },
+        "String" => ->(value) { primitive_instance?(value, String) }
       }.freeze
       module_function
+
+      # Relation values cross an input boundary. Do not ask an untrusted
+      # object's overridable `is_a?`, `==`, or `nil?` methods whether it is a
+      # primitive. Use VM primitive identity/type checks and copy String
+      # subclasses into a base String before the model observes them.
+      def primitive_instance?(value, type)
+        Object.instance_method(:is_a?).bind_call(value, type)
+      rescue TypeError
+        false
+      end
+
+      def identical?(value, expected)
+        BasicObject.instance_method(:equal?).bind_call(value, expected)
+      rescue TypeError
+        false
+      end
+
+      def nil_value?(value)
+        identical?(value, nil)
+      end
+
+      def boolean_value?(value)
+        identical?(value, true) || identical?(value, false)
+      end
+
+      def normalize_typed_value(type, value)
+        return nil if nil_value?(value)
+        valid = TYPES.fetch(type.to_s).call(value)
+        raise TypeError, "expected #{type}" unless valid
+        type.to_s == "String" ? String.new(value).freeze : value
+      end
 
       class Schema
         attr_reader :name, :columns, :primary_key, :unique_keys, :foreign_keys
@@ -50,10 +81,12 @@ module RubyVow
           raise ArgumentError, "#{name} row is missing columns: #{missing.join(', ')}" unless missing.empty?
           columns.each do |column, attributes|
             value = normalized.fetch(column)
-            next if value.nil? && attributes[:nullable]
-            raise TypeError, "#{name}.#{column} cannot be NULL" if value.nil?
-            valid = Relational::TYPES.fetch(attributes[:type]).call(value)
-            raise TypeError, "#{name}.#{column} expects #{attributes[:type]}" unless valid
+            if Relational.nil_value?(value)
+              raise TypeError, "#{name}.#{column} cannot be NULL" unless attributes[:nullable]
+              normalized[column] = nil
+              next
+            end
+            normalized[column] = Relational.normalize_typed_value(attributes[:type], value)
           end
           normalized.freeze
         end
@@ -80,7 +113,7 @@ module RubyVow
           raise TypeError, "expected Relational::Schema" unless schema.is_a?(Schema)
           @schema = schema
           @references = references.transform_keys(&:to_s)
-          @rows = rows.map { |row| schema.validate_row!(row) }
+          @rows = rows.map { |row| schema.validate_row!(row) }.freeze
           validate_constraints!(@rows)
         end
 
@@ -119,7 +152,7 @@ module RubyVow
             indices.include?(index) ? schema.validate_row!(row.merge(updates)) : row
           end
           validate_constraints!(candidate)
-          @rows = candidate
+          @rows = candidate.freeze
           indices.length
         end
       end
@@ -128,8 +161,10 @@ module RubyVow
         attr_reader :table, :predicates
 
         def initialize(table, predicates = [])
+          raise TypeError, "expected Relational::Table" unless Relational.primitive_instance?(table, Table)
+          raise TypeError, "relation predicates must be an Array" unless Relational.primitive_instance?(predicates, Array)
           @table = table
-          @predicates = predicates.freeze
+          @predicates = Array.new(predicates).map { |predicate| normalize_predicate(predicate) }.freeze
           freeze
         end
 
@@ -139,9 +174,16 @@ module RubyVow
           check_columns!(normalized.keys)
           normalized.each do |column, expected|
             type = table.schema.columns.fetch(column).fetch(:type)
-            if !expected.nil? && !Relational::TYPES.fetch(type).call(expected)
-              raise TypeError, "#{table.schema.name}.#{column} where value expects #{type}"
-            end
+            expected = if Relational.nil_value?(expected)
+                         nil
+                       else
+                         begin
+                           Relational.normalize_typed_value(type, expected)
+                         rescue TypeError
+                           raise TypeError, "#{table.schema.name}.#{column} where value expects #{type}"
+                         end
+                       end
+            normalized[column] = expected
           end
           self.class.new(table, predicates + normalized.map { |column, expected| [:eq, column, expected].freeze })
         end
@@ -159,14 +201,19 @@ module RubyVow
         end
 
         def parameters
-          predicates.filter_map { |predicate| predicate[2] if predicate[0] == :eq && predicate[2].is_a?(Parameter) }.uniq(&:name).freeze
+          predicates.filter_map do |predicate|
+            predicate[2] if predicate[0] == :eq && Relational.primitive_instance?(predicate[2], Parameter)
+          end.uniq(&:name).freeze
         end
 
         def where_range(column, minimum: nil, maximum: nil, exclusive: false)
           column = column.to_s
           check_columns!([column])
           raise TypeError, "range predicate requires Integer column" unless table.schema.columns.fetch(column).fetch(:type) == "Integer"
-          [minimum, maximum].compact.each { |bound| raise TypeError, "range bound must be Integer" unless bound.is_a?(Integer) }
+          [minimum, maximum].each do |bound|
+            next if Relational.nil_value?(bound)
+            raise TypeError, "range bound must be Integer" unless Relational::TYPES.fetch("Integer").call(bound)
+          end
           self.class.new(table, predicates + [[:range, column, minimum, maximum, !!exclusive].freeze])
         end
 
@@ -237,6 +284,58 @@ module RubyVow
 
         private
 
+        def normalize_predicate(predicate)
+          unless Relational.primitive_instance?(predicate, Array)
+            raise TypeError, "relation predicate must be a nonempty Array"
+          end
+          predicate = Array.new(predicate)
+          raise TypeError, "relation predicate must be a nonempty Array" if predicate.empty?
+          operation = predicate.fetch(0)
+          column = predicate.fetch(1)
+          unless Relational.primitive_instance?(column, String) || Relational.primitive_instance?(column, Symbol)
+            raise TypeError, "relation predicate column must be a String or Symbol"
+          end
+          column = if Relational.primitive_instance?(column, Symbol)
+                     Symbol.instance_method(:to_s).bind_call(column)
+                   else
+                     String.new(column)
+                   end
+          raise ArgumentError, "unknown column in relation predicate" unless table.schema.columns.key?(column)
+          attributes = table.schema.columns.fetch(column)
+          case operation
+          when :eq
+            raise ArgumentError, "equality predicate must have three fields" unless predicate.length == 3
+            value = predicate.fetch(2)
+            if Relational.primitive_instance?(value, Parameter)
+              unless value.type == attributes.fetch(:type) && value.nullable == attributes.fetch(:nullable)
+                raise TypeError, "relation parameter #{value.name} differs from its column type"
+              end
+            elsif !Relational.nil_value?(value)
+              value = Relational.normalize_typed_value(attributes.fetch(:type), value)
+            else
+              value = nil
+            end
+            [:eq, column.freeze, value].freeze
+          when :range
+            raise ArgumentError, "range predicate must have five fields" unless predicate.length == 5
+            raise TypeError, "range predicate requires Integer column" unless attributes.fetch(:type) == "Integer"
+            minimum = normalize_range_bound(predicate.fetch(2))
+            maximum = normalize_range_bound(predicate.fetch(3))
+            exclusive = predicate.fetch(4)
+            raise TypeError, "range exclusivity must be Bool" unless Relational.boolean_value?(exclusive)
+            [:range, column.freeze, minimum, maximum, exclusive].freeze
+          else
+            raise ArgumentError, "unsupported relation predicate"
+          end
+        rescue IndexError
+          raise ArgumentError, "relation predicate is incomplete"
+        end
+
+        def normalize_range_bound(value)
+          return nil if Relational.nil_value?(value)
+          Relational.normalize_typed_value("Integer", value)
+        end
+
         def check_columns!(names)
           unknown = names - table.schema.columns.keys
           raise ArgumentError, "unknown columns for #{table.schema.name}: #{unknown.join(', ')}" unless unknown.empty?
@@ -256,17 +355,18 @@ module RubyVow
           case predicate[0]
           when :eq
             _op, column, expected = predicate
-            if expected.is_a?(Parameter)
+            if Relational.primitive_instance?(expected, Parameter)
               expected = parameters.fetch(expected.name)
-              valid = expected.nil? ? predicate[2].nullable : Relational::TYPES.fetch(predicate[2].type).call(expected)
+              valid = Relational.nil_value?(expected) ? predicate[2].nullable : Relational::TYPES.fetch(predicate[2].type).call(expected)
               raise TypeError, "relation parameter #{predicate[2].name} expects #{predicate[2].type}" unless valid
+              expected = Relational.normalize_typed_value(predicate[2].type, expected) unless Relational.nil_value?(expected)
             end
             value = row.fetch(column)
-            expected.nil? ? value.nil? : (!value.nil? && value == expected)
+            Relational.nil_value?(expected) ? Relational.nil_value?(value) : (!Relational.nil_value?(value) && value == expected)
           when :range
             _op, column, minimum, maximum, exclusive = predicate
             value = row.fetch(column)
-            next_false = value.nil?
+            next_false = Relational.nil_value?(value)
             next_false ||= minimum && (exclusive ? value <= minimum : value < minimum)
             next_false ||= maximum && (exclusive ? value >= maximum : value > maximum)
             !next_false
@@ -290,8 +390,9 @@ module RubyVow
             parameter = self.parameters.find { |item| item.name == name }
             key = values.key?(name) ? name : name.to_sym
             value = values.fetch(key)
-            valid = value.nil? ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
+            valid = Relational.nil_value?(value) ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
             raise TypeError, "relation parameter #{name} expects #{parameter.type}" unless valid
+            value = Relational.normalize_typed_value(parameter.type, value) unless Relational.nil_value?(value)
             [name, value]
           end
         end
@@ -314,7 +415,7 @@ module RubyVow
         LEAN_TYPES = { "Integer" => "Int", "Bool" => "Bool", "String" => "String" }.freeze
 
         def initialize(relation:, claim_column:, parameter_name:)
-          raise TypeError, "expected Relational::Relation" unless relation.is_a?(Relation)
+          raise TypeError, "expected Relational::Relation" unless Relational.primitive_instance?(relation, Relation)
           @relation = relation
           @schema = relation.table.schema
           @claim_column = claim_column.to_s
@@ -383,7 +484,7 @@ module RubyVow
         def preservation_theorem
           claim_index = @relation.predicates.index do |predicate|
             predicate[0] == :eq && predicate[1] == @claim_column &&
-              predicate[2].is_a?(Parameter) && predicate[2].name == @claim_parameter.name
+              Relational.primitive_instance?(predicate[2], Parameter) && predicate[2].name == @claim_parameter.name
           end
           parameters = parameter_binders
           theorem_args = [parameters, "(rows : List Rv18Row)", "(row : Rv18Row)",
@@ -433,8 +534,9 @@ module RubyVow
             key = values.key?(parameter.name) ? parameter.name : parameter.name.to_sym
             raise ArgumentError, "missing Lean model parameter #{parameter.name}" unless values.key?(key)
             value = values.fetch(key)
-            valid = value.nil? ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
+            valid = Relational.nil_value?(value) ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
             raise TypeError, "Lean model parameter #{parameter.name} expects #{parameter.type}" unless valid
+            value = Relational.normalize_typed_value(parameter.type, value) unless Relational.nil_value?(value)
             [parameter.name, value]
           end
         end
@@ -443,7 +545,7 @@ module RubyVow
           case predicate[0]
           when :eq
             _operation, column, expected = predicate
-            value = if expected.is_a?(Parameter)
+            value = if Relational.primitive_instance?(expected, Parameter)
                       raise TypeError, "unregistered relation parameter #{expected.name}" unless @parameters.any? { |item| item.name == expected.name && item.type == expected.type }
                       lean_parameter_name(expected)
                     else
@@ -453,8 +555,8 @@ module RubyVow
           when :range
             _operation, column, minimum, maximum, exclusive = predicate
             clauses = []
-            clauses << "decide (#{lean_value(minimum, @schema.columns.fetch(column))} #{exclusive ? "<" : "≤"} row.#{field_name(column)})" unless minimum.nil?
-            clauses << "decide (row.#{field_name(column)} #{exclusive ? "<" : "≤"} #{lean_value(maximum, @schema.columns.fetch(column))})" unless maximum.nil?
+            clauses << "decide (#{lean_value(minimum, @schema.columns.fetch(column))} #{exclusive ? "<" : "≤"} row.#{field_name(column)})" unless Relational.nil_value?(minimum)
+            clauses << "decide (row.#{field_name(column)} #{exclusive ? "<" : "≤"} #{lean_value(maximum, @schema.columns.fetch(column))})" unless Relational.nil_value?(maximum)
             clauses.empty? ? "true" : clauses.join(" && ")
           end
         end
@@ -471,6 +573,11 @@ module RubyVow
         end
 
         def lean_value(value, attributes)
+          value = if Relational.nil_value?(value)
+                    nil
+                  else
+                    Relational.normalize_typed_value(attributes.fetch(:type), value)
+                  end
           type = LEAN_TYPES.fetch(attributes.fetch(:type))
           value_source = case value
                          when nil then "none"
@@ -478,14 +585,14 @@ module RubyVow
                          when true then "true"
                          when false then "false"
                          when String
-                           chars = value.codepoints.map { |codepoint| "Char.ofNat #{codepoint}" }.join(", ")
+                           chars = String.instance_method(:codepoints).bind_call(value).map { |codepoint| "Char.ofNat #{codepoint}" }.join(", ")
                            value.empty? ? "\"\"" : "String.ofList [#{chars}]"
                          else raise TypeError, "unsupported Lean model literal #{value.class}"
                          end
           if attributes.fetch(:nullable)
-            value.nil? ? "(none : Option #{type})" : "(some #{value_source} : Option #{type})"
+            Relational.nil_value?(value) ? "(none : Option #{type})" : "(some #{value_source} : Option #{type})"
           else
-            raise TypeError, "nil for non-null Lean field" if value.nil?
+            raise TypeError, "nil for non-null Lean field" if Relational.nil_value?(value)
             value_source
           end
         end
