@@ -545,15 +545,20 @@ module RubyVow
           clauses = []
           j += 1
           while j < lines.length && lines[j].strip != 'end'
-            text = lines[j].strip
+            clause_line = j + 1
+            text, j, closed = logical_contract_text(lines, j)
+            text = text.strip
+            unless closed
+              errors << { code: 'UNTERMINATED_CONTRACT_EXPRESSION', message: 'Parenthesized contract expression is not closed', line: clause_line, column: 0 }
+            end
             if text == 'pure'
-              clauses << { kind: 'pure', text: '', line: j + 1 }
-            elsif (c = parse_effect_clause(text, j + 1, errors))
+              clauses << { kind: 'pure', text: '', line: clause_line }
+            elsif (c = parse_effect_clause(text, clause_line, errors))
               clauses << c
             elsif (c = text.match(/\A(requires|ensures)\s+(.+)\z/))
-              clauses << { kind: c[1], text: c[2], line: j + 1 }
+              clauses << { kind: c[1], text: c[2], line: clause_line }
             elsif !text.empty? && !text.start_with?('#')
-              errors << { code: 'UNSUPPORTED_CLAUSE', message: "Unsupported sidecar clause: #{text}", line: j + 1, column: 0 }
+              errors << { code: 'UNSUPPORTED_CLAUSE', message: "Unsupported sidecar clause: #{text}", line: clause_line, column: 0 }
             end
             j += 1
           end
@@ -652,15 +657,20 @@ module RubyVow
           clauses = []
           cursor = line_no + 1
           while comments[cursor]&.match(/^\s*#\s*@/)
-            content = comments[cursor].sub(/^\s*#\s*@/, '').strip
+            clause_line = cursor
+            content, cursor, closed = logical_comment_contract_text(comments, cursor)
+            content = content.strip
+            unless closed
+              errors << { code: 'UNTERMINATED_CONTRACT_EXPRESSION', message: 'Parenthesized contract expression is not closed', line: clause_line, column: 0 }
+            end
             if content == 'pure'
-              clauses << { kind: 'pure', text: '', line: cursor }
-            elsif (c = parse_effect_clause(content, cursor, errors))
+              clauses << { kind: 'pure', text: '', line: clause_line }
+            elsif (c = parse_effect_clause(content, clause_line, errors))
               clauses << c
             elsif (c = content.match(/\A(requires|ensures)\s+(.+)\z/))
-              clauses << { kind: c[1], text: c[2], line: cursor }
+              clauses << { kind: c[1], text: c[2], line: clause_line }
             else
-              errors << { code: 'UNKNOWN_CLAUSE', message: "Unrecognized comment contract clause #{content.split.first}", line: cursor, column: 0 }
+              errors << { code: 'UNKNOWN_CLAUSE', message: "Unrecognized comment contract clause #{content.split.first}", line: clause_line, column: 0 }
             end
             cursor += 1
           end
@@ -1001,6 +1011,7 @@ module RubyVow
           return [nil, start, err('UNSUPPORTED_TYPES', 'The verification kernel supports Integer and Bool parameters and results', start, 0)]
         end
         clauses = []
+        contract_error = nil
         body = []
         body_control_depth = 0
         i = header_end + 1
@@ -1030,10 +1041,22 @@ module RubyVow
             c = parse_effect_clause(text, i + 1, effect_errors = [])
             return [nil, i, effect_errors.first] if effect_errors.any?
             clauses << c if c
-          elsif (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases)\s+(.+)\z/))
-            clauses << { kind: c[1], text: c[2], line: i + 1 }
-          elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
-            clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: i + 1 }
+          elsif text.match?(/\A(?:requires|ensures|ensures_commit|ensures_rollback|decreases|ensures_on)\b/)
+            clause_line = i + 1
+            text, clause_end, closed = logical_contract_text(lines, i)
+            text = text.strip
+            unless closed
+              contract_error ||= err('UNTERMINATED_CONTRACT_EXPRESSION', 'Parenthesized contract expression is not closed', i, 0)
+            end
+            if (c = text.match(/\A(requires|ensures|ensures_commit|ensures_rollback|decreases)\s+(.+)\z/))
+              clauses << { kind: c[1], text: c[2], line: clause_line }
+            elsif (c = text.match(/\Aensures_on\s+([A-Z]\w*(?:::[A-Z]\w*)*)\s*,\s*(.+)\z/))
+              clauses << { kind: 'ensures_on', exception: c[1], text: c[2], line: clause_line }
+            else
+              raw_body_line = lines[i]
+              body << { text: text, line: clause_line, column: raw_body_line.bytesize - raw_body_line.lstrip.bytesize }
+            end
+            i = clause_end
           elsif text == 'no_raise'
             clauses << { kind: 'no_raise', text: '', line: i + 1 }
           elsif text.match?(/\Aensuers\b/)
@@ -1056,7 +1079,7 @@ module RubyVow
         return [nil, i, pure_errors.first] if pure_errors.any?
         return [nil, i, err('CONTRADICTORY_EXIT_DECLARATION', 'no_raise cannot be combined with fails', start, 0)] if clauses.any? { |c| c[:kind] == 'no_raise' } && clauses.any? { |c| c[:kind] == 'fails' && c[:text] != 'none' }
         exception_only = clauses.any? { |c| c[:kind] == 'fails' && c[:text] != 'none' } && clauses.any? { |c| c[:kind] == 'ensures_on' }
-        return [nil, i, err('MISSING_ENSURES', 'A verified method needs ensures or a complete exception-only contract', start, 0)] unless clauses.any? { |c| c[:kind] == 'ensures' } || exception_only
+        return [nil, i, err('MISSING_ENSURES', 'A verified method needs ensures or a complete exception-only contract', start, 0)] unless contract_error || clauses.any? { |c| c[:kind] == 'ensures' } || exception_only
         if exception_only
           failures = clauses.select { |c| c[:kind] == 'fails' && c[:text] != 'none' }.flat_map { |c| c[:text].split(',').map(&:strip) }
           exception_posts = clauses.select { |c| c[:kind] == 'ensures_on' }.map { |c| c[:exception] }
@@ -1103,7 +1126,7 @@ module RubyVow
             params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership), types: @types || {}, records: @records || {}, exceptions: @exceptions || {}, specfuns: @specfuns || {}, clauses: clauses, body: body.first[:text],
             body_line: body.first[:line], header_line: start + 1, header_end_line: header_end + 1,
             header_location: header_location, parameter_locations: parameter_locations,
-            type_parameters: generic_parameters, service_constraints: service_constraints }, i, nil
+            type_parameters: generic_parameters, service_constraints: service_constraints }, i, contract_error
         ]
       end
 
@@ -1189,6 +1212,90 @@ module RubyVow
           return nil
         end
         { kind: kind, text: names.join(','), line: line }
+      end
+
+      # Parentheses make an expression clause one logical clause across
+      # physical lines. Prism tokens preserve lexical boundaries, so a `)`
+      # inside a string or comment cannot close the expression.
+      def logical_contract_text(lines, start_index)
+        text = lines[start_index].to_s.strip
+        balance = contract_parenthesis_balance(text)
+        finish = start_index
+        return [text, finish, true] unless balance.positive?
+        return [text, finish, false] unless contract_closes_before_end?(lines, start_index, balance)
+        while balance.positive? && finish + 1 < lines.length
+          following = lines[finish + 1].to_s
+          break if following.strip == 'end'
+          break if finish > start_index && !contract_continuation?(text, following.strip)
+          finish += 1
+          part = following.strip
+          text = join_contract_fragments(text, part)
+          balance += contract_parenthesis_balance(part)
+        end
+        [text, finish, balance <= 0]
+      end
+
+      def logical_comment_contract_text(comments, start_line)
+        first = comments.fetch(start_line).sub(/^\s*#\s*@/, '').strip
+        text = first
+        balance = contract_parenthesis_balance(first)
+        finish = start_line
+        return [text, finish, true] unless balance.positive?
+        while balance.positive?
+          raw = comments[finish + 1]
+          break unless raw&.match?(/^\s*#(?:\s|$)/)
+          part = raw.sub(/^\s*#\s?/, '').strip
+          break if part.start_with?('@')
+          break if finish > start_line && !contract_continuation?(text, part)
+          finish += 1
+          text = join_contract_fragments(text, part)
+          balance += contract_parenthesis_balance(part)
+        end
+        [text, finish, balance <= 0]
+      end
+
+      def contract_closes_before_end?(lines, start_index, balance)
+        index = start_index + 1
+        while index < lines.length
+          text = lines[index].to_s.strip
+          return false if text == 'end' || text.match?(/\A(?:pure|no_raise|requires|ensures|ensures_commit|ensures_rollback|decreases|ensures_on|needs|reads|writes|fails)\b/)
+          balance += contract_parenthesis_balance(text)
+          return true if balance <= 0
+          index += 1
+        end
+        false
+      end
+
+      def contract_parenthesis_balance(text)
+        Prism.lex(text.to_s).value.reduce(0) do |balance, (token, _state)|
+          case token.type
+          when :PARENTHESIS_LEFT_PARENTHESES, :PARENTHESIS_LEFT_GROUPING, :PARENTHESIS_LEFT then balance + 1
+          when :PARENTHESIS_RIGHT then balance - 1
+          else balance
+          end
+        end
+      rescue StandardError
+        0
+      end
+
+      def join_contract_fragments(left, right)
+        left = left.rstrip
+        separator = left.end_with?('(') || right.start_with?(')') ? '' : ' '
+        "#{left}#{separator}#{right}"
+      end
+
+      def contract_continuation?(previous, following)
+        previous_tokens = Prism.lex(previous.to_s).value.map(&:first).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+        following_tokens = Prism.lex(following.to_s).value.map(&:first).reject { |token| %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type) }
+        return true if previous_tokens.empty? || following_tokens.empty?
+        previous_token = previous_tokens.last
+        following_token = following_tokens.first
+        open_paren = %i[PARENTHESIS_LEFT_PARENTHESES PARENTHESIS_LEFT_GROUPING PARENTHESIS_LEFT].include?(previous_token.type)
+        starts_operator = %w[&& || and or == != < > <= >= + - * / % ** & | ^ << >> , . ? : )].include?(following_token.value.to_s)
+        ends_operator = %w[&& || and or == != < > <= >= + - * / % ** & | ^ << >> , . ? :].include?(previous_token.value.to_s)
+        open_paren || starts_operator || ends_operator
+      rescue StandardError
+        false
       end
     end
 

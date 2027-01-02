@@ -264,6 +264,24 @@ module RubyVow
            clause_tokens.first&.type == :IDENTIFIER && clause_tokens.first.value == clause_word && directive_shape
           remove[cursor + 1] = true
           cursor += 1
+          balance = contract_parenthesis_balance(clause_tokens)
+          if balance.positive? && !contract_closes_before_end?(lines, token_by_line, cursor, balance)
+            raise ArgumentError, "unterminated parenthesized contract expression at line #{header_line}"
+          end
+          previous_tokens = clause_tokens
+          while balance.positive? && cursor < lines.length && lines[cursor].strip != "end"
+            continuation_tokens = Array(token_by_line[cursor + 1]).reject do |token|
+              %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type)
+            end
+            if !continuation_tokens.empty? && !contract_continuation_tokens?(previous_tokens, continuation_tokens)
+              raise ArgumentError, "unterminated parenthesized contract expression at line #{cursor}"
+            end
+            balance += contract_parenthesis_balance(continuation_tokens)
+            remove[cursor + 1] = true unless continuation_tokens.empty?
+            previous_tokens = continuation_tokens unless continuation_tokens.empty?
+            cursor += 1
+          end
+          raise ArgumentError, "unterminated parenthesized contract expression at line #{header_line}" if balance.positive?
         else
           # Extension clauses precede the Ruby body. Once executable Ruby
           # starts, keyword-like identifiers belong to that body.
@@ -272,6 +290,39 @@ module RubyVow
       end
       raise ArgumentError, "method at line #{header_line} has no closing end" if cursor >= lines.length
       cursor
+    end
+
+    def contract_parenthesis_balance(tokens)
+      tokens.reduce(0) do |balance, token|
+        case token.type
+        when :PARENTHESIS_LEFT_PARENTHESES, :PARENTHESIS_LEFT_GROUPING, :PARENTHESIS_LEFT then balance + 1
+        when :PARENTHESIS_RIGHT then balance - 1
+        else balance
+        end
+      end
+    end
+
+    def contract_closes_before_end?(lines, token_by_line, cursor, balance)
+      while cursor < lines.length
+        text = lines[cursor].strip
+        return false if text == "end" || text.match?(/\A(?:pure|no_raise|requires|ensures|ensures_commit|ensures_rollback|decreases|ensures_on|needs|reads|writes|fails)\b/)
+        tokens = Array(token_by_line[cursor + 1]).reject do |token|
+          %i[NEWLINE IGNORED_NEWLINE COMMENT EOF].include?(token.type)
+        end
+        balance += contract_parenthesis_balance(tokens)
+        return true if balance <= 0
+        cursor += 1
+      end
+      false
+    end
+
+    def contract_continuation_tokens?(previous_tokens, following_tokens)
+      previous = previous_tokens.last
+      following = following_tokens.first
+      return true unless previous && following
+      return true if %i[PARENTHESIS_LEFT_PARENTHESES PARENTHESIS_LEFT_GROUPING PARENTHESIS_LEFT].include?(previous.type)
+      operator_values = %w[&& || and or == != < > <= >= + - * / % ** & | ^ << >> , . ? :]
+      operator_values.include?(previous.value.to_s) || operator_values.include?(following.value.to_s) || following.value.to_s == ')'
     end
 
     # Runtime implementations for top-level RubyVow declarations. Every
