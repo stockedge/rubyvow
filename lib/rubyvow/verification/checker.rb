@@ -3,6 +3,7 @@
 require 'digest'
 require_relative '../analysis/yield_counts'
 require_relative '../ir/ruby_flow'
+require_relative '../build'
 
 module RubyVow
   module Verification
@@ -497,14 +498,38 @@ module RubyVow
       def source_control_flow
         body = @method[:body].to_s
         return nil if @method[:unsupported_body] && !@method[:control_flow_supported]
-        return nil unless body.match?(/\breturn\b|\b(?:if|unless)\b|\A\s*begin\b/m)
+        has_static_helper_call = begin
+          parsed_body = Prism.parse(body)
+          class_name = @method[:target].to_s.split(/[.#]/, 2).first
+          found = false
+          visit = lambda do |node|
+            if node.is_a?(Prism::CallNode) && node.receiver.is_a?(Prism::ConstantReadNode) &&
+               node.receiver.name.to_s == class_name
+              found = true
+            end
+            node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+          end
+          visit.call(parsed_body.value) if parsed_body.success?
+          found
+        end
+        return nil unless has_static_helper_call || body.match?(/\breturn\b|\b(?:if|unless)\b|\A\s*begin\b/m)
         return nil unless @method[:params].any?
         method_name = @method[:target].to_s.split(/[.#]/).last
         return nil unless method_name&.match?(/\A[a-z_]\w*[!?=]?\z/)
         parameters = @method[:params].map { |parameter| parameter[:name] }
         synthetic_target = "RubyVowFlow.#{method_name}"
         synthetic = "class RubyVowFlow\n  def self.#{method_name}(#{parameters.join(', ')})\n#{body.lines.map { |line| "    #{line}" }.join}  end\nend\n"
-        flow = IR::RubyFlow.from_source(synthetic, synthetic_target)
+        flow_source = if has_static_helper_call
+                        candidate = @source.to_s
+                        unless Prism.parse(candidate).success?
+                          candidate = Build.erase(@path, candidate, File.basename(@path.to_s).sub(/\.rbv\z/, '.rb')).first
+                        end
+                        candidate
+                      else
+                        synthetic
+                      end
+        flow_target = has_static_helper_call ? @method[:target].to_s : synthetic_target
+        flow = IR::RubyFlow.from_source(flow_source, flow_target)
         return nil unless flow.params == parameters
         flow
       rescue IR::ParseError, StandardError

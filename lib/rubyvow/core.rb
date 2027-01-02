@@ -284,12 +284,14 @@ module RubyVow
         next unless method[:mode] == 'verified' || method[:mode] == 'total'
         next if Array(method[:type_parameters]).any?
         result = Verification::Checker.new(method, digest, path, transaction_model: transaction_model,
-                                           transaction_input: transaction_input, source: checker_source, backend: backend).run
+                                           transaction_input: transaction_input,
+                                           source: checker_source || input.implementation_source || source, backend: backend).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
       end
       unless invalid_type_graph || state_class_source || loop_source
-        obligations.concat(Analysis::CallPreconditions.new(methods: input.methods, source: source,
+        obligations.concat(Analysis::CallPreconditions.new(methods: input.methods,
+          source: input.implementation_source || source,
           source_digest: digest).run)
       end
       generic_result = generic_service_checks(input.methods, generic_manifest_source, digest, path,

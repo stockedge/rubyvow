@@ -456,7 +456,7 @@ module RubyVow
               statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name)
             end
             lowered_control_body = independent_control_body(executable_statements)
-            proof_models[target] = { "parameters" => parameters, "requires" => requires, "ensures" => ensures,
+            proof_models[target] = { "target" => target, "parameters" => parameters, "requires" => requires, "ensures" => ensures,
               "ensure_claims" => statements.filter_map do |statement|
                 next unless statement.type == :call_node && statement.name == :ensures
                 expression = Array(statement.arguments&.arguments).first
@@ -863,6 +863,8 @@ module RubyVow
           end
           node = nodes[offset]
           next unless node && !operators.include?(node.name.to_s) && !independent_parameter_reference?(node, caller)
+          next if !by_target[independent_call_target(caller.fetch('target'), node)] &&
+            independently_inlined_helper_site?(source, caller, node, offset)
           context = independent_call_context(caller, node, block_ranges)
           row = independent_call_row(source, caller, node, offset, by_target, context)
           rows << row if row
@@ -872,6 +874,16 @@ module RubyVow
     rescue StandardError => error
       raise error.message if error.message.start_with?('SOURCE_COVERAGE_DYNAMIC_DEFINITION_UNSUPPORTED@')
       raise "CALL_PRECONDITION_SOURCE_REPLAY_FAILED:#{error.class}"
+    end
+
+    def independently_inlined_helper_site?(source, caller, node, offset)
+      body = Array(caller.fetch('body'))
+      return false unless body.length == 1 && body.first.is_a?(Prism::CallNode) &&
+        body.first.location.start_offset == offset && body.first.location.length == node.location.length
+      expanded_source, expanded_node = independent_static_helper_body(source, caller.fetch('target'), node)
+      expanded_source && expanded_node && expanded_source != node.location.slice.to_s
+    rescue StandardError
+      false
     end
 
     def independent_call_methods(source, root, metadata = {})
@@ -1040,7 +1052,10 @@ module RubyVow
         lean_type = { "Integer" => "_root_.Int", "Bool" => "_root_.Bool" }.fetch(item.fetch("type"))
         [item.fetch("name"), lean_type]
       end
-      body = independent_lean_term(model.fetch("body"), source, names, bool_names: bool_names)
+      body_node = model.fetch("body")
+      body_source, body_node = independent_static_helper_body(source, model.fetch("target"), body_node)
+      return nil unless body_source && body_node
+      body = independent_lean_term(body_node, body_source, names, bool_names: bool_names)
       return nil unless body
       preconditions = model.fetch("requires").map { |node| independent_lean_term(node, source, names, bool_names: bool_names) }
       postconditions = model.fetch("ensures").map do |node|
@@ -1067,6 +1082,75 @@ module RubyVow
         "witness_valid" => independent_witness_valid?(model, source, witness) }
     rescue KeyError, ArgumentError, TypeError
       nil
+    end
+
+    # Independently reconstruct the narrow static-helper slice used by a
+    # source body before checking its ordinary Lean proof obligation. This
+    # parser walk is separate from RubyFlow and only substitutes literal or
+    # local-parameter arguments into one-expression required-positional
+    # helpers in a closed, plain target class.
+    def independent_static_helper_body(source, target, body_node)
+      return [source, body_node] unless body_node.is_a?(Prism::CallNode) &&
+        body_node.receiver.is_a?(Prism::ConstantReadNode)
+      view = generic_prism_view(source, require_generic: false)
+      return [nil, nil] unless view
+      root = view.fetch(:parsed).value
+      class_name = target.to_s.split(/[.#]/, 2).first
+      top_level = root.statements&.body || []
+      return [nil, nil] unless top_level.length == 1 && top_level.first.is_a?(Prism::ClassNode)
+      klass = top_level.first
+      return [nil, nil] unless klass.constant_path.is_a?(Prism::ConstantReadNode) &&
+        klass.constant_path.name.to_s == class_name && klass.superclass.nil?
+      methods = klass.body&.body || []
+      return [nil, nil] unless methods.all? { |item| item.is_a?(Prism::DefNode) && item.receiver.is_a?(Prism::SelfNode) }
+      method_lists = methods.group_by { |item| item.name.to_s }
+      expanded = independent_expand_static_helper_call(body_node, view.fetch(:source), class_name, method_lists, [])
+      return [nil, nil] unless expanded
+      parsed = Prism.parse(expanded)
+      return [nil, nil] unless parsed.success? && parsed.value.statements&.body&.length == 1
+      [expanded, parsed.value.statements.body.first]
+    rescue StandardError
+      [nil, nil]
+    end
+
+    def independent_expand_static_helper_call(node, source, class_name, methods, stack)
+      return node.location.slice.to_s unless node.is_a?(Prism::CallNode) &&
+        node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver.name.to_s == class_name
+      return nil unless node.call_operator_loc&.slice == '.' && !node.block
+      name = node.name.to_s
+      return nil if stack.include?(name)
+      candidates = methods.fetch(name, [])
+      return nil unless candidates.length == 1
+      helper = candidates.first
+      parameters = helper.parameters
+      return nil unless parameters && parameters.requireds.length == parameters.requireds.size &&
+        parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? &&
+        parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?
+      arguments = node.arguments&.arguments || []
+      return nil unless arguments.length == parameters.requireds.length && arguments.all? do |argument|
+        %i[local_variable_read_node integer_node true_node false_node nil_node].include?(argument.type)
+      end
+      statements = helper.body.is_a?(Prism::StatementsNode) ? helper.body.body : []
+      return nil unless statements.length == 1
+      helper_body = statements.first
+      return nil unless %i[call_node local_variable_read_node integer_node true_node false_node nil_node parentheses_node].include?(helper_body.type)
+      replacements = parameters.requireds.map(&:name).map(&:to_s).zip(arguments.map { |argument| argument.location.slice.to_s }).to_h
+      reads = []
+      visit = lambda do |value|
+        reads << value if value.is_a?(Prism::LocalVariableReadNode) && replacements.key?(value.name.to_s)
+        value.child_nodes.compact.each { |child| visit.call(child) } if value.respond_to?(:child_nodes)
+      end
+      visit.call(helper_body)
+      expanded = helper_body.location.slice.to_s.b.dup
+      body_start = helper_body.location.start_offset
+      reads.sort_by { |read| -read.location.start_offset }.each do |read|
+        start = read.location.start_offset - body_start
+        finish = start + read.location.length
+        expanded[start...finish] = "(#{replacements.fetch(read.name.to_s).b})"
+      end
+      parsed = Prism.parse(expanded)
+      return nil unless parsed.success? && parsed.value.statements&.body&.length == 1
+      independent_expand_static_helper_call(parsed.value.statements.body.first, expanded, class_name, methods, stack + [name])
     end
 
     def independent_explicit_proof_check_source(proof_source, model, ordinal, source, proof_path)
@@ -2252,14 +2336,16 @@ module RubyVow
           return ['FULL_K_TRANSLATION_TARGET_MISMATCH'] unless source_parameters == output_parameters &&
             source_kind == output_kind && (expected_parameter_kind.nil? || source_kind == expected_parameter_kind) &&
             source_parameters == Array(target_metadata['parameters'] || target_metadata[:parameters]).map(&:to_s)
+          source_context = Verification::PrismBridge.normalization_context(source_context_node, source_ruby,
+            record_declarations: record_declarations, declared_exceptions: declared_exceptions,
+            parameter_types: parameter_types)
+          output_context = Verification::PrismBridge.normalization_context(output_context_node, emitted_ruby,
+            record_declarations: record_declarations, declared_exceptions: declared_exceptions,
+            parameter_types: parameter_types, reserved_local_names: source_context[:used_local_names])
           source_view = Verification::PrismBridge.normalize_prism_body(source_body,
-            context: Verification::PrismBridge.normalization_context(source_context_node, source_ruby,
-              record_declarations: record_declarations, declared_exceptions: declared_exceptions,
-              parameter_types: parameter_types), terminal: true)
+            context: source_context, terminal: true)
           output_view = Verification::PrismBridge.normalize_prism_body(output_body,
-            context: Verification::PrismBridge.normalization_context(output_context_node, emitted_ruby,
-              record_declarations: record_declarations, declared_exceptions: declared_exceptions,
-              parameter_types: parameter_types), terminal: true)
+            context: output_context, terminal: true)
           normalized_rows = Verification::PrismBridge.normalize_rows(rows)
           source_rows = Verification::PrismBridge.rows_for_view(source_view)
           output_rows = Verification::PrismBridge.rows_for_view(output_view)

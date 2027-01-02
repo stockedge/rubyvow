@@ -3,6 +3,8 @@
 require "digest"
 require "prism"
 require_relative "../ir/expression"
+require_relative "../ir/ruby_flow"
+require_relative "../build"
 require_relative "../verification/z3"
 
 module RubyVow
@@ -19,7 +21,14 @@ module RubyVow
       def initialize(methods:, source:, source_digest:)
         @methods = Array(methods)
         @source = source.to_s
+        @ruby_source = if Prism.parse(@source).success?
+                         @source
+                       else
+                         Build.erase('call-preconditions.rbv', @source, 'call-preconditions.rb').first
+                       end
         @source_digest = source_digest
+        @static_flow_cache = {}
+        @static_flow_consumed = Hash.new { |hash, key| hash[key] = Hash.new(0) }
       end
 
       def run
@@ -83,6 +92,7 @@ module RubyVow
         callee_target = resolve_target(caller, node)
         callee = callee_target && by_target[callee_target]
         return nil if !callee && PRIMITIVE_CALLS.include?(node.name.to_s)
+        return nil if !callee && statically_inlined_helper_call?(caller, node)
         display_target = callee_target || unresolved_target(caller, node)
         id = "#{caller[:target]}:call_precondition@#{site.fetch(:offset)}:#{display_target}"
         args = Array(node.arguments&.arguments)
@@ -110,6 +120,38 @@ module RubyVow
           reason_codes: checked[:reason_code] ? [checked[:reason_code]] :
             [checked[:status] == :sat ? "CALL_PRECONDITION_NOT_ESTABLISHED" : "CALL_PRECONDITION_SOLVER_UNKNOWN"])
         end
+      end
+
+      # A same-class helper with no verified contract is covered by the
+      # source-bound static expansion consumed by RubyFlow/K. Suppress an
+      # unresolved call-precondition row only when the complete caller body
+      # successfully lowers through that restricted inliner.
+      def statically_inlined_helper_call?(caller, node)
+        owner, separator = owner_and_separator(caller[:target].to_s)
+        return false unless separator == '.' && node.receiver.is_a?(Prism::ConstantReadNode) &&
+          node.receiver.name.to_s == owner && node.call_operator_loc&.slice == '.' && !node.block
+        caller_body = Prism.parse(caller[:body].to_s)
+        body_nodes = caller_body.value&.statements&.body || []
+        return false unless caller_body.success? && body_nodes.length == 1 &&
+          body_nodes.first.location.start_offset == node.location.start_offset &&
+          body_nodes.first.location.length == node.location.length
+        target = caller[:target].to_s
+        flow = @static_flow_cache.fetch(target) do
+          @static_flow_cache[target] = begin
+            IR::RubyFlow.from_source(@ruby_source, target)
+          rescue IR::ParseError, StandardError
+            false
+          end
+        end
+        return false unless flow
+        source = node.location.slice.to_s
+        key = [node.name.to_s, source]
+        matches = flow.inlined_static_calls.count do |item|
+          item.fetch(:name) == key[0] && item.fetch(:source) == key[1]
+        end
+        return false if @static_flow_consumed[target][key] >= matches
+        @static_flow_consumed[target][key] += 1
+        true
       end
 
       def resolve_target(caller, node)

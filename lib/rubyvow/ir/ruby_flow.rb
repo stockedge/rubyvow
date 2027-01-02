@@ -5,7 +5,7 @@ module RubyVow
     # Source-derived subset for pure Ruby methods with expressions, if/unless,
     # and early return. It builds a fresh control-flow IR from Prism nodes.
     class RubyFlow
-      attr_reader :target, :params, :ir
+      attr_reader :target, :params, :ir, :inlined_static_calls
 
       def self.from_file(path, target)
         source = File.read(path, encoding: 'UTF-8')
@@ -21,7 +21,7 @@ module RubyVow
         raise ParseError, "duplicate source definition for #{duplicate.first}" if duplicate
         definition = definitions.find { |d| d[:target] == target }
         raise ParseError, "source target not found: #{target}" unless definition
-        new(source, definition)
+        new(source, definition, definitions, parsed.value)
       end
 
       def self.collect(node, current_class, definitions)
@@ -33,15 +33,21 @@ module RubyVow
           definitions << { target: [klass, singleton ? '.' : '#', node.name].compact.join,
                            params: params_node ? params_node.requireds.map { |p| p.name.to_s } + params_node.keywords.map { |p| p.name.to_s } : [],
                            unsupported_params: params_node && (!params_node.optionals.empty? || params_node.rest || !params_node.posts.empty? || params_node.keyword_rest || params_node.block || params_node.keywords.any? { |p| !p.is_a?(Prism::RequiredKeywordParameterNode) }),
-                           body: node.body, name: node.name.to_s }
+                           body: node.body, name: node.name.to_s, node: node }
         end
         node.child_nodes.compact.each { |child| collect(child, klass, definitions) }
       end
 
-      def initialize(source, definition)
+      def initialize(source, definition, definitions = [], root = nil)
         @source = source
         @target = definition[:target]
         @params = definition[:params]
+        @class_name = @target.split(/[.#]/, 2).first
+        @static_methods = definitions.select { |item| item[:target].start_with?("#{@class_name}.") }
+          .to_h { |item| [item[:name], item] }
+        @static_inlining_allowed = static_class_shape?(root)
+        @inline_stack = []
+        @inlined_static_calls = []
         raise ParseError, 'optional, rest, post, and block parameters are unsupported' if definition[:unsupported_params]
         raise ParseError, 'only required positional or keyword parameters are supported' if @params.empty? || @params.length > 4
         raise ParseError, 'method body is empty' unless definition[:body]
@@ -145,9 +151,90 @@ module RubyVow
       end
 
       def expression(node)
-        return IR::Expression.new(node.location.slice)
+        return IR::Expression.new(expand_static_calls(node))
       rescue ParseError => e
         raise ParseError, "unsupported source expression at line #{node.location.start_line}: #{e.message}"
+      end
+
+      # Inline only same-class static helpers whose complete body is one
+      # expression and whose parameters are required positional arguments.
+      # The expansion is derived from the parsed source AST; unsupported or
+      # dynamic calls continue to fail in the restricted expression parser.
+      def expand_static_calls(node)
+        return node.location.slice unless node.is_a?(Prism::CallNode)
+        name = node.name.to_s
+        same_class = node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver.name.to_s == @class_name
+        return node.location.slice unless same_class
+        raise ParseError, "static helper #{name} uses dynamic or safe-navigation dispatch" unless
+          node.call_operator_loc&.slice == '.' && !node.block
+        helper = @static_methods[name]
+        raise ParseError, "static helper #{name} is not defined in #{@class_name}" unless helper
+        raise ParseError, "static helper #{name} is outside the closed source class" unless @static_inlining_allowed
+        raise ParseError, "recursive static helper #{name} is unsupported" if @inline_stack.include?(name)
+        method_node = helper[:node]
+        parameters = method_node.parameters
+        unless parameters && parameters.requireds.length == helper[:params].length &&
+               parameters.keywords.empty? && parameters.optionals.empty? && parameters.posts.empty? &&
+               parameters.rest.nil? && parameters.keyword_rest.nil? && parameters.block.nil?
+          raise ParseError, "static helper #{name} requires required positional parameters"
+        end
+        arguments = node.arguments&.arguments || []
+        raise ParseError, "static helper #{name} arity mismatch" unless arguments.length == helper[:params].length
+        unless arguments.all? { |argument| safe_static_argument?(argument) }
+          raise ParseError, "static helper #{name} arguments must be literals or local parameters"
+        end
+        body_nodes = method_node.body.is_a?(Prism::StatementsNode) ? method_node.body.body : []
+        raise ParseError, "static helper #{name} must have one expression body" unless body_nodes.length == 1
+        body = body_nodes.first
+        raise ParseError, "static helper #{name} body must be an expression" unless body.is_a?(Prism::CallNode) ||
+          body.is_a?(Prism::LocalVariableReadNode) || body.is_a?(Prism::IntegerNode) ||
+          body.is_a?(Prism::TrueNode) || body.is_a?(Prism::FalseNode) || body.is_a?(Prism::NilNode) ||
+          body.is_a?(Prism::ParenthesesNode) || body.type == :call_node
+
+        replacements = helper[:params].zip(arguments).to_h do |parameter, argument|
+          [parameter, expand_static_calls(argument)]
+        end
+        @inlined_static_calls << { name: name, source: node.location.slice.to_s }
+        reads = []
+        walk = lambda do |child|
+          reads << child if child.is_a?(Prism::LocalVariableReadNode) && replacements.key?(child.name.to_s)
+          child.child_nodes.compact.each { |nested| walk.call(nested) } if child.respond_to?(:child_nodes)
+        end
+        walk.call(body)
+        expanded = body.location.slice.b.dup
+        body_start = body.location.start_offset
+        reads.sort_by { |read| -read.location.start_offset }.each do |read|
+          start = read.location.start_offset - body_start
+          finish = start + read.location.length
+          expanded[start...finish] = "(#{replacements.fetch(read.name.to_s).b})"
+        end
+        @inline_stack << name
+        begin
+          parsed = Prism.parse(expanded)
+          raise ParseError, "static helper #{name} expansion does not parse" unless parsed.success?
+          expanded_node = parsed.value.statements&.body&.first
+          raise ParseError, "static helper #{name} expansion is empty" unless expanded_node
+          expand_static_calls(expanded_node)
+        ensure
+          @inline_stack.pop
+        end
+      end
+
+      def safe_static_argument?(node)
+        return safe_static_argument?(node.body.first) if node.is_a?(Prism::ParenthesesNode) && node.body&.first
+        node.is_a?(Prism::LocalVariableReadNode) || node.is_a?(Prism::IntegerNode) ||
+          node.is_a?(Prism::TrueNode) || node.is_a?(Prism::FalseNode) || node.is_a?(Prism::NilNode)
+      end
+
+      def static_class_shape?(root)
+        return false unless root
+        top_level = root.statements&.body || []
+        return false unless top_level.length == 1 && top_level.first.is_a?(Prism::ClassNode)
+        klass = top_level.first
+        return false unless klass.constant_path.is_a?(Prism::ConstantReadNode) &&
+          klass.constant_path.name.to_s == @class_name && klass.superclass.nil?
+        definitions = klass.body&.body || []
+        definitions.all? { |item| item.is_a?(Prism::DefNode) && item.receiver.is_a?(Prism::SelfNode) }
       end
 
       def emit(node, language)

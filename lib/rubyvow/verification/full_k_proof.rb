@@ -83,9 +83,24 @@ module RubyVow
       # callee or exit kind, and active dialect. Proof and replay consumers
       # compare this entire ledger; producer-supplied key lists are not its
       # authority.
+      def source_for_prism_coverage(source)
+        source.to_s.lines.map do |line|
+          match = line.match(/\A([ \t]*)(?:verified|total)\s+def\s+(self\.)?([A-Za-z_]\w*[!?=]?)(\[[^\]]*\])?\s*(?:\((.*?)\))?\s*(?:->\s*([^ \t\r\n]+))?([ \t]*)(\r?\n)?\z/)
+          next line unless match
+          _indentation, receiver, name, _type_parameters, parameter_text = match.captures
+          parameters = parameter_text.to_s.split(',').map { |parameter| parameter.strip.split(':', 2).first.to_s.strip }.reject(&:empty?)
+          original = line.sub(/\r?\n\z/, '')
+          def_offset = original.index(/\bdef\b/)
+          prefix = original.byteslice(0, def_offset).to_s.gsub(/[^ \t]/, ' ')
+          replacement = "#{prefix}def #{receiver}#{name}(#{parameters.join(', ')})"
+          next line if replacement.bytesize > original.bytesize
+          replacement.ljust(original.bytesize, ' ') + (match[8] || '')
+        end.join
+      end
+
       def source_coverage_inventory(source)
         source = source.to_s
-        parsed = Prism.parse(source)
+        parsed = Prism.parse(source_for_prism_coverage(source))
         raise ArgumentError, 'PRISM_PARSE_FAILED' unless parsed.value
         dialect = source_dialect(source)
         rows = []
@@ -117,13 +132,20 @@ module RubyVow
             visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
             return
           end
-          if node.type == :call_node && %i[verified total].include?(node.name)
-            definition = node.arguments&.arguments&.find { |child| child.type == :def_node }
-            if definition
+          definition = if node.type == :call_node && %i[verified total].include?(node.name)
+                         node.arguments&.arguments&.find { |child| child.type == :def_node }
+                       elsif node.is_a?(Prism::DefNode)
+                         node
+                       end
+          if definition
               receiver = definition.receiver&.location&.slice
               target = [namespace.empty? ? nil : namespace, receiver ? '.' : '#', definition.name].compact.join
               lambda_node = Array(definition.body&.body).find { |child| child.is_a?(Prism::LambdaNode) }
-              statements = Array(lambda_node&.body&.body).compact
+              statements = if node.is_a?(Prism::DefNode)
+                             Array(definition.body&.body).compact
+                           else
+                             Array(lambda_node&.body&.body).compact
+                           end
               clause_names = %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback]
               statements.each do |statement|
                 next unless statement.is_a?(Prism::CallNode) && statement.receiver.nil? && clause_names.include?(statement.name)
@@ -133,7 +155,7 @@ module RubyVow
               executable = statements.reject do |statement|
                 statement.is_a?(Prism::CallNode) && statement.receiver.nil? && clause_names.include?(statement.name)
               end
-              signature = definition.location.slice.lines.first.to_s.strip
+              signature = source.lines[definition.location.start_line - 1].to_s.strip.sub(/\A(?:verified|total)\s+/, '')
               add_row.call(target: target, kind: 'method', node: definition, content: signature,
                 path: [], callee: target)
               walk_calls = lambda do |value, path|
@@ -210,9 +232,9 @@ module RubyVow
               end
               process_sequence.call(executable, [], executable.last)
               return
-            end
+          else
+            node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
           end
-          node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
         end
         parsed.value.compact_child_nodes.each { |node| visit.call(node, '') }
         keys = rows.map { |row| row.fetch('key') }

@@ -53,7 +53,8 @@ module RubyVow
         validate_record_runtime!(source_ruby, generated_ruby, record_declarations)
         validate_exception_runtime!(source_ruby, generated_ruby, declared_exceptions)
         source_context = normalization_context(source_tree[2], source_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
-        output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        output_context = normalization_context(output_tree[2], generated_ruby, record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types,
+          reserved_local_names: source_context[:used_local_names])
         source_view = normalize_prism_body(source_tree[0], context: source_context, terminal: true)
         output_view = normalize_prism_body(output_tree[0], context: output_context, terminal: true)
         source_rows = rows_for_view(source_view)
@@ -103,10 +104,13 @@ module RubyVow
 
         raise ArgumentError, 'coverage source and emitted target signatures differ' unless
           source_tree[1] == output_tree[1] && source_tree[4] == output_tree[4]
-        source_view = normalize_prism_body(source_tree[0], context: normalization_context(source_tree[2], source_ruby,
-          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
-        output_view = normalize_prism_body(output_tree[0], context: normalization_context(output_tree[2], emitted_ruby,
-          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types), terminal: true)
+        source_context = normalization_context(source_tree[2], source_ruby,
+          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        output_context = normalization_context(output_tree[2], emitted_ruby,
+          record_declarations: record_declarations, declared_exceptions: declared_exceptions, parameter_types: parameter_types,
+          reserved_local_names: source_context[:used_local_names])
+        source_view = normalize_prism_body(source_tree[0], context: source_context, terminal: true)
+        output_view = normalize_prism_body(output_tree[0], context: output_context, terminal: true)
         derived_source_rows = rows_for_view(source_view)
         derived_output_rows = rows_for_view(output_view)
         raise ArgumentError, 'coverage rows are not the exact selected source denominator' unless
@@ -433,7 +437,7 @@ module RubyVow
         [method.body, params, class_node, bytes, kind]
       end
 
-      def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [], parameter_types: {})
+      def normalization_context(class_node, source, record_declarations: {}, declared_exceptions: [], parameter_types: {}, reserved_local_names: nil)
         methods = find_nodes(class_node&.body).select do |node|
           node.type == :def_node && node.receiver&.type == :self_node
         end.to_h { |method| [method.name.to_s, method] }
@@ -443,8 +447,34 @@ module RubyVow
           [name.to_s, type.to_s] if records.key?(type.to_s)
         end.to_h
         class_name = class_node && slice(source.to_s, class_node.constant_path.location)
-        { methods: methods, class_name: class_name, bindings: {}, stack: [], inline_count: 0, source: source.to_s, records: records,
+        used_local_names = reserved_local_names || local_variable_names(source)
+        { methods: methods, class_name: class_name, bindings: {}, stack: [], inline_count: 0,
+          used_local_names: Array(used_local_names).map(&:to_s).uniq, source: source.to_s, records: records,
           declared_exceptions: exceptions, parameter_types: parameter_records, record_variables: {} }
+      end
+
+      def local_variable_names(source)
+        root = Prism.parse(source.to_s).value
+        return [] unless root
+        names = []
+        visit = lambda do |node|
+          if %i[local_variable_read_node local_variable_write_node].include?(node.type)
+            names << node.name.to_s
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+        end
+        visit.call(root)
+        names.uniq
+      end
+
+      def fresh_inline_name(context, local)
+        loop do
+          context[:inline_count] += 1
+          candidate = "__rubyvow_inline_#{context[:inline_count]}_#{local}"
+          next if context[:used_local_names].include?(candidate)
+          context[:used_local_names] << candidate
+          return candidate
+        end
       end
 
       def validate_record_runtime!(source, generated, declarations)
@@ -676,13 +706,11 @@ module RubyVow
           end
           collect_names.call(helper.body)
           alpha = helper_names.uniq.to_h do |local|
-            context[:inline_count] += 1
-            [local, "__rubyvow_inline_#{context[:inline_count]}_#{local}"]
+            [local, fresh_inline_name(context, local)]
           end
           params.each do |parameter|
             next if alpha.key?(parameter)
-            context[:inline_count] += 1
-            alpha[parameter] = "__rubyvow_inline_#{context[:inline_count]}_#{parameter}"
+            alpha[parameter] = fresh_inline_name(context, parameter)
           end
           parameter_records = context[:parameter_types].dup
           params.each_with_index do |parameter, index|

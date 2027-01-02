@@ -179,6 +179,70 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     end
   end
 
+  def test_ruby_flow_inlines_only_source_bound_pure_static_helpers
+    source = <<~RUBY
+      class PairMath
+        def self.apply(x, __rubyvow_inline_1_left)
+          PairMath.combine(x, __rubyvow_inline_1_left)
+        end
+        def self.combine(left, right)
+          left - right
+        end
+      end
+    RUBY
+    flow = RubyVow::IR::RubyFlow.from_source(source, 'PairMath.apply')
+    assert_equal 5, flow.evaluate('x' => 9, '__rubyvow_inline_1_left' => 4)
+
+    verified = <<~RBV
+      # rubyvow: 2.0
+      class PairMath
+        verified def self.apply(x: Integer, __rubyvow_inline_1_left: Integer) -> Integer
+          pure
+          requires x >= 0
+          requires __rubyvow_inline_1_left >= 0
+          ensures result == x - __rubyvow_inline_1_left
+          PairMath.combine(x, __rubyvow_inline_1_left)
+        end
+        def self.combine(left, right)
+          left - right
+        end
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('helper.rbv', verified).parse
+    assert_empty RubyVow::Analysis::CallPreconditions.new(methods: parsed.methods, source: verified,
+      source_digest: 'a' * 64).run
+
+    with_unresolved_branch = verified.sub('PairMath.combine(x, __rubyvow_inline_1_left)', <<~BODY.strip)
+      if x > 0
+        PairMath.combine(x, __rubyvow_inline_1_left)
+      else
+        unknown_effect(x)
+      end
+    BODY
+    branch_methods = RubyVow::Frontend::Source.new('helper_branch.rbv', with_unresolved_branch).parse.methods
+    branch_calls = RubyVow::Analysis::CallPreconditions.new(methods: branch_methods,
+      source: with_unresolved_branch, source_digest: 'b' * 64).run
+    assert_equal 2, branch_calls.length
+    assert branch_calls.any? { |call| call.fetch(:id).include?(':PairMath.combine') }, branch_calls.inspect
+    assert branch_calls.any? { |call| call.fetch(:id).include?('unknown_effect') }, branch_calls.inspect
+
+    unsafe_bodies = [
+      'self.combine(x, __rubyvow_inline_1_left)',
+      'PairMath.combine(x, raise ArgumentError)',
+      'PairMath.combine(x, __rubyvow_inline_1_left) { x }'
+    ]
+    unsafe_bodies.each do |body|
+      candidate = source.sub('PairMath.combine(x, __rubyvow_inline_1_left)', body)
+      assert_raises(RubyVow::IR::ParseError, body) do
+        RubyVow::IR::RubyFlow.from_source(candidate, 'PairMath.apply')
+      end
+    end
+    recursive = source.sub('left - right', 'PairMath.combine(left, right)')
+    assert_raises(RubyVow::IR::ParseError) do
+      RubyVow::IR::RubyFlow.from_source(recursive, 'PairMath.apply')
+    end
+  end
+
   def test_checker_proves_each_if_else_outcome_and_finds_bad_branch
     flunk 'T07 branch proof requires RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
     valid = check("if n > 0\n  n\nelse\n  0\nend", 'result >= 0')

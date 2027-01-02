@@ -88,12 +88,12 @@ class FullKProofTest < Minitest::Test
     source = <<~RBV
       # rubyvow: 2.0
       class PairMath
-        verified def self.apply(x: Integer, y: Integer) -> Integer
+        verified def self.apply(x: Integer, __rubyvow_inline_1_left: Integer) -> Integer
           pure
           requires x >= 0
-          requires y >= 0
-          ensures result == x - y
-          PairMath.combine(x, y)
+          requires __rubyvow_inline_1_left >= 0
+          ensures result == x - __rubyvow_inline_1_left
+          PairMath.combine(x, __rubyvow_inline_1_left)
         end
 
         def self.combine(left, right)
@@ -105,21 +105,21 @@ class FullKProofTest < Minitest::Test
     assert_equal 'PROVED', proof[:status], proof[:errors].inspect
     method_proof = proof.fetch(:methods).fetch(0)
     assert_equal 'KERNEL_CHECKED', method_proof[:bridge_status]
-    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_1_left"'
-    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_2_right"'
-    assert_includes method_proof.fetch(:proof), '.subtract (.variable "__rubyvow_inline_1_left") (.variable "__rubyvow_inline_2_right")'
+    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_2_left"'
+    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_3_right"'
+    assert_includes method_proof.fetch(:proof), '.subtract (.variable "__rubyvow_inline_2_left") (.variable "__rubyvow_inline_3_right")'
 
-    swapped = prove_changed_source(source.sub('PairMath.combine(x, y)', 'PairMath.combine(y, x)'))
+    swapped = prove_changed_source(source.sub('PairMath.combine(x, __rubyvow_inline_1_left)', 'PairMath.combine(__rubyvow_inline_1_left, x)'))
     refute_equal 'PROVED', swapped[:status], swapped.inspect
     assert_includes swapped.dig(:methods, 0, :errors), 'LEAN_KERNEL_REJECTED'
 
-    row = { static_methods_class: 'PairMath', params: [['x', 'Integer'], ['y', 'Integer']], records: {},
+    row = { static_methods_class: 'PairMath', params: [['x', 'Integer'], ['__rubyvow_inline_1_left', 'Integer']], records: {},
       inline_reserved_names: ['__rubyvow_inline_1_left'] }
     helpers = RubyVow::Verification::FullKProof.send(:prism_static_methods, source, 'PairMath.apply')
     assert_equal %w[left right], helpers.fetch('combine').fetch(:params)
 
-    tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, y)', row.merge(static_methods: helpers))
-    assert_equal '.bind "__rubyvow_inline_2_left" (.variable "x") (.bind "__rubyvow_inline_3_right" (.variable "y") (.subtract (.variable "__rubyvow_inline_2_left") (.variable "__rubyvow_inline_3_right")))', tree
+    tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, __rubyvow_inline_1_left)', row.merge(static_methods: helpers))
+    assert_equal '.bind "__rubyvow_inline_2_left" (.variable "x") (.bind "__rubyvow_inline_3_right" (.variable "__rubyvow_inline_1_left") (.subtract (.variable "__rubyvow_inline_2_left") (.variable "__rubyvow_inline_3_right")))', tree
 
     mutant_source = source.sub('left - right', 'left + right')
     full_k_mutant = prove_changed_source(mutant_source)
@@ -127,7 +127,7 @@ class FullKProofTest < Minitest::Test
     assert_includes full_k_mutant.dig(:methods, 0, :errors), 'LEAN_KERNEL_REJECTED'
 
     mutant_helpers = RubyVow::Verification::FullKProof.send(:prism_static_methods, mutant_source, 'PairMath.apply')
-    mutant_tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, y)', row.merge(static_methods: mutant_helpers))
+    mutant_tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, __rubyvow_inline_1_left)', row.merge(static_methods: mutant_helpers))
     refute_equal tree, mutant_tree
     assert_includes mutant_tree, '.add '
   end
@@ -775,6 +775,34 @@ class FullKProofTest < Minitest::Test
       rejected = RubyVow::Verification::FullKProof.prove(path, lean_timeout_seconds: 90)
       refute_equal 'PROVED', rejected.fetch(:status)
       refute rejected.fetch(:methods).all? { |method| method.fetch(:status) == 'PROVED' }
+    end
+  end
+
+  def test_isolated_full_k_replay_accepts_collision_avoiding_helper_alpha_names
+    root = File.expand_path('../..', __dir__)
+    Dir.mktmpdir('rubyvow-full-k-alpha-capture-', File.join(root, 'work')) do |directory|
+      path = File.join(directory, 'alpha_capture.rbv')
+      File.write(path, <<~RBV)
+        # rubyvow: 2.0
+        class PairMath
+          verified def self.apply(x: Integer, __rubyvow_inline_1_left: Integer) -> Integer
+            pure
+            requires x >= 0
+            requires __rubyvow_inline_1_left >= 0
+            ensures result == x - __rubyvow_inline_1_left
+            PairMath.combine(x, __rubyvow_inline_1_left)
+          end
+
+          def self.combine(left, right)
+            left - right
+          end
+        end
+      RBV
+      report = RubyVow::Verification::FullKProof.release_report(path, repository_root: root)
+      assert_equal 'PROVED', report.fetch(:status), report.fetch(:errors).inspect
+      replayed = RubyVow::EvidenceChecker.verify_isolated(path, report, require_full_k: true,
+        timeout_seconds: 630, lean_timeout_seconds: 600)
+      assert replayed.fetch(:valid), replayed.fetch(:errors).inspect
     end
   end
 
