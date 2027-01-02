@@ -13,6 +13,7 @@ require_relative "analysis/source_effects"
 require_relative "analysis/effect_inputs"
 require_relative "analysis/yield_counts"
 require_relative "analysis/linear_resources"
+require_relative "analysis/types"
 require_relative "consumers"
 require_relative "spec_packages"
 require_relative "analysis/property_cli"
@@ -503,16 +504,16 @@ module RubyVow
         methods.each do |method|
           next unless %w[verified total].include?(method[:mode])
           inferred = static_expression_type(method)
-          expected = { "Integer" => :integer, "Bool" => :boolean }.fetch(method[:return_type], nil)
+          expected = method[:return_type]
           if inferred[:status] == :invalid
             errors << { code: "TYPE_MISMATCH", message: inferred[:message],
               file: File.expand_path(path), line: method[:header_line], column: 0 }
           elsif inferred[:status] == :unknown
             unresolved_static << { target: method[:target], code: "STATIC_BODY_UNSUPPORTED", message: inferred[:message] }
-          elsif expected.nil?
+          elsif !%w[Integer Bool Integer? Bool? nil].include?(expected)
             unresolved_static << { target: method[:target], code: "STATIC_RETURN_TYPE_UNSUPPORTED",
               message: "return type #{method[:return_type]} is outside the static expression checker" }
-          elsif expected && inferred[:type] != expected
+          elsif !RubyVow::Analysis::Types.compatible?(inferred[:type], expected, method[:types] || {})
             errors << { code: "TYPE_MISMATCH", message: "body type #{inferred[:type]} does not match declared return type #{method[:return_type]}",
               file: File.expand_path(path), line: method[:header_line], column: 0 }
           end
@@ -564,14 +565,9 @@ module RubyVow
 
     def self.static_expression_type(method)
       return { status: :unknown, message: "parameter types are outside the static expression checker" } unless
-        Array(method[:params]).all? { |parameter| %w[Integer Bool].include?(parameter[:type]) }
-      expression = RubyVow::IR::Expression.new(method[:body].to_s)
-      environment = method[:params].to_h do |parameter|
-        [parameter[:name], parameter[:type] == "Integer" ? :integer : :boolean]
-      end
-      infer_static_node(expression.tree, environment)
-    rescue RubyVow::IR::ParseError
-      { status: :unknown, message: "body is outside the supported static expression subset" }
+        Array(method[:params]).all? { |parameter| %w[Integer Bool Integer? Bool? nil].include?(parameter[:type]) }
+      environment = method[:params].to_h { |parameter| [parameter[:name], parameter[:type]] }
+      RubyVow::Analysis::Types.infer_expression_type(method[:body].to_s, environment, method[:types] || {})
     end
 
     def self.static_checks_for(path, body_types:)

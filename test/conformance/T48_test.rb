@@ -180,6 +180,87 @@ class T48DependencyClosureTest < Minitest::Test
     end
   end
 
+  def test_static_check_narrows_nullable_branches_without_accepting_casts_or_mutating_guards
+    Dir.mktmpdir('rubyvow-t48-nullable-flow-') do |directory|
+      run_check = lambda do |name, body, parameter_type: 'Integer?', return_type: 'Integer'|
+        path = File.join(directory, "#{name}.rbv")
+        parameter_name = parameter_type == 'Bool' ? 'flag' : 'value'
+        post = return_type == 'Bool' ? 'ensures result == true || result == false' : 'ensures result >= 0'
+        File.write(path, "# rubyvow: 1\nclass NullableFlow#{name}\n  verified def self.value(#{parameter_name}: #{parameter_type}) -> #{return_type}\n    #{post}\n#{body}\n  end\nend\n")
+        output = StringIO.new
+        prior_stdout = $stdout
+        $stdout = output
+        code = RubyVow::CLI.run(['check', path, '--format', 'json'])
+        [code, JSON.parse(output.string)]
+      ensure
+        $stdout = prior_stdout if prior_stdout
+      end
+
+      code, valid = run_check.call('Guarded', <<~RUBY)
+          if value.nil?
+            0
+          else
+            value
+          end
+      RUBY
+      assert_equal 0, code, valid.inspect
+      assert_equal 'CHECKED', valid.fetch('status')
+      assert_equal 'NOT_RUN', valid.fetch('proof_status')
+
+      code, negated_guard = run_check.call('NegatedGuard', <<~RUBY)
+          if !value.nil?
+            -value
+          else
+            0
+          end
+      RUBY
+      assert_equal 0, code, negated_guard.inspect
+      assert_equal 'CHECKED', negated_guard.fetch('status')
+
+      code, unary_and_short_circuit = run_check.call('OldOperators', '!flag && flag', parameter_type: 'Bool', return_type: 'Bool')
+      assert_equal 0, code, unary_and_short_circuit.inspect
+      assert_equal 'CHECKED', unary_and_short_circuit.fetch('status')
+
+      code, cast = run_check.call('Cast', 'value')
+      assert_equal 2, code, cast.inspect
+      assert_equal 'TYPE_MISMATCH', cast.dig('errors', 0, 'code')
+
+      code, unsafe = run_check.call('Unsafe', 'value + 1')
+      assert_equal 2, code, unsafe.inspect
+      assert_equal 'TYPE_MISMATCH', unsafe.dig('errors', 0, 'code')
+
+      code, invalid_guard = run_check.call('InvalidGuard', <<~RUBY)
+          if value.nil?
+            value + 1
+          else
+            value
+          end
+      RUBY
+      assert_equal 2, code, invalid_guard.inspect
+      assert_equal 'TYPE_MISMATCH', invalid_guard.dig('errors', 0, 'code')
+
+      code, safe_navigation = run_check.call('SafeNavigation', <<~RUBY)
+          if value&.nil?
+            0
+          else
+            value
+          end
+      RUBY
+      assert_equal 3, code, safe_navigation.inspect
+      assert_equal 'STATIC_BODY_UNSUPPORTED', safe_navigation.dig('unresolved_checks', 0, 'code')
+
+      code, assignment = run_check.call('Assignment', <<~RUBY)
+          if value.nil? && (value = nil; true)
+            0
+          else
+            value
+          end
+      RUBY
+      assert_equal 3, code, assignment.inspect
+      assert_equal 'STATIC_BODY_UNSUPPORTED', assignment.dig('unresolved_checks', 0, 'code')
+    end
+  end
+
   def test_missing_duplicate_and_cyclic_dependencies_are_rejected
     missing = @checker.dependency_graph([{ 'id' => 'app', 'dependency_ids' => ['not-present'] }])
     assert_equal 'REJECTED', missing[:status]

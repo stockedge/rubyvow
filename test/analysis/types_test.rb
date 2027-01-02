@@ -27,6 +27,58 @@ class RubyVowTypesTest < Minitest::Test
     refute types.subtype?('TenantId', 'Integer', TYPES)
   end
 
+  def test_nullable_control_flow_narrowing_requires_a_definite_nil_predicate
+    types = RubyVow::Analysis::Types
+    environment = { 'value' => 'Integer?', 'other' => 'String?' }
+    assert_equal({ 'value' => 'nil', 'other' => 'String?' },
+      types.narrow_branch(environment, condition: 'value.nil?', branch: :then))
+    assert_equal({ 'value' => 'Integer', 'other' => 'String?' },
+      types.narrow_branch(environment, condition: 'value.nil?', branch: :else))
+    assert_equal({ 'value' => 'Integer', 'other' => 'String?' },
+      types.narrow_branch(environment, condition: '!value.nil?', branch: :then))
+    assert_equal({ 'value' => 'nil', 'other' => 'String?' },
+      types.narrow_branch(environment, condition: 'value != nil', branch: :else))
+    assert_equal({ 'value' => 'Integer', 'other' => 'nil' },
+      types.narrow_branch(environment, condition: 'value != nil && other.nil?', branch: :then))
+    assert_equal environment,
+      types.narrow_branch(environment, condition: 'value.nil? || other.nil?', branch: :then)
+    assert_equal environment,
+      types.narrow_branch(environment, condition: 'value == other', branch: :then)
+    assert_equal environment,
+      types.narrow_branch(environment, condition: '!value.nil?; true', branch: :then)
+    assert_equal environment,
+      types.narrow_branch(environment, condition: 'value.nil? && (value = nil; true)', branch: :then)
+    assert types.branch_assignable?(environment, condition: '!value.nil?', branch: :then,
+      variable: 'value', actual: 'Integer')
+    refute types.branch_assignable?(environment, condition: '!value.nil?', branch: :then,
+      variable: 'value', actual: 'nil')
+  end
+
+  def test_refinement_and_nominal_assignability_remains_strict
+    types = RubyVow::Analysis::Types
+    assert types.subtype?('Positive', 'Natural', TYPES)
+    assert types.subtype?('Positive', 'Integer', TYPES)
+    refute types.subtype?('Integer', 'Positive', TYPES)
+    refute types.subtype?('Integer?', 'Integer', TYPES)
+    refute types.subtype?('nil', 'Integer', TYPES)
+    refute types.subtype?('Unknown', 'Integer', TYPES)
+    refute types.subtype?('Array[Positive]', 'Array[Integer]', TYPES)
+    refute types.subtype?('Hash[String, Positive]', 'Hash[String, Integer]', TYPES)
+    refute types.subtype?('Array[TenantId]', 'Array[Positive]', TYPES)
+  end
+
+  def test_expression_type_inference_joins_nullable_branches_without_weakening_equality
+    types = RubyVow::Analysis::Types
+    guarded = types.infer_expression_type('if value.nil?; 0; else; value; end', { 'value' => 'Integer?' })
+    assert_equal({ status: :known, type: 'Integer' }, guarded)
+    optional = types.infer_expression_type('if value.nil?; nil; else; value; end', { 'value' => 'Integer?' })
+    assert_equal({ status: :known, type: 'Integer?' }, optional)
+    comparison = types.infer_expression_type('value == 1', { 'value' => 'Integer?' })
+    assert_equal({ status: :known, type: 'Bool' }, comparison)
+    unsafe = types.infer_expression_type('value + 1', { 'value' => 'Integer?' })
+    assert_equal :invalid, unsafe.fetch(:status)
+  end
+
   def test_frontend_accepts_well_formed_array_hash_types_and_rejects_unknown_nested_types
     source = <<~RBV
       # rubyvow: 2.0

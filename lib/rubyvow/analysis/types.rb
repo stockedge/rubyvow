@@ -418,18 +418,221 @@ module RubyVow
       end
 
       def narrow_nullable(type, variable:, predicate:, branch:)
-        return type unless type.to_s.end_with?('?')
-        positive = "#{variable}.nil?"
-        negated = "!#{positive}"
-        case predicate.gsub(/\s+/, '')
-        when positive
-          branch == :then ? 'nil' : type.delete_suffix('?')
-        when negated
-          branch == :then ? type.delete_suffix('?') : 'nil'
+        environment = narrow_branch({ variable.to_s => type.to_s }, condition: predicate, branch: branch)
+        environment.fetch(variable.to_s, type)
+      end
+
+      # Narrow only from syntactically recognizable nil checks. Unsupported
+      # conditions retain the original environment and cannot create a cast.
+      def narrow_branch(environment, condition:, branch:)
+        return environment.dup unless environment.is_a?(Hash) && %i[then else].include?(branch)
+        parsed = Prism.parse(condition.to_s, scopes: [environment.keys.map(&:to_sym)])
+        return environment.dup unless parsed.success? && parsed.value.statements.body.length == 1
+        expression = parsed.value.statements.body.first
+        return environment.dup unless nil_predicate_node?(expression)
+        facts = nil_facts(expression, branch == :then)
+        narrowed = environment.transform_keys(&:to_s)
+        facts.each do |name, is_nil|
+          type = narrowed[name]
+          next unless type.to_s.end_with?('?')
+          narrowed[name] = is_nil ? 'nil' : type.to_s.delete_suffix('?')
+        end
+        narrowed
+      rescue StandardError
+        environment.dup
+      end
+
+      def branch_assignable?(environment, condition:, branch:, variable:, actual:, declarations: {})
+        narrowed = narrow_branch(environment, condition: condition, branch: branch)
+        expected = narrowed[variable.to_s]
+        !expected.nil? && compatible?(actual, expected, declarations)
+      end
+
+      def infer_expression_type(source, environment, declarations = {})
+        return { status: :unknown, message: 'type environment must be a Hash' } unless environment.is_a?(Hash)
+        parsed = Prism.parse(source.to_s, scopes: [environment.keys.map { |name| name.to_s.to_sym }])
+        return { status: :unknown, message: 'expression does not parse' } unless parsed.success?
+        statements = parsed.value.statements.body
+        return { status: :unknown, message: 'empty expression' } unless statements.length == 1
+        infer_type_node(statements.first, environment.transform_keys(&:to_s), declarations)
+      rescue StandardError => error
+        { status: :unknown, message: "type analysis failed: #{error.class}" }
+      end
+
+      def infer_type_node(node, environment, declarations)
+        case node
+        when Prism::IntegerNode then known_type_result('Integer')
+        when Prism::TrueNode, Prism::FalseNode then known_type_result('Bool')
+        when Prism::NilNode then known_type_result('nil')
+        when Prism::LocalVariableReadNode
+          type = environment[node.name.to_s]
+          type ? known_type_result(type.to_s) : { status: :unknown, message: "unknown local #{node.name}" }
+        when Prism::ParenthesesNode
+          statements = node.body&.body || []
+          return { status: :unknown, message: 'parentheses must contain one expression' } unless statements.length == 1
+          infer_type_node(statements.first, environment, declarations)
+        when Prism::IfNode
+          condition = infer_type_node(node.predicate, environment, declarations)
+          return condition unless condition[:status] == :known
+          return { status: :invalid, message: "conditional guard must be Bool, got #{condition[:type]}" } unless condition[:type] == 'Bool'
+          then_environment = narrow_branch(environment, condition: node.predicate.slice, branch: :then)
+          else_environment = narrow_branch(environment, condition: node.predicate.slice, branch: :else)
+          then_result = infer_statement_type(node.statements, then_environment, declarations)
+          else_result = infer_statement_type(node.subsequent, else_environment, declarations)
+          return then_result unless then_result[:status] == :known
+          return else_result unless else_result[:status] == :known
+          joined = join_types(then_result[:type], else_result[:type], declarations)
+          joined ? known_type_result(joined) : { status: :unknown, message: 'conditional branches have no supported common type' }
+        when Prism::AndNode, Prism::OrNode
+          left = infer_type_node(node.left, environment, declarations)
+          right = infer_type_node(node.right, environment, declarations)
+          return left unless left[:status] == :known
+          return right unless right[:status] == :known
+          return { status: :invalid, message: 'short-circuit operands must be Bool' } unless left[:type] == 'Bool' && right[:type] == 'Bool'
+          known_type_result('Bool')
+        when Prism::CallNode
+          infer_type_call(node, environment, declarations)
         else
-          type
+          { status: :unknown, message: "#{node.class} is outside the supported static type subset" }
         end
       end
+      private_class_method :infer_type_node
+
+      def infer_type_call(node, environment, declarations)
+        if node.safe_navigation?
+          return { status: :unknown, message: 'safe-navigation calls are outside the static type subset' }
+        end
+        if node.name == :! && node.receiver && node.arguments.nil? && node.block.nil?
+          operand = infer_type_node(node.receiver, environment, declarations)
+          return operand unless operand[:status] == :known
+          return { status: :invalid, message: "operator ! requires Bool, got #{operand[:type]}" } unless operand[:type] == 'Bool'
+          return known_type_result('Bool')
+        end
+        if node.name == :-@ && node.receiver && node.arguments.nil? && node.block.nil?
+          operand = infer_type_node(node.receiver, environment, declarations)
+          return operand unless operand[:status] == :known
+          return { status: :invalid, message: "operator - requires non-null Integer, got #{operand[:type]}" } unless operand[:type] == 'Integer'
+          return known_type_result('Integer')
+        end
+        if node.name == :nil? && node.receiver && node.arguments.nil? && node.block.nil?
+          receiver = infer_type_node(node.receiver, environment, declarations)
+          return receiver unless receiver[:status] == :known
+          return known_type_result('Bool')
+        end
+        if %i[== != < <= > >= + - *].include?(node.name) && node.receiver && node.arguments&.arguments&.length == 1 && node.block.nil?
+          left = infer_type_node(node.receiver, environment, declarations)
+          right = infer_type_node(node.arguments.arguments.first, environment, declarations)
+          return left unless left[:status] == :known
+          return right unless right[:status] == :known
+          if %i[+ - * < <= > >=].include?(node.name)
+            return { status: :invalid, message: "operator #{node.name} requires non-null Integer operands" } unless left[:type] == 'Integer' && right[:type] == 'Integer'
+          elsif !equality_compatible?(left[:type], right[:type], declarations)
+            return { status: :invalid, message: "operator #{node.name} requires compatible operand types" }
+          end
+          return known_type_result(%i[< <= > >= == !=].include?(node.name) ? 'Bool' : 'Integer')
+        end
+        { status: :unknown, message: "call #{node.name} is outside the supported static type subset" }
+      end
+      private_class_method :infer_type_call
+
+      def equality_compatible?(left, right, declarations)
+        return true if compatible?(left, right, declarations) || compatible?(right, left, declarations)
+        if left.to_s.end_with?('?')
+          return true if compatible?(left.to_s.delete_suffix('?'), right, declarations)
+        end
+        if right.to_s.end_with?('?')
+          return true if compatible?(right.to_s.delete_suffix('?'), left, declarations)
+        end
+        false
+      end
+      private_class_method :equality_compatible?
+
+      def infer_statement_type(node, environment, declarations)
+        return known_type_result('nil') unless node
+        node = node.statements if node.is_a?(Prism::ElseNode)
+        statements = node.is_a?(Prism::StatementsNode) ? node.body : [node]
+        return known_type_result('nil') if statements.empty?
+        return { status: :unknown, message: 'branch has side effects or multiple statements' } unless statements.length == 1
+        infer_type_node(statements.first, environment, declarations)
+      end
+      private_class_method :infer_statement_type
+
+      def known_type_result(type)
+        { status: :known, type: type.to_s }
+      end
+      private_class_method :known_type_result
+
+      def join_types(left, right, declarations)
+        return left if left == right
+        return "#{right}?" if left == 'nil' && !right.end_with?('?')
+        return "#{left}?" if right == 'nil' && !left.end_with?('?')
+        return right if compatible?(left, right, declarations)
+        return left if compatible?(right, left, declarations)
+        nil
+      end
+      private_class_method :join_types
+
+      def nil_predicate_node?(node)
+        return false unless node
+        if node.is_a?(Prism::CallNode) && node.name == :! && node.receiver && node.arguments.nil?
+          return nil_predicate_node?(node.receiver)
+        end
+        if node.is_a?(Prism::CallNode) && node.name == :nil? && node.receiver && node.arguments.nil? && node.block.nil? && !node.safe_navigation?
+          return !nullable_local_name(node.receiver).nil?
+        end
+        if node.is_a?(Prism::CallNode) && %i[== !=].include?(node.name) && node.receiver && node.arguments&.arguments&.length == 1
+          right = node.arguments.arguments.first
+          return true if nullable_local_name(node.receiver) && nil_literal?(right)
+          return true if nullable_local_name(right) && nil_literal?(node.receiver)
+        end
+        if node.is_a?(Prism::AndNode) || node.is_a?(Prism::OrNode)
+          return nil_predicate_node?(node.left) && nil_predicate_node?(node.right)
+        end
+        false
+      end
+      private_class_method :nil_predicate_node?
+
+      def nil_facts(node, truthy)
+        return {} unless node
+        if node.is_a?(Prism::CallNode) && node.name == :! && node.receiver && node.arguments.nil?
+          return nil_facts(node.receiver, !truthy)
+        end
+        if node.is_a?(Prism::CallNode) && node.name == :nil? && node.receiver && node.arguments.nil? && node.block.nil?
+          name = nullable_local_name(node.receiver)
+          return name ? { name => truthy } : {}
+        end
+        if node.is_a?(Prism::CallNode) && %i[== !=].include?(node.name) && node.receiver && node.arguments&.arguments&.length == 1
+          left = nullable_local_name(node.receiver)
+          right = node.arguments.arguments.first
+          if left && nil_literal?(right)
+            return { left => (node.name == :== ? truthy : !truthy) }
+          end
+          right_name = nullable_local_name(right)
+          if right_name && nil_literal?(node.receiver)
+            return { right_name => (node.name == :== ? truthy : !truthy) }
+          end
+        end
+        if node.is_a?(Prism::AndNode) || node.is_a?(Prism::OrNode)
+          both_required = (node.is_a?(Prism::AndNode) && truthy) || (node.is_a?(Prism::OrNode) && !truthy)
+          return {} unless both_required
+          left = nil_facts(node.left, truthy)
+          right = nil_facts(node.right, truthy)
+          return {} if left.any? { |name, is_nil| right.key?(name) && right[name] != is_nil }
+          return left.merge(right)
+        end
+        {}
+      end
+      private_class_method :nil_facts
+
+      def nullable_local_name(node)
+        node.name.to_s if node.is_a?(Prism::LocalVariableReadNode)
+      end
+      private_class_method :nullable_local_name
+
+      def nil_literal?(node)
+        node.is_a?(Prism::NilNode)
+      end
+      private_class_method :nil_literal?
     end
   end
 end
