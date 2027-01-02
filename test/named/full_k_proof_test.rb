@@ -46,6 +46,14 @@ class FullKProofTest < Minitest::Test
     refute_equal method.fetch(:proof), substituted_targets, 'target substitution did not reach the trusted obligation'
     rejected_targets = RubyVow::Verification::Lean.new.check(substituted_targets, timeout_seconds: 480)
     refute rejected_targets[:valid], 'Lean accepted a target list different from the independently parsed target'
+
+    output_definition = method.fetch(:proof).lines.find { |line| line.match?(/\bdef outputTerm : IRExpr :=/) }
+    refute_nil output_definition, 'generated IR term was not present in the retained translation certificate'
+    changed_output_definition = output_definition.sub(/:=[^\r\n]*/, ':= IRExpr.integer 0')
+    substituted_output = method.fetch(:proof).sub(output_definition, changed_output_definition)
+    refute_equal method.fetch(:proof), substituted_output, 'generated output mutation did not reach the proof term'
+    rejected_output = RubyVow::Verification::Lean.new.check(substituted_output, timeout_seconds: 480)
+    refute rejected_output[:valid], 'Lean accepted a mutated generated return with the old source and certificate'
   end
 
   def test_proves_nonvacuous_boolean_contract_with_nil_value_semantics

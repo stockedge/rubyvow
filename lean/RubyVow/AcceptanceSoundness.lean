@@ -1,4 +1,4 @@
-import RubyVow.KSemantics
+import RubyVow.PrismBridge
 
 set_option autoImplicit false
 
@@ -10,30 +10,40 @@ namespace RubyVow.Soundness
 structure TypedOutcomeContract (context : TypeContext) (signatures : KCallContext)
     (outcomeType : KOutcomeType) where
   pre : Environment → Prop
+  post : Environment → Outcome → Prop
 
 def typedContractAllows {context : TypeContext} {signatures : KCallContext}
     {outcomeType : KOutcomeType}
-    (_contract : TypedOutcomeContract context signatures outcomeType)
-    (_environment : Environment) (outcome : Outcome) : Prop :=
-  HasTypedOutcome outcome outcomeType
+    (contract : TypedOutcomeContract context signatures outcomeType)
+    (environment : Environment) (outcome : Outcome) : Prop :=
+  HasTypedOutcome outcome outcomeType ∧ contract.post environment outcome
 
 structure TypedAcceptancePolicy (context : TypeContext) where
   requiredTargets : List String
   requiresTotal : Bool
 
 structure TypedAcceptanceEvidence {context : TypeContext} (policy : TypedAcceptancePolicy context)
+    {signatures : KCallContext} {outcomeType : KOutcomeType}
+    (functions : StaticCall) (contract : TypedOutcomeContract context signatures outcomeType)
     (source : KExpr) (body : IRExpr) where
   targetKeys : List String
+  postcondition : ∀ environment, HasTypedEnvironment environment context → contract.pre environment →
+    ∀ outcome, outcome ∈ observationsIR functions environment body →
+      typedContractAllows contract environment outcome
 
 def typedAccept {context : TypeContext} (policy : TypedAcceptancePolicy context)
+    {signatures : KCallContext} {outcomeType : KOutcomeType}
+    (functions : StaticCall) (contract : TypedOutcomeContract context signatures outcomeType)
     (source : KExpr) (body : IRExpr)
-    (evidence : TypedAcceptanceEvidence policy source body) : Bool :=
+    (evidence : TypedAcceptanceEvidence policy functions contract source body) : Bool :=
   decide (policy.requiredTargets ≠ [] ∧ policy.requiredTargets.Nodup ∧
     evidence.targetKeys = policy.requiredTargets ∧ body = lower source)
 
-def typedCovers {context : TypeContext} {source : KExpr} {body : IRExpr}
+def typedCovers {context : TypeContext} {signatures : KCallContext} {outcomeType : KOutcomeType}
+    {functions : StaticCall} {contract : TypedOutcomeContract context signatures outcomeType}
+    {source : KExpr} {body : IRExpr}
     (policy : TypedAcceptancePolicy context)
-    (evidence : TypedAcceptanceEvidence policy source body) : Prop :=
+    (evidence : TypedAcceptanceEvidence policy functions contract source body) : Prop :=
   evidence.targetKeys = policy.requiredTargets ∧ policy.requiredTargets.Nodup ∧
     policy.requiredTargets ≠ []
 
@@ -47,8 +57,8 @@ theorem typed_accept_sound
     (sourceTyped : KOutcomeTyped context signatures source outcomeType)
     (policy : TypedAcceptancePolicy context)
     (contract : TypedOutcomeContract context signatures outcomeType)
-    (body : IRExpr) (evidence : TypedAcceptanceEvidence policy source body)
-    (haccepted : typedAccept policy source body evidence = true)
+    (body : IRExpr) (evidence : TypedAcceptanceEvidence policy functions contract source body)
+    (haccepted : typedAccept policy functions contract source body evidence = true)
     (witnessEnvironment : Environment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
     (witnessPre : contract.pre witnessEnvironment) :
@@ -77,7 +87,7 @@ theorem typed_accept_sound
         observed = evalIR functions environment (lower source) := List.mem_singleton.mp observedIn
         _ = outcome := evaluatedIR
     subst observed
-    exact outcomeTyped
+    exact evidence.postcondition environment environmentTyped contractPre outcome observedIn
   · intro _
     exact ⟨outcome, evaluatedIR⟩
 
@@ -88,8 +98,8 @@ theorem typed_accept_sound_no_extra_axioms
     (sourceTyped : KOutcomeTyped context signatures source outcomeType)
     (policy : TypedAcceptancePolicy context)
     (contract : TypedOutcomeContract context signatures outcomeType)
-    (body : IRExpr) (evidence : TypedAcceptanceEvidence policy source body)
-    (haccepted : typedAccept policy source body evidence = true)
+    (body : IRExpr) (evidence : TypedAcceptanceEvidence policy functions contract source body)
+    (haccepted : typedAccept policy functions contract source body evidence = true)
     (witnessEnvironment : Environment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
     (witnessPre : contract.pre witnessEnvironment) :
@@ -99,24 +109,81 @@ theorem typed_accept_sound_no_extra_axioms
     evidence haccepted witnessEnvironment witnessTyped witnessPre
   exact ⟨sound.1, sound.2.1⟩
 
+/-- Acceptance for the typed fragment includes the actual postcondition proof
+    and the independently represented generated Ruby AST. The translation
+    certificate fixes both ASTs to the same BridgeExpr before observations are
+    related. -/
+theorem typed_accept_translation_sound
+    (translation : PrismBridge.TranslationCertificate)
+    (translationValid : PrismBridge.certificateValid translation)
+    (functions : StaticCall) (signatures : KCallContext)
+    (callsTyped : CallsRespectTypes functions signatures)
+    {context : TypeContext} {outcomeType : KOutcomeType}
+    (sourceTyped : KOutcomeTyped context signatures translation.sourceK outcomeType)
+    (policy : TypedAcceptancePolicy context)
+    (contract : TypedOutcomeContract context signatures outcomeType)
+    (evidence : TypedAcceptanceEvidence policy functions contract translation.sourceK translation.outputIR)
+    (accepted : typedAccept policy functions contract translation.sourceK translation.outputIR evidence = true)
+    (witnessEnvironment : Environment)
+    (witnessTyped : HasTypedEnvironment witnessEnvironment context)
+    (witnessPre : contract.pre witnessEnvironment) :
+    typedCovers policy evidence ∧
+    (∃ environment, HasTypedEnvironment environment context ∧ contract.pre environment) ∧
+    (∀ environment, HasTypedEnvironment environment context → contract.pre environment →
+      (observationsK functions environment translation.sourceK =
+          observationsIR functions environment translation.outputIR ∧
+       observationsIR functions environment translation.outputIR =
+          observationsRuby functions environment (PrismBridge.toRuby translation.output) ∧
+       (∀ outcome, outcome ∈ observationsRuby functions environment
+          (PrismBridge.toRuby translation.output) → typedContractAllows contract environment outcome) ∧
+       (policy.requiresTotal = true → terminates functions environment translation.outputIR))) := by
+  have acceptedSound := typed_accept_sound functions signatures callsTyped sourceTyped policy contract
+    translation.outputIR evidence accepted witnessEnvironment witnessTyped witnessPre
+  refine ⟨acceptedSound.1, acceptedSound.2.1, ?_⟩
+  intro environment environmentTyped precondition
+  have base := acceptedSound.2.2 environment environmentTyped precondition
+  have sourceGenerated := PrismBridge.translation_certificate_source_generated_ast_observations
+    translation translationValid functions environment
+  have irGenerated : observationsIR functions environment translation.outputIR =
+      observationsRuby functions environment (PrismBridge.toRuby translation.output) :=
+    base.1.symm.trans sourceGenerated
+  refine ⟨base.1, irGenerated, ?_, ?_⟩
+  · intro outcome observed
+    have observedIR : outcome ∈ observationsIR functions environment translation.outputIR := by
+      rw [irGenerated]
+      exact observed
+    exact base.2.1 outcome observedIR
+  · exact base.2.2
+
 def positiveExamplePolicy : TypedAcceptancePolicy emptyTypeContext := {
   requiredTargets := ["Example.constant"]
   requiresTotal := true
 }
 
+def positiveExampleContract :
+    TypedOutcomeContract emptyTypeContext (fun _ => none) (.normal .integer) := {
+  pre := fun _ => True,
+  post := fun _ _ => True
+}
+
+def positiveExampleFunctions : StaticCall := fun _ _ => Outcome.invalid
+
 def positiveExampleEvidence :
-    TypedAcceptanceEvidence positiveExamplePolicy (.integer 7) (lower (.integer 7)) := {
-  targetKeys := ["Example.constant"]
+    TypedAcceptanceEvidence positiveExamplePolicy positiveExampleFunctions positiveExampleContract
+      (.integer 7) (lower (.integer 7)) := {
+  targetKeys := ["Example.constant"],
+  postcondition := by
+    intro environment environmentTyped pre outcome observed
+    have outcomeIsValue : outcome = .normal (.integer 7) := by
+      simpa [observationsIR, positiveExampleFunctions, lower, evalIR] using observed
+    subst outcome
+    exact ⟨HasTypedOutcome.normal (HasValueType.integer 7), trivial⟩
 }
 
 theorem typed_accept_positive_example_is_accepted :
-    typedAccept positiveExamplePolicy (.integer 7) (lower (.integer 7)) positiveExampleEvidence = true := by
+    typedAccept positiveExamplePolicy positiveExampleFunctions positiveExampleContract
+      (.integer 7) (lower (.integer 7)) positiveExampleEvidence = true := by
   rfl
-
-def positiveExampleContract :
-    TypedOutcomeContract emptyTypeContext (fun _ => none) (.normal .integer) := {
-  pre := fun _ => True
-}
 
 theorem typed_accept_positive_example_is_sound :
     typedCovers positiveExamplePolicy positiveExampleEvidence ∧
@@ -130,7 +197,7 @@ theorem typed_accept_positive_example_is_sound :
   have environmentTyped : HasTypedEnvironment [] emptyTypeContext := by
     intro name type typePresent
     simp [emptyTypeContext] at typePresent
-  have sound := typed_accept_sound (fun _ _ => Outcome.invalid) (fun _ => none) callsTyped
+  have sound := typed_accept_sound positiveExampleFunctions (fun _ => none) callsTyped
     sourceTyped positiveExamplePolicy positiveExampleContract (lower (.integer 7))
     positiveExampleEvidence typed_accept_positive_example_is_accepted [] environmentTyped trivial
   exact ⟨sound.1, sound.2.1⟩
@@ -158,12 +225,13 @@ def semanticWithdrawPolicy : TypedAcceptancePolicy semanticWithdrawContext := {
   requiresTotal := true
 }
 
-def semanticWithdrawEvidence :
-    TypedAcceptanceEvidence semanticWithdrawPolicy semanticWithdrawSource (lower semanticWithdrawSource) := {
-  targetKeys := ["Account.withdraw"]
-}
-
 def semanticWithdrawFunctions : StaticCall := fun _ _ => .invalid
+
+def semanticWithdrawContract :
+    TypedOutcomeContract semanticWithdrawContext (fun _ => none) (.normal .integer) := {
+  pre := semanticWithdrawPre,
+  post := semanticWithdrawAllowed
+}
 
 theorem withdraw_environment_is_typed {environment : Environment} {balance amount : Int}
     (balanceLookup : lookup environment "balance" = some (.integer balance))
@@ -216,8 +284,22 @@ theorem withdraw_postcondition_from_semantics {environment : Environment}
   refine ⟨balance, amount, balanceLookup, amountLookup, rfl, ?_⟩
   omega
 
+def semanticWithdrawEvidence :
+    TypedAcceptanceEvidence semanticWithdrawPolicy semanticWithdrawFunctions semanticWithdrawContract
+      semanticWithdrawSource (lower semanticWithdrawSource) := {
+  targetKeys := ["Account.withdraw"],
+  postcondition := by
+    intro environment environmentTyped precondition outcome observed
+    have allowed := withdraw_postcondition_from_semantics precondition outcome observed
+    rcases allowed with ⟨balance, amount, balanceLookup, amountLookup, outcomeIsExpected, post⟩
+    subst outcome
+    exact ⟨HasTypedOutcome.normal (HasValueType.integer (balance - amount)),
+      ⟨balance, amount, balanceLookup, amountLookup, rfl, post⟩⟩
+}
+
 theorem withdraw_accept_positive :
-    typedAccept semanticWithdrawPolicy semanticWithdrawSource (lower semanticWithdrawSource)
+    typedAccept semanticWithdrawPolicy semanticWithdrawFunctions semanticWithdrawContract
+      semanticWithdrawSource (lower semanticWithdrawSource)
       semanticWithdrawEvidence = true := by
   rfl
 
@@ -260,6 +342,7 @@ theorem withdraw_rejects_wrong_value_of_right_type :
 end RubyVow.Soundness
 
 #print axioms RubyVow.Soundness.typed_accept_sound
+#print axioms RubyVow.Soundness.typed_accept_translation_sound
 #print axioms RubyVow.Soundness.typed_accept_sound_no_extra_axioms
 #print axioms RubyVow.Soundness.typed_accept_positive_example_is_accepted
 #print axioms RubyVow.Soundness.typed_accept_positive_example_is_sound

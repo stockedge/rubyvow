@@ -22,6 +22,12 @@ class AcceptanceSoundnessTest < Minitest::Test
       assert status.success?, output
 
       env = { "LEAN_PATH" => build }
+      bridge_module = File.join(ROOT, "lean", "RubyVow", "PrismBridge.lean")
+      bridge_olean = File.join(module_dir, "PrismBridge.olean")
+      stdout, stderr, status = Open3.capture3(env, lean, "-o", bridge_olean, bridge_module, chdir: ROOT)
+      output << stdout << stderr
+      assert status.success?, output
+
       stdout, stderr, status = Open3.capture3(env, lean, LEAN_FILE, chdir: ROOT)
       output << stdout << stderr
       assert status.success?, output
@@ -32,7 +38,7 @@ class AcceptanceSoundnessTest < Minitest::Test
       assert status.success?, output
     end
 
-    %w[typed_accept_sound typed_accept_sound_no_extra_axioms
+    %w[typed_accept_sound typed_accept_translation_sound typed_accept_sound_no_extra_axioms
       typed_accept_positive_example_is_accepted typed_accept_positive_example_is_sound
       withdraw_postcondition_from_semantics withdraw_accept_positive withdraw_accept_sound
       withdraw_rejects_wrong_value_of_right_type evalK_compileValueExpr_correspond
@@ -55,5 +61,7 @@ class AcceptanceSoundnessTest < Minitest::Test
     refute_match(/contractAllowed|nonVacuous|totality\s*:/, source)
     assert_includes source, "typed_call_or_raise_evaluation_total_unique"
     assert_includes source, "typed_k_ir_outcome_correspond"
+    assert_includes source, "translation_certificate_source_generated_ast_observations"
+    assert_includes source, "typedContractAllows contract environment outcome"
   end
 end
