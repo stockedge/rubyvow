@@ -60,4 +60,34 @@ class RV18TypedRelationalIRTest < Minitest::Test
     assert_equal 1, relation.update_all(active: false)
     assert_equal [false], @accounts.relation.where(id: 2).pluck(:active)
   end
+
+  def test_parameterized_where_uses_schema_types_and_requires_bound_values
+    relation = @accounts.relation.where_param("tenant_id", name: "tenant").where("active" => true)
+    assert_equal [1], relation.pluck("id", parameters: { tenant: 7 })
+    assert_equal [1], relation.pluck("id", parameters: { "tenant" => 7 })
+    assert_raises(ArgumentError) { relation.pluck("id") }
+    assert_raises(TypeError) { relation.pluck("id", parameters: { tenant: true }) }
+    assert_raises(TypeError) do
+      @accounts.relation.where_param("tenant_id", name: "tenant").where_param("active", name: "tenant")
+    end
+    nullable = @accounts.relation.where_param("active", name: "active_value")
+    assert_equal [2], nullable.pluck("id", parameters: { active_value: nil })
+    assert_equal [1], nullable.pluck("id", parameters: { active_value: true })
+  end
+
+  def test_parameter_bindings_validate_before_rows_and_reject_ambiguous_or_conflicting_values
+    empty = IR::Table.new(@accounts_schema, []).relation.where_param("tenant_id", name: "tenant")
+    assert_raises(TypeError) { empty.pluck("id", parameters: { tenant: true }) }
+
+    false_first = @accounts.relation.where("active" => false).where_param("tenant_id", name: "tenant")
+    assert_raises(TypeError) { false_first.pluck("id", parameters: { tenant: true }) }
+    assert_raises(ArgumentError) do
+      false_first.pluck("id", parameters: { tenant: 7, "tenant" => 7 })
+    end
+    assert_raises(ArgumentError) { false_first.pluck("id", parameters: { tenant: 7, unrelated: 3 }) }
+
+    tenant = @accounts.relation.where_param("tenant_id", name: "value")
+    active = @accounts.relation.where_param("active", name: "value")
+    assert_raises(TypeError) { tenant.merge(active) }
+  end
 end

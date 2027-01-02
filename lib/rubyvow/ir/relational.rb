@@ -59,6 +59,20 @@ module RubyVow
         end
       end
 
+      class Parameter
+        attr_reader :name, :type, :nullable
+
+        def initialize(name:, type:, nullable: false)
+          raise ArgumentError, "relation parameter name is invalid" unless name.is_a?(String) && name.match?(/\A[a-z_]\w*\z/)
+          raise ArgumentError, "unsupported relation parameter type" unless Relational::TYPES.key?(type.to_s)
+          raise TypeError, "relation parameter nullable flag must be Bool" unless [true, false].include?(nullable)
+          @name = name.freeze
+          @type = type.to_s.freeze
+          @nullable = nullable
+          freeze
+        end
+      end
+
       class Table
         attr_reader :schema, :rows
 
@@ -132,6 +146,22 @@ module RubyVow
           self.class.new(table, predicates + normalized.map { |column, expected| [:eq, column, expected].freeze })
         end
 
+        def where_param(column, name:)
+          column = column.to_s
+          check_columns!([column])
+          attributes = table.schema.columns.fetch(column)
+          parameter = Parameter.new(name: name.to_s, type: attributes.fetch(:type), nullable: attributes.fetch(:nullable))
+          prior = parameters.find { |item| item.name == parameter.name }
+          if prior && [prior.type, prior.nullable] != [parameter.type, parameter.nullable]
+            raise TypeError, "relation parameter #{parameter.name} is used with incompatible column types"
+          end
+          self.class.new(table, predicates + [[:eq, column, parameter].freeze])
+        end
+
+        def parameters
+          predicates.filter_map { |predicate| predicate[2] if predicate[0] == :eq && predicate[2].is_a?(Parameter) }.uniq(&:name).freeze
+        end
+
         def where_range(column, minimum: nil, maximum: nil, exclusive: false)
           column = column.to_s
           check_columns!([column])
@@ -143,6 +173,13 @@ module RubyVow
         def merge(other)
           raise TypeError, "merge requires Relation" unless other.is_a?(Relation)
           raise ArgumentError, "merge relation must use the same table" unless other.table.equal?(table)
+          left_parameters = parameters.to_h { |parameter| [parameter.name, parameter] }
+          other.parameters.each do |parameter|
+            prior = left_parameters[parameter.name]
+            if prior && [prior.type, prior.nullable] != [parameter.type, parameter.nullable]
+              raise TypeError, "conflicting relation parameter #{parameter.name}"
+            end
+          end
           left_equalities = predicates.select { |item| item[0] == :eq }.to_h { |_op, column, value| [column, value] }
           right_equalities = other.predicates.select { |item| item[0] == :eq }.to_h { |_op, column, value| [column, value] }
           conflicts = (left_equalities.keys & right_equalities.keys).select { |column| left_equalities[column] != right_equalities[column] }
@@ -150,7 +187,7 @@ module RubyVow
           self.class.new(table, predicates + other.predicates.reject { |item| predicates.include?(item) })
         end
 
-        def joins(other, left:, right:)
+        def joins(other, left:, right:, parameters: {})
           raise TypeError, "joins requires Table" unless other.is_a?(Table)
           left_column = left.to_s
           right_column = right.to_s
@@ -158,7 +195,7 @@ module RubyVow
           raise ArgumentError, "unknown joined column #{right_column}" unless other.schema.columns.key?(right_column)
           raise TypeError, "join columns have different types" unless table.schema.columns.fetch(left_column).fetch(:type) == other.schema.columns.fetch(right_column).fetch(:type)
           pairs = []
-          selected_rows.each do |left_row|
+          selected_rows(parameters).each do |left_row|
             next if left_row.fetch(left_column).nil?
             other.rows.each do |right_row|
               value = right_row.fetch(right_column)
@@ -169,25 +206,33 @@ module RubyVow
           JoinRelation.new(pairs)
         end
 
-        def to_a = selected_rows
-        def count = selected_indices.length
-        def exists? = !selected_indices.empty?
-        def pluck(column)
+        def to_a(parameters: {}) = selected_rows(parameters)
+        def count(parameters: {}) = selected_indices(parameters).length
+        def exists?(parameters: {}) = !selected_indices(parameters).empty?
+        def pluck(column, parameters: {})
           column = column.to_s
           check_columns!([column])
-          selected_rows.map { |row| row.fetch(column) }
+          selected_rows(parameters).map { |row| row.fetch(column) }
         end
 
         # Without an order, find_by returns one permitted match. Callers should
         # compare it against the full match set rather than demand a row order.
-        def find_by(criteria)
-          where(criteria).to_a.first
+        def find_by(criteria = nil, parameters: {}, **criteria_keywords)
+          criteria = criteria_keywords if criteria.nil? && !criteria_keywords.empty?
+          raise ArgumentError, "find_by criteria must be a Hash" unless criteria.is_a?(Hash)
+          where(criteria).to_a(parameters: parameters).first
         end
 
-        def possible_find_by(criteria) = where(criteria).to_a
+        def possible_find_by(criteria = nil, parameters: {}, **criteria_keywords)
+          criteria = criteria_keywords if criteria.nil? && !criteria_keywords.empty?
+          raise ArgumentError, "find_by criteria must be a Hash" unless criteria.is_a?(Hash)
+          where(criteria).to_a(parameters: parameters)
+        end
 
-        def update_all(assignments)
-          table.update_rows(selected_indices, assignments)
+        def update_all(assignments = nil, parameters: {}, **keyword_assignments)
+          assignments = keyword_assignments if assignments.nil? && !keyword_assignments.empty?
+          raise ArgumentError, "update_all assignments must be a Hash" unless assignments.is_a?(Hash)
+          table.update_rows(selected_indices(parameters), assignments)
         end
 
         private
@@ -197,19 +242,25 @@ module RubyVow
           raise ArgumentError, "unknown columns for #{table.schema.name}: #{unknown.join(', ')}" unless unknown.empty?
         end
 
-        def selected_indices
+        def selected_indices(parameters = {})
+          bound_parameters = validate_parameters!(parameters)
           table.rows.each_index.select do |index|
             row = table.rows.fetch(index)
-            predicates.all? { |predicate| evaluate_predicate(predicate, row) }
+            predicates.all? { |predicate| evaluate_predicate(predicate, row, bound_parameters) }
           end
         end
 
-        def selected_rows = selected_indices.map { |index| table.rows.fetch(index) }
+        def selected_rows(parameters = {}) = selected_indices(parameters).map { |index| table.rows.fetch(index) }
 
-        def evaluate_predicate(predicate, row)
+        def evaluate_predicate(predicate, row, parameters)
           case predicate[0]
           when :eq
             _op, column, expected = predicate
+            if expected.is_a?(Parameter)
+              expected = parameters.fetch(expected.name)
+              valid = expected.nil? ? predicate[2].nullable : Relational::TYPES.fetch(predicate[2].type).call(expected)
+              raise TypeError, "relation parameter #{predicate[2].name} expects #{predicate[2].type}" unless valid
+            end
             value = row.fetch(column)
             expected.nil? ? value.nil? : (!value.nil? && value == expected)
           when :range
@@ -222,6 +273,28 @@ module RubyVow
           else false
           end
         end
+
+        def validate_parameters!(values)
+          raise TypeError, "relation parameters must be a Hash" unless values.is_a?(Hash)
+          unless values.keys.all? { |key| key.is_a?(String) || key.is_a?(Symbol) }
+            raise TypeError, "relation parameter names must be Strings or Symbols"
+          end
+          names = values.keys.map(&:to_s)
+          raise ArgumentError, "duplicate relation parameter binding" unless names.uniq.length == names.length
+          required = self.parameters.map(&:name)
+          missing = required - names
+          extra = names - required
+          raise ArgumentError, "missing relation parameters: #{missing.join(', ')}" unless missing.empty?
+          raise ArgumentError, "unknown relation parameters: #{extra.join(', ')}" unless extra.empty?
+          required.to_h do |name|
+            parameter = self.parameters.find { |item| item.name == name }
+            key = values.key?(name) ? name : name.to_sym
+            value = values.fetch(key)
+            valid = value.nil? ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
+            raise TypeError, "relation parameter #{name} expects #{parameter.type}" unless valid
+            [name, value]
+          end
+        end
       end
 
       class JoinRelation
@@ -232,6 +305,201 @@ module RubyVow
         def to_a = @rows.dup
         def count = @rows.length
         def pluck(table_name, column) = @rows.map { |row| row.fetch(table_name.to_s).fetch(column.to_s) }
+      end
+
+      # Emits a small Lean model directly from typed relation IR. The source
+      # predicates and row fields are taken from Schema and Relation, not from a
+      # separately supplied theorem model.
+      class LeanModel
+        LEAN_TYPES = { "Integer" => "Int", "Bool" => "Bool", "String" => "String" }.freeze
+
+        def initialize(relation:, claim_column:, parameter_name:)
+          raise TypeError, "expected Relational::Relation" unless relation.is_a?(Relation)
+          @relation = relation
+          @schema = relation.table.schema
+          @claim_column = claim_column.to_s
+          raise ArgumentError, "claim column is missing" unless @schema.columns.key?(@claim_column)
+          field_names = @schema.columns.keys.map { |column| field_name(column) }
+          raise ArgumentError, "column names collide in the Lean model" unless field_names.uniq.length == field_names.length
+          claim = Parameter.new(name: parameter_name.to_s,
+            type: @schema.columns.fetch(@claim_column).fetch(:type),
+            nullable: @schema.columns.fetch(@claim_column).fetch(:nullable))
+          existing = relation.parameters.find { |item| item.name == claim.name }
+          raise TypeError, "claim parameter type differs from the relation" if existing && [existing.type, existing.nullable] != [claim.type, claim.nullable]
+          @claim_parameter = existing || claim
+          @parameters = (relation.parameters + [@claim_parameter]).uniq(&:name).freeze
+          raise ArgumentError, "relation predicate count is unsupported" if relation.predicates.any? { |predicate| !%i[eq range].include?(predicate[0]) }
+          if relation.predicates.any? { |predicate| predicate[0] == :range && @schema.columns.fetch(predicate[1]).fetch(:nullable) }
+            raise ArgumentError, "nullable range predicates are unsupported in the Lean relation model"
+          end
+          freeze
+        end
+
+        def source
+          "import Std\n\n" + definitions + preservation_theorem
+        end
+
+        def deletion_witness_source(parameters:, row:)
+          checked_row = @schema.validate_row!(row)
+          bound = normalize_parameters(parameters)
+          row_value = "{ " + @schema.columns.keys.map do |column|
+            "#{field_name(column)} := #{lean_value(checked_row.fetch(column), @schema.columns.fetch(column))}"
+          end.join(", ") + " }"
+          claim = bound.fetch(@claim_parameter.name)
+          <<~LEAN
+            import Std
+
+            #{definitions}
+            theorem rv18RemovedPredicateWitness :
+                ∃ row : Rv18Row, row ∈ rv18Select #{lean_arguments(bound)} [#{row_value}] ∧
+                  row.#{field_name(@claim_column)} ≠ #{lean_value(claim, @schema.columns.fetch(@claim_column))} := by
+              refine ⟨#{row_value}, ?_, by decide⟩
+              simp [rv18Select, rv18Predicate]
+          LEAN
+        end
+
+        private
+
+        def definitions
+          fields = @schema.columns.map do |column, attributes|
+            "  #{field_name(column)} : #{lean_type(attributes)}"
+          end
+          parameters = parameter_binders
+          predicates = @relation.predicates.map { |predicate| lean_predicate(predicate) }
+          body = predicates.empty? ? "true" : predicates.map { |item| "(#{item})" }.join(" && ")
+          <<~LEAN
+            structure Rv18Row where
+            #{fields.join("\n")}
+            deriving DecidableEq, Repr
+
+            def rv18Predicate #{parameters} (row : Rv18Row) : Bool :=
+              #{body}
+
+            def rv18Select #{parameters} (rows : List Rv18Row) : List Rv18Row :=
+              rows.filter (fun row => rv18Predicate #{lean_argument_names} row)
+          LEAN
+        end
+
+        def preservation_theorem
+          claim_index = @relation.predicates.index do |predicate|
+            predicate[0] == :eq && predicate[1] == @claim_column &&
+              predicate[2].is_a?(Parameter) && predicate[2].name == @claim_parameter.name
+          end
+          parameters = parameter_binders
+          theorem_args = [parameters, "(rows : List Rv18Row)", "(row : Rv18Row)",
+            "(member : row ∈ rv18Select #{lean_argument_names} rows)"].reject(&:empty?).join(" ")
+          projection = if claim_index.nil?
+                         "member.2"
+                       elsif @relation.predicates.length == 1
+                         "member.2"
+                       elsif claim_index == @relation.predicates.length - 1
+                         "member.2" + ".2" * (@relation.predicates.length - 1)
+                       else
+                         "member.2" + ".2" * claim_index + ".1"
+                       end
+          <<~LEAN
+            theorem rv18PreservesClaim #{theorem_args} :
+                row.#{field_name(@claim_column)} = #{lean_parameter_name(@claim_parameter)} := by
+              simp [rv18Select, rv18Predicate] at member
+              exact #{projection}
+          LEAN
+        end
+
+        def parameter_binders
+          @parameters.map { |parameter| "(#{lean_parameter_name(parameter)} : #{lean_parameter_type(parameter)})" }.join(" ")
+        end
+
+        def lean_argument_names
+          @parameters.map { |parameter| lean_parameter_name(parameter) }.join(" ")
+        end
+
+        def lean_arguments(values)
+          @parameters.map do |parameter|
+            lean_value(values.fetch(parameter.name), { type: parameter.type, nullable: parameter.nullable })
+          end.join(" ")
+        end
+
+        def normalize_parameters(values)
+          raise TypeError, "Lean model parameters must be a Hash" unless values.is_a?(Hash)
+          unless values.keys.all? { |key| key.is_a?(String) || key.is_a?(Symbol) }
+            raise TypeError, "Lean model parameter names must be Strings or Symbols"
+          end
+          names = values.keys.map(&:to_s)
+          raise ArgumentError, "duplicate Lean model parameter binding" unless names.uniq.length == names.length
+          required = @parameters.map(&:name)
+          raise ArgumentError, "missing Lean model parameters: #{(required - names).join(', ')}" unless (required - names).empty?
+          raise ArgumentError, "unknown Lean model parameters: #{(names - required).join(', ')}" unless (names - required).empty?
+          @parameters.to_h do |parameter|
+            key = values.key?(parameter.name) ? parameter.name : parameter.name.to_sym
+            raise ArgumentError, "missing Lean model parameter #{parameter.name}" unless values.key?(key)
+            value = values.fetch(key)
+            valid = value.nil? ? parameter.nullable : Relational::TYPES.fetch(parameter.type).call(value)
+            raise TypeError, "Lean model parameter #{parameter.name} expects #{parameter.type}" unless valid
+            [parameter.name, value]
+          end
+        end
+
+        def lean_predicate(predicate)
+          case predicate[0]
+          when :eq
+            _operation, column, expected = predicate
+            value = if expected.is_a?(Parameter)
+                      raise TypeError, "unregistered relation parameter #{expected.name}" unless @parameters.any? { |item| item.name == expected.name && item.type == expected.type }
+                      lean_parameter_name(expected)
+                    else
+                      lean_value(expected, @schema.columns.fetch(column))
+                    end
+            "row.#{field_name(column)} == #{value}"
+          when :range
+            _operation, column, minimum, maximum, exclusive = predicate
+            clauses = []
+            clauses << "decide (#{lean_value(minimum, @schema.columns.fetch(column))} #{exclusive ? "<" : "≤"} row.#{field_name(column)})" unless minimum.nil?
+            clauses << "decide (row.#{field_name(column)} #{exclusive ? "<" : "≤"} #{lean_value(maximum, @schema.columns.fetch(column))})" unless maximum.nil?
+            clauses.empty? ? "true" : clauses.join(" && ")
+          end
+        end
+
+        def lean_type(attributes)
+          type = LEAN_TYPES.fetch(attributes.fetch(:type))
+          attributes.fetch(:nullable) ? "Option #{type}" : type
+        end
+
+        def lean_parameter_type(parameter)
+          attributes = @schema.columns.find { |_column, item| item.fetch(:type) == parameter.type && item.fetch(:nullable) == parameter.nullable }&.last
+          raise ArgumentError, "parameter schema type is missing" unless attributes
+          lean_type(attributes)
+        end
+
+        def lean_value(value, attributes)
+          type = LEAN_TYPES.fetch(attributes.fetch(:type))
+          value_source = case value
+                         when nil then "none"
+                         when Integer then value.negative? ? "(-#{-value})" : value.to_s
+                         when true then "true"
+                         when false then "false"
+                         when String
+                           chars = value.codepoints.map { |codepoint| "Char.ofNat #{codepoint}" }.join(", ")
+                           value.empty? ? "\"\"" : "String.ofList [#{chars}]"
+                         else raise TypeError, "unsupported Lean model literal #{value.class}"
+                         end
+          if attributes.fetch(:nullable)
+            value.nil? ? "(none : Option #{type})" : "(some #{value_source} : Option #{type})"
+          else
+            raise TypeError, "nil for non-null Lean field" if value.nil?
+            value_source
+          end
+        end
+
+        def field_name(column)
+          parts = column.to_s.split("_")
+          name = parts.first.to_s + parts.drop(1).map(&:capitalize).join
+          raise ArgumentError, "column name cannot be mapped into Lean" unless name.match?(/\A[a-zA-Z_]\w*\z/)
+          "column#{name[0].upcase}#{name[1..]}"
+        end
+
+        def lean_parameter_name(parameter)
+          "param_#{parameter.name}"
+        end
       end
     end
   end

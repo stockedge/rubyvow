@@ -7,6 +7,14 @@ module RubyVow
     class LinearResourceError < StandardError; end
     class LinearResourceLeak < LinearResourceError; end
     class LinearSourceUnsupported < LinearResourceError; end
+    class LinearLoopBreak < Exception; end
+    class LinearLoopNext < Exception; end
+    class LinearEarlyReturn < Exception
+      attr_reader :value
+      def initialize(value)
+        @value = value
+      end
+    end
 
     # Executes the resource subset lowered from a RubyVow method body. The
     # source is parsed before execution; constant receivers are resolved only
@@ -54,6 +62,8 @@ module RubyVow
             result = execute_instruction(instruction)
             break if %w[return return_owned].include?(instruction.fetch('op'))
           end
+        rescue LinearEarlyReturn => returned
+          result = returned.value
         rescue Exception => error
           @primary_error = error
           raise
@@ -95,6 +105,51 @@ module RubyVow
         when 'discard_error'
           require_relative 'result'
           RubyVow::Runtime::Result.discard_error(resolve_value(instruction.fetch('value')), instruction.fetch('reason'))
+        when 'if'
+          truthy = !!resolve_value(instruction.fetch('condition'))
+          truthy = !truthy if instruction['unless']
+          branch = truthy ? instruction.fetch('then') : instruction.fetch('else')
+          execute_instruction_sequence(branch)
+        when 'rescue'
+          begin
+            body_value = execute_instruction_sequence(instruction.fetch('body'))
+          rescue StandardError => error
+            types = instruction.fetch('types')
+            matches = types.any? do |type|
+              case type
+              when 'StandardError' then error.is_a?(StandardError)
+              when 'RuntimeError' then error.is_a?(RuntimeError)
+              when 'TypeError' then error.is_a?(TypeError)
+              when 'ArgumentError' then error.is_a?(ArgumentError)
+              else false
+              end
+            end
+            raise unless matches
+            execute_instruction_sequence(instruction.fetch('handler'))
+          else
+            instruction['else'] ? execute_instruction_sequence(instruction.fetch('else')) : body_value
+          end
+        when 'loop'
+          iterations = 0
+          loop do
+            truthy = !!resolve_value(instruction.fetch('condition'))
+            truthy = !truthy if instruction['until']
+            break unless truthy
+            iterations += 1
+            raise LinearSourceUnsupported, 'source loop exceeded the runtime replay bound' if iterations > 100_000
+            begin
+              execute_instruction_sequence(instruction.fetch('body'))
+            rescue LinearLoopNext
+              next
+            rescue LinearLoopBreak
+              break
+            end
+          end
+          nil
+        when 'break'
+          raise LinearLoopBreak
+        when 'next'
+          raise LinearLoopNext
         when 'move'
           source = instruction.fetch('name')
           target = instruction.fetch('target')
@@ -109,6 +164,15 @@ module RubyVow
         else
           raise LinearSourceUnsupported, "unsupported runtime instruction #{instruction['op'].inspect}"
         end
+      end
+
+      def execute_instruction_sequence(instructions)
+        value = nil
+        instructions.each do |nested|
+          value = execute_instruction(nested)
+          raise LinearEarlyReturn, value if %w[return return_owned].include?(nested.fetch('op'))
+        end
+        value
       end
 
       def execute_call(call, cleanup: false)

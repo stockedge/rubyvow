@@ -375,10 +375,364 @@ class T42LinearCleanupTest < Minitest::Test
     assert_equal "UNKNOWN", report.fetch("status")
     assert_equal "LINEAR_SOURCE_METHOD", report.fetch("errors").first.fetch("code")
 
-    branch = "# rubyvow: 2.0\nverified def write(handle: linear Handle) -> Bool\n if true\n true\n end\nend\n"
+    branch = "# rubyvow: 2.0\nverified def write(handle: linear Handle) -> Bool\n if true\n true\n else\n true\n end\nend\n"
     report = RubyVow::Analysis::LinearResources.analyze_source(branch, allowed_operations: [])
-    assert_equal "UNKNOWN", report.fetch("status")
-    assert_equal "LINEAR_SOURCE_CONTROL_FLOW", report.fetch("errors").first.fetch("code")
+    assert_equal "REFUTED", report.fetch("status")
+    assert_includes report.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_LEAK"
+  end
+
+  def test_source_conditional_paths_require_matching_cleanup_and_execute_selected_arm
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, choose: Bool) -> Bool
+        if choose
+          defer Handles.close(move(handle))
+        else
+          defer Handles.close(move(handle))
+        end
+        true
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    [true, false].each do |choose|
+      calls = []
+      handles = Object.new
+      handles.define_singleton_method(:close) { |value| calls << value }
+      handle = Object.new
+      assert_equal true, Runtime::LinearScope.new.execute_source(source,
+        bindings: { handle: handle, choose: choose, Handles: handles }, target: "close",
+        allowed_operations: ["Handles.close"])
+      assert_equal [handle], calls
+    end
+
+    terminal_source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, choose: Bool) -> Bool
+        if choose
+          defer Handles.close(move(handle))
+          true
+        else
+          defer Handles.close(move(handle))
+          true
+        end
+      end
+    RBV
+    terminal = RubyVow::Analysis::LinearResources.analyze_source(terminal_source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", terminal.fetch("status"), terminal.inspect
+    assert_equal 2, terminal.fetch("resource_cleanup_order").length
+    [true, false].each do |choose|
+      calls = []
+      handles = Object.new
+      handles.define_singleton_method(:close) { |value| calls << value }
+      handle = Object.new
+      result = Runtime::LinearScope.new.execute_source(terminal_source,
+        bindings: { handle: handle, choose: choose, Handles: handles }, target: "close",
+        allowed_operations: ["Handles.close"])
+      assert_equal true, result
+      assert_equal [handle], calls
+    end
+
+    mismatched = terminal_source.sub("defer Handles.close(move(handle))", "true")
+    rejected = RubyVow::Analysis::LinearResources.analyze_source(mismatched,
+      allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "LINEAR_SOURCE_BRANCH"
+
+    unless_source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, choose: Bool) -> Bool
+        unless choose
+          defer Handles.close(move(handle))
+          true
+        else
+          defer Handles.close(move(handle))
+          true
+        end
+      end
+    RBV
+    unless_report = RubyVow::Analysis::LinearResources.analyze_source(unless_source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", unless_report.fetch("status"), unless_report.inspect
+    [true, false].each do |choose|
+      calls = []
+      handles = Object.new
+      handles.define_singleton_method(:close) { |value| calls << value }
+      handle = Object.new
+      assert_equal true, Runtime::LinearScope.new.execute_source(unless_source,
+        bindings: { handle: handle, choose: choose, Handles: handles }, target: "close",
+        allowed_operations: ["Handles.close"])
+      assert_equal [handle], calls
+    end
+
+    no_else = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, choose: Bool) -> Bool
+        defer Handles.close(move(handle))
+        unless choose
+          true
+        end
+        true
+      end
+    RBV
+    no_else_report = RubyVow::Analysis::LinearResources.analyze_source(no_else,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", no_else_report.fetch("status"), no_else_report.inspect
+  end
+
+  def test_source_ensure_runs_ordered_cleanup_on_normal_and_exceptional_exit
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        begin
+          Handles.work(borrow(handle))
+          true
+        ensure
+          Handles.first(move(handle))
+          Handles.second
+        end
+      end
+    RBV
+    # Ensure calls must be allowlisted and statically consumptive; ordinary
+    # no-argument cleanup is outside the current resource-call model.
+    rejected = RubyVow::Analysis::LinearResources.analyze_source(source,
+      allowed_operations: %w[Handles.work Handles.first Handles.second])
+    assert_equal "UNKNOWN", rejected.fetch("status")
+
+    source = source.sub("Handles.second", "Handles.second(move(other))")
+    source = source.sub("handle: linear Handle)", "handle: linear Handle, other: linear Handle)")
+    report = RubyVow::Analysis::LinearResources.analyze_source(source,
+      allowed_operations: %w[Handles.work Handles.first Handles.second])
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+
+    [false, true].each do |raise_from_work|
+      events = []
+      handles = Object.new
+      handles.define_singleton_method(:work) { |_value| raise "work failed" if raise_from_work; :ok }
+      handles.define_singleton_method(:first) { |_value| events << :first; raise "first failed" }
+      handles.define_singleton_method(:second) { |_value| events << :second }
+      args = { handle: Object.new, other: Object.new, Handles: handles }
+      error_class = raise_from_work ? RuntimeError : Runtime::ResourceReleaseError
+      error = assert_raises(error_class) do
+        Runtime::LinearScope.new.execute_source(source, bindings: args, target: "close",
+          allowed_operations: %w[Handles.work Handles.first Handles.second])
+      end
+      assert_match(raise_from_work ? /work failed/ : /first failed/, error.message)
+      assert_equal [:first, :second], events
+      if raise_from_work
+        messages = Runtime::ResourceScope.new([]).release_errors_for(error).map { |item| item.fetch("message") }
+        assert_equal "first failed", messages.first
+        assert_includes messages, "linear resource handle was not consumed on scope exit"
+      end
+    end
+  end
+
+  def test_source_rescue_catches_known_exception_and_keeps_cleanup_exactly_once
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        begin
+          raise "work failed"
+        rescue RuntimeError
+          defer Handles.close(move(handle))
+          true
+        end
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    calls = []
+    handles = Object.new
+    handles.define_singleton_method(:close) { |value| calls << value }
+    handle = Object.new
+    assert_equal true, Runtime::LinearScope.new.execute_source(source,
+      bindings: { handle: handle, Handles: handles }, target: "close",
+      allowed_operations: ["Handles.close"])
+    assert_equal [handle], calls
+
+    else_source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        begin
+          true
+        rescue RuntimeError
+          false
+        else
+          defer Handles.close(move(handle))
+          true
+        end
+      end
+    RBV
+    else_report = RubyVow::Analysis::LinearResources.analyze_source(else_source,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", else_report.fetch("status"), else_report.inspect
+    calls.clear
+    assert_equal true, Runtime::LinearScope.new.execute_source(else_source,
+      bindings: { handle: handle, Handles: handles }, target: "close",
+      allowed_operations: ["Handles.close"])
+    assert_equal [handle], calls
+
+    wrong_type = source.sub("rescue RuntimeError", "rescue TypeError")
+    rejected = RubyVow::Analysis::LinearResources.analyze_source(wrong_type,
+      allowed_operations: ["Handles.close"])
+    assert_equal "REFUTED", rejected.fetch("status")
+    error = assert_raises(Runtime::LinearSourceUnsupported) do
+      Runtime::LinearScope.new.execute_source(wrong_type,
+        bindings: { handle: handle, Handles: handles }, target: "close",
+        allowed_operations: ["Handles.close"])
+    end
+    assert_match(/resources not consumed/, error.message)
+    assert_empty calls.drop(1)
+
+    with_ensure = source.sub("        end\n", "        ensure\n          Handles.close(move(handle))\n        end\n")
+    with_ensure_report = RubyVow::Analysis::LinearResources.analyze_source(with_ensure,
+      allowed_operations: ["Handles.close"])
+    assert_equal "TESTED", with_ensure_report.fetch("status"), with_ensure_report.inspect
+    calls.clear
+    assert_equal true, Runtime::LinearScope.new.execute_source(with_ensure,
+      bindings: { handle: handle, Handles: handles }, target: "close",
+      allowed_operations: ["Handles.close"])
+    assert_equal [handle], calls
+  end
+
+  def test_source_loops_close_resource_paths_and_reject_unproven_backedges
+    breaking = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool) -> Bool
+        defer Handles.close(move(handle))
+        while run
+          break
+        end
+        true
+      end
+    RBV
+    bounded_by_state = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool) -> Bool
+        defer Handles.close(move(handle))
+        while run
+          run = false
+          next
+        end
+        true
+      end
+    RBV
+    mixed_control = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool, stop: Bool) -> Bool
+        defer Handles.close(move(handle))
+        while run
+          if stop
+            break
+          else
+            run = false
+            next
+          end
+        end
+        true
+      end
+    RBV
+    until_state = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool) -> Bool
+        defer Handles.close(move(handle))
+        until run
+          run = true
+          next
+        end
+        true
+      end
+    RBV
+    until_break = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool) -> Bool
+        defer Handles.close(move(handle))
+        until run
+          break
+        end
+        true
+      end
+    RBV
+    unbounded = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle, run: Bool) -> Bool
+        defer Handles.close(move(handle))
+        while run
+          next
+        end
+        true
+      end
+    RBV
+    [breaking, bounded_by_state, mixed_control, until_state, until_break].each do |source|
+      report = RubyVow::Analysis::LinearResources.analyze_source(source,
+        allowed_operations: ["Handles.close"])
+      assert_equal "TESTED", report.fetch("status"), report.inspect
+      [false, true].each do |run|
+        [false, true].each do |stop|
+          events = []
+          handles = Object.new
+          handles.define_singleton_method(:close) { |value| events << value }
+          handle = Object.new
+          assert_equal true, Runtime::LinearScope.new.execute_source(source,
+            bindings: { handle: handle, run: run, stop: stop, Handles: handles }, target: "close",
+            allowed_operations: ["Handles.close"])
+          assert_equal [handle], events
+        end
+      end
+    end
+    rejected = RubyVow::Analysis::LinearResources.analyze_source(unbounded,
+      allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |item| item.fetch("code") }, "LINEAR_SOURCE_LOOP"
+
+    transfer = <<~RBV
+      # rubyvow: 2.0
+      verified def transfer(handle: linear Handle, run: Bool) -> Handle
+        while run
+          return move(handle)
+        end
+        return move(handle)
+      end
+    RBV
+    transfer_report = RubyVow::Analysis::LinearResources.analyze_source(transfer)
+    assert_equal "TESTED", transfer_report.fetch("status"), transfer_report.inspect
+    [false, true].each do |run|
+      handle = Object.new
+      assert_same handle, Runtime::LinearScope.new.execute_source(transfer,
+        bindings: { handle: handle, run: run }, target: "transfer")
+    end
+  end
+
+  def test_source_blocks_cannot_capture_or_hide_linear_ownership
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        defer Handles.close(move(handle))
+        Handles.with do
+          Handles.use(borrow(handle))
+        end
+        true
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source,
+      allowed_operations: %w[Handles.close Handles.with Handles.use])
+    assert_equal "REFUTED", report.fetch("status")
+    assert_includes report.fetch("errors").map { |item| item.fetch("code") }, "RESOURCE_ESCAPE"
+
+    yielded = <<~RBV
+      # rubyvow: 2.0
+      verified def close(handle: linear Handle) -> Bool
+        defer Handles.close(move(handle))
+        yield
+        true
+      end
+    RBV
+    yield_report = RubyVow::Analysis::LinearResources.analyze_source(yielded,
+      allowed_operations: ["Handles.close"])
+    assert_equal "UNKNOWN", yield_report.fetch("status")
   end
 
   def test_lowerer_rejects_non_single_method_shape_implicit_rescue_and_multi_value_return

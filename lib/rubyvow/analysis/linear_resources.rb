@@ -14,10 +14,11 @@ module RubyVow
     module LinearResources
       module_function
 
-      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [], result_locals: [])
+      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [], result_locals: [], inside_loop: false)
         source = body.to_s
         source_locals = Array(local_names || linear_locals).map(&:to_s)
-        parsed = Prism.parse("def __rubyvow_linear_probe(#{source_locals.join(', ')});\n#{source}\nend\n")
+        probe_source = inside_loop ? "while true;\n#{source}\nend" : source
+        parsed = Prism.parse("def __rubyvow_linear_probe(#{source_locals.join(', ')});\n#{probe_source}\nend\n")
         return failure('LINEAR_SOURCE_PARSE', parsed.errors.first.message) unless parsed.success?
         top_level = parsed.value.statements&.body
         return failure('LINEAR_SOURCE_SHAPE', 'lowered source must contain exactly one synthetic method definition') unless
@@ -26,19 +27,262 @@ module RubyVow
         return failure('LINEAR_SOURCE_CONTROL_FLOW', 'implicit method rescue or ensure is outside the linear source subset') unless
           method_body.nil? || method_body.is_a?(Prism::StatementsNode)
         nodes = method_body&.body || []
+        if inside_loop
+          return failure('LINEAR_SOURCE_CONTROL_FLOW', 'loop control context must contain one synthetic loop') unless
+            nodes.length == 1 && nodes.first.is_a?(Prism::WhileNode)
+          nodes = nodes.first.statements&.body || []
+        end
         return failure('LINEAR_SOURCE_EMPTY', 'resource source body is empty') if nodes.empty?
+        if nodes.length == 1 && nodes.first.is_a?(Prism::BeginNode)
+          block = nodes.first
+          if block.rescue_clause
+            rescue_node = block.rescue_clause
+            return failure('LINEAR_SOURCE_RESCUE', 'multiple rescue clauses are outside the resource subset') if rescue_node.subsequent
+            rescue_types = Array(rescue_node.exceptions).map { |exception| constant_name(exception) }
+            rescue_types = ['StandardError'] if rescue_types.empty?
+            supported_rescues = %w[StandardError RuntimeError TypeError ArgumentError]
+            return failure('LINEAR_SOURCE_RESCUE', 'rescue type must be a supported static StandardError subtype') unless
+              rescue_types.all? { |type| supported_rescues.include?(type) }
+            return failure('LINEAR_SOURCE_RESCUE', 'rescue exception variable is outside the resource subset') if rescue_node.reference
+            body_source = block.statements&.location&.slice.to_s
+            rescue_source = rescue_node.statements&.location&.slice.to_s
+            else_source = block.else_clause&.statements&.location&.slice.to_s
+            body_lowered = lower(body_source.empty? ? 'nil' : body_source, linear_locals: linear_locals,
+              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+            rescue_lowered = lower(rescue_source.empty? ? 'nil' : rescue_source, linear_locals: linear_locals,
+              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+            else_lowered = if block.else_clause
+              lower(else_source.empty? ? 'nil' : else_source, linear_locals: linear_locals,
+                local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+            end
+            cleanup_lowered = nil
+            if block.ensure_clause
+              cleanup_nodes = block.ensure_clause.statements&.body || []
+              cleanup_lines = cleanup_nodes.map do |cleanup|
+                return failure('LINEAR_SOURCE_ENSURE', 'ensure cleanup must be an allowlisted static consuming call') unless
+                  cleanup.is_a?(Prism::CallNode) && operation_template(cleanup, Array(linear_locals).map(&:to_s).to_set, allowed_operations)
+                "defer #{cleanup.location.slice}"
+              end
+              return failure('LINEAR_SOURCE_ENSURE', 'empty ensure cleanup is not a resource guarantee') if cleanup_lines.empty?
+              cleanup_lowered = lower(cleanup_lines.reverse.join("\n"), linear_locals: linear_locals,
+                local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+            end
+            failed = [body_lowered, rescue_lowered, else_lowered, cleanup_lowered].compact.find { |item| item[:status] != 'TESTED' }
+            return failure('LINEAR_SOURCE_RESCUE', failed[:message]) if failed
+            mutating = %w[release move escape defer errdefer return_owned]
+            body_exception_paths = body_lowered.fetch(:paths).select { |path| path.fetch('outcome') == 'exception' }
+            return failure('LINEAR_SOURCE_RESCUE', 'rescue path must begin with the same live ownership state') if
+              body_exception_paths.any? { |path| path.fetch('events').any? { |event| mutating.include?(event['op']) } }
+            rescued_paths = []
+            body_normal_paths = body_lowered.fetch(:paths).select { |path| path.fetch('outcome') == 'normal' }
+            return failure('LINEAR_SOURCE_RESCUE', 'else path must begin with the same live ownership state') if
+              else_lowered && body_normal_paths.any? { |path| path.fetch('events').any? { |event| mutating.include?(event['op']) } }
+            paths = []
+            body_normal_paths.each do |body_path|
+              if else_lowered
+                else_lowered.fetch(:paths).each do |else_path|
+                  body_events = body_path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) }
+                  else_events = else_path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) }
+                  paths << { 'outcome' => else_path.fetch('outcome'),
+                    'events' => body_path.fetch('events').select { |event| event['op'] == 'acquire' } + body_events + else_events + [{ 'op' => 'scope_exit' }] }
+                end
+              else
+                paths << body_path
+              end
+            end
+            body_exception_paths.each do |path|
+              exception_class = path['exception_class']
+              caught = exception_class.nil? || rescue_types.any? { |type| type == 'StandardError' || type == exception_class }
+              unless caught
+                paths << path
+                next
+              end
+              rescued_paths.concat(rescue_lowered.fetch(:paths))
+              paths << path if exception_class.nil?
+            end
+            paths.concat(rescued_paths)
+            cleanup_events = cleanup_lowered ? cleanup_lowered.fetch(:path).fetch('events').reject do |event|
+              %w[acquire scope_exit].include?(event['op'])
+            end : []
+            paths = paths.map do |path|
+              prefix = path.fetch('events').select { |event| event['op'] == 'acquire' }
+              suffix = path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) }
+              path.merge('events' => prefix + cleanup_events + suffix + [{ 'op' => 'scope_exit' }])
+            end
+            return failure('LINEAR_SOURCE_RESCUE', 'rescue handler must complete normally on every handled path') if
+              rescued_paths.any? { |path| path.fetch('outcome') != 'normal' }
+            rescue_types = rescue_types.sort
+            rescue_instruction = { 'op' => 'rescue', 'types' => rescue_types,
+              'body' => body_lowered.fetch(:instructions), 'handler' => rescue_lowered.fetch(:instructions),
+              'else' => else_lowered ? else_lowered.fetch(:instructions) : nil }
+            cleanup_instructions = cleanup_lowered ? cleanup_lowered.fetch(:instructions) : []
+            return { status: 'TESTED', path: paths.last, paths: paths,
+              instructions: cleanup_instructions + [rescue_instruction],
+              linear_locals: Array(linear_locals).map(&:to_s) }
+          end
+          ensure_node = block.ensure_clause
+          return failure('LINEAR_SOURCE_CONTROL_FLOW', 'begin without ensure has no resource cleanup semantics') unless ensure_node
+          cleanup_nodes = ensure_node.statements&.body || []
+          cleanup_lines = cleanup_nodes.map do |cleanup|
+            return failure('LINEAR_SOURCE_ENSURE', 'ensure cleanup must be an allowlisted static consuming call') unless
+              cleanup.is_a?(Prism::CallNode) && operation_template(cleanup, Array(linear_locals).map(&:to_s).to_set, allowed_operations)
+            "defer #{cleanup.location.slice}"
+          end
+          return failure('LINEAR_SOURCE_ENSURE', 'empty ensure cleanup is not a resource guarantee') if cleanup_lines.empty?
+          body_source = block.statements&.location&.slice.to_s
+          return failure('LINEAR_SOURCE_CONTROL_FLOW', 'statements before a terminal begin/ensure are not supported yet') unless nodes.length == 1
+          return lower((cleanup_lines.reverse + [body_source]).join("\n"), linear_locals: linear_locals,
+            local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+        end
         events = Array(linear_locals).map { |name| { 'op' => 'acquire', 'name' => name.to_s } }
         instructions = []
         exception_paths = []
+        terminal_paths = []
+        normal_paths = nil
+        emit = lambda do |event|
+          if normal_paths
+            normal_paths.each { |path| path << event.dup }
+            events = normal_paths.first
+          else
+            events << event
+          end
+        end
         outcome = 'normal'
+        outcome_class = nil
         linear = Array(linear_locals).map(&:to_s).to_set
         locals = source_locals.to_set
         deferred = {}
         nodes.each do |node|
-          if node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::CaseNode) ||
-              node.is_a?(Prism::BeginNode) || node.is_a?(Prism::WhileNode) || node.is_a?(Prism::UntilNode) ||
-              node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+          if node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode)
+            condition = value_template(node.predicate, linear)
+            return failure('LINEAR_SOURCE_CONTROL_FLOW', 'conditional resource path needs a literal or declared local condition') unless condition &&
+              (condition[:kind] == 'literal' && [true, false].include?(condition[:value]) ||
+               condition[:kind] == 'local' && locals.include?(condition[:name]))
+            alternative = node.is_a?(Prism::UnlessNode) ? node.else_clause : node.subsequent
+            return failure('LINEAR_SOURCE_CONTROL_FLOW', 'elsif chains are outside the linear source subset') if
+              node.is_a?(Prism::IfNode) && alternative && !alternative.is_a?(Prism::ElseNode)
+            arm_sources = [node.statements&.location&.slice.to_s, alternative&.statements&.location&.slice.to_s]
+            lowered = arm_sources.map do |arm_source|
+              lower(arm_source.empty? ? 'nil' : arm_source, linear_locals: linear.to_a,
+                local_names: locals.to_a, allowed_operations: allowed_operations, result_locals: result_locals,
+                inside_loop: inside_loop)
+            end
+            failed = lowered.find { |item| item[:status] != 'TESTED' }
+            return failure('LINEAR_SOURCE_BRANCH', failed[:message]) if failed
+            arm_paths = lowered.map do |item|
+              item.fetch(:paths).map do |path|
+                path.merge('events' => path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) })
+              end
+            end
+            state_effects = arm_paths.flatten(1).map do |path|
+              path.fetch('events').select { |event| %w[release move escape defer errdefer return_owned].include?(event['op']) }
+            end
+            return failure('LINEAR_SOURCE_BRANCH', 'conditional arms must leave the same live-resource and cleanup state') unless
+              state_effects.uniq.length == 1
+            prefixes = normal_paths || [events]
+            normal_paths = prefixes.flat_map do |prefix|
+              arm_paths.flatten(1).select { |path| path.fetch('outcome') == 'normal' }
+                .map { |path| prefix + path.fetch('events').map(&:dup) }
+            end
+            arm_paths.each do |paths|
+              paths.select { |path| path.fetch('outcome') == 'exception' }.each do |path|
+                prefixes.each do |prefix|
+                  exception_paths << { 'outcome' => 'exception',
+                    'events' => prefix + path.fetch('events') + [{ 'op' => 'scope_exit' }] }
+                end
+              end
+              paths.reject { |path| %w[normal exception].include?(path.fetch('outcome')) }.each do |path|
+                prefixes.each do |prefix|
+                  suffix = path.fetch('events').reject { |event| event['op'] == 'scope_exit' }
+                  terminal_paths << { 'outcome' => path.fetch('outcome'), 'events' => prefix + suffix }
+                end
+              end
+            end
+            events = normal_paths.first if normal_paths.any?
+            branch_deferred = lowered.flat_map { |item| deferred_instructions(item.fetch(:instructions)) }
+              .uniq { |instruction| [instruction.fetch('op'), instruction.fetch('name')] }
+            branch_deferred.each do |instruction|
+              name = instruction.fetch('name')
+              return failure('LINEAR_SOURCE_DEFER', "#{name} already has a deferred action") if deferred.key?(name)
+              deferred[name] = instruction.fetch('op')
+            end
+            instructions << { 'op' => 'if', 'unless' => node.is_a?(Prism::UnlessNode), 'condition' => condition,
+              'then' => lowered[0].fetch(:instructions), 'else' => lowered[1].fetch(:instructions) }
+            break if normal_paths.empty?
+            next
+          end
+          if node.is_a?(Prism::WhileNode) || node.is_a?(Prism::UntilNode)
+            condition = value_template(node.predicate, linear)
+            return failure('LINEAR_SOURCE_LOOP', 'loop condition must be a literal or declared local Boolean') unless condition &&
+              (condition[:kind] == 'literal' && [true, false].include?(condition[:value]) ||
+               condition[:kind] == 'local' && locals.include?(condition[:name]))
+            body_source = node.statements&.location&.slice.to_s
+            body = lower(body_source.empty? ? 'nil' : body_source, linear_locals: linear.to_a,
+              local_names: locals.to_a, allowed_operations: allowed_operations, result_locals: result_locals,
+              inside_loop: true)
+            return failure('LINEAR_SOURCE_LOOP', body[:message]) unless body[:status] == 'TESTED'
+            forbidden = %w[release move escape defer errdefer return_owned]
+            backedge_paths = body.fetch(:paths).select { |path| %w[normal next].include?(path.fetch('outcome')) }
+            return failure('LINEAR_SOURCE_LOOP', 'loop body must preserve the exact live-resource state at every backedge') if
+              backedge_paths.any? { |path| path.fetch('events').any? { |event| forbidden.include?(event['op']) } }
+            prefixes = normal_paths || [events]
+            body.fetch(:paths).select { |path| path.fetch('outcome') == 'exception' }.each do |path|
+              prefixes.each do |prefix|
+                suffix = path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) }
+                exception_paths << { 'outcome' => 'exception', 'events' => prefix + suffix + [{ 'op' => 'scope_exit' }] }
+              end
+            end
+            inverted = node.is_a?(Prism::UntilNode)
+            always_enters = condition[:kind] == 'literal' && (condition[:value] != inverted)
+            break_paths = body.fetch(:paths).select { |path| path.fetch('outcome') == 'break' }
+            continuing_paths = body.fetch(:paths).select { |path| %w[normal next].include?(path.fetch('outcome')) }
+            return_paths = body.fetch(:paths).select { |path| path.fetch('outcome') == 'return' }
+            exit_suffixes = break_paths.map do |path|
+              path.fetch('events').reject { |event| %w[acquire scope_exit break].include?(event['op']) }
+            end
+            exit_value = inverted
+            backedge_safe = condition[:kind] == 'local' && loop_backedge_safe?(body.fetch(:instructions), condition[:name], exit_value)
+            if always_enters && exit_suffixes.empty? && return_paths.empty? ||
+                condition[:kind] == 'local' && exit_suffixes.empty? && return_paths.empty? && !backedge_safe
+              return failure('LINEAR_SOURCE_LOOP', 'loop must have a break or an unconditional exit-setting assignment before each backedge')
+            end
+            if continuing_paths.any? && !backedge_safe
+              return failure('LINEAR_SOURCE_LOOP', 'normal and next backedges must establish a fixed point with an exit-setting condition')
+            end
+            normal_paths = prefixes.flat_map do |prefix|
+              zero_exit = always_enters ? [] : [prefix.dup]
+              zero_exit + exit_suffixes.map { |suffix| prefix + suffix.map(&:dup) }
+            end
+            return_paths.each do |path|
+              suffix = path.fetch('events').reject { |event| %w[acquire scope_exit].include?(event['op']) }
+              prefixes.each do |prefix|
+                terminal_paths << { 'outcome' => 'return', 'events' => prefix + suffix.map(&:dup) }
+              end
+            end
+            events = normal_paths.first || events
+            instructions << { 'op' => 'loop', 'until' => inverted, 'condition' => condition,
+              'body' => body.fetch(:instructions) }
+            next
+          end
+          if node.is_a?(Prism::BreakNode) || node.is_a?(Prism::NextNode)
+            return failure('LINEAR_SOURCE_LOOP_CONTROL', 'break and next cannot carry values in the linear source subset') if
+              node.arguments&.arguments&.any?
+            kind = node.is_a?(Prism::BreakNode) ? 'break' : 'next'
+            emit.call({ 'op' => kind })
+            instructions << { 'op' => kind }
+            outcome = kind
+            break
+          end
+          if node.is_a?(Prism::CaseNode) || node.is_a?(Prism::BeginNode) || node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
             return failure('LINEAR_SOURCE_CONTROL_FLOW', 'branches, loops, blocks, and explicit ensure are outside the linear source subset')
+          end
+          if node.is_a?(Prism::CallNode) && node.block
+            return refutation('RESOURCE_ESCAPE', 'linear resource is captured by an unverified block') if
+              references_linear_value?(node.block, linear)
+            return failure('LINEAR_SOURCE_BLOCK', 'block invocation count and control-flow effects are unverified')
+          end
+          if node.is_a?(Prism::YieldNode)
+            return failure('LINEAR_SOURCE_YIELD', 'yield cardinality and block ownership effects are unverified')
           end
           if node.is_a?(Prism::ReturnNode)
             return failure('LINEAR_SOURCE_RETURN', 'return may contain at most one value') if node.arguments&.arguments&.length.to_i > 1
@@ -46,11 +290,11 @@ module RubyVow
             if value.is_a?(Prism::CallNode) && value.name == :move && local_argument(value)
               name = local_argument(value)
               return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', "deferred linear resource #{name} cannot be returned by move") if deferred.include?(name)
-              events << { 'op' => 'return_owned', 'name' => name }
+              emit.call({ 'op' => 'return_owned', 'name' => name })
               instructions << { 'op' => 'return_owned', 'name' => name }
             elsif value.is_a?(Prism::LocalVariableReadNode) && linear.include?(value.name.to_s)
               name = value.name.to_s
-              events << { 'op' => 'escape', 'name' => name }
+              emit.call({ 'op' => 'escape', 'name' => name })
               instructions << { 'op' => 'return', 'name' => name }
             else
               return failure('LINEAR_SOURCE_RETURN', 'return may only return a non-linear value or move an owned linear value')
@@ -63,7 +307,7 @@ module RubyVow
               source_name = local_argument(node.value)
               return failure('LINEAR_SOURCE_MOVE', 'move assignment needs a linear local source') unless source_name && linear.include?(source_name)
               return failure('LINEAR_SOURCE_MOVE_AFTER_DEFER', "deferred linear resource #{source_name} cannot be moved") if deferred.include?(source_name)
-              events << { 'op' => 'move', 'name' => source_name, 'target' => node.name.to_s }
+              emit.call({ 'op' => 'move', 'name' => source_name, 'target' => node.name.to_s })
               instructions << { 'op' => 'move', 'name' => source_name, 'target' => node.name.to_s }
               linear << node.name.to_s
               linear.delete(source_name)
@@ -92,7 +336,7 @@ module RubyVow
             name = lowered_call[:args].find { |arg| arg[:kind] == 'move' }.fetch(:name)
             return failure('LINEAR_SOURCE_DEFER', "#{name} already has a deferred action") if deferred.key?(name)
             deferred[name] = node.name.to_s
-            events << { 'op' => node.name.to_s, 'name' => name }
+            emit.call({ 'op' => node.name.to_s, 'name' => name })
             instructions << { 'op' => node.name.to_s, 'name' => name, 'call' => lowered_call }
             next
           end
@@ -102,6 +346,7 @@ module RubyVow
             return failure('LINEAR_SOURCE_RAISE', 'dynamic exception expression is unsupported') unless arg
             instructions << { 'op' => 'raise', 'value' => arg }
             outcome = 'exception'
+            outcome_class = 'RuntimeError'
             break
           end
           if node.is_a?(Prism::CallNode) && node.name == :discard_error &&
@@ -142,21 +387,23 @@ module RubyVow
             # A moved resource is consumed only when the operation completes.
             # Its exceptional exit still owns the resource, so errdefer must
             # remain armed on that path.
-            exception_events = events.dup
-            moved.each { |arg| events << { 'op' => 'release', 'name' => arg.fetch(:name) } }
-            borrowed.each { |arg| events << { 'op' => 'borrow', 'name' => arg.fetch(:name) } }
+            exception_events = normal_paths ? normal_paths.map(&:dup) : [events.dup]
+            moved.each { |arg| emit.call({ 'op' => 'release', 'name' => arg.fetch(:name) }) }
+            borrowed.each { |arg| emit.call({ 'op' => 'borrow', 'name' => arg.fetch(:name) }) }
             call[:args].select { |arg| arg[:kind] == 'local' && linear.include?(arg[:name]) }.each do |arg|
-              events << { 'op' => 'escape', 'name' => arg.fetch(:name) }
+              emit.call({ 'op' => 'escape', 'name' => arg.fetch(:name) })
             end
             # Every external operation may raise unless a separate effect
             # contract proves otherwise. Capture its exception exit before
             # later source statements can register cleanup.
-            exception_paths << { 'outcome' => 'exception', 'events' => exception_events + [{ 'op' => 'scope_exit' }] }
+            exception_events.each do |prefix|
+              exception_paths << { 'outcome' => 'exception', 'events' => prefix + [{ 'op' => 'scope_exit' }] }
+            end
             instructions << { 'op' => 'call', 'call' => call }
             next
           end
           if node.is_a?(Prism::LocalVariableReadNode) && linear.include?(node.name.to_s)
-            events << { 'op' => 'escape', 'name' => node.name.to_s }
+            emit.call({ 'op' => 'escape', 'name' => node.name.to_s })
             instructions << { 'op' => 'return', 'name' => node.name.to_s }
             outcome = 'return'
             break
@@ -168,9 +415,19 @@ module RubyVow
           return failure('LINEAR_SOURCE_NODE', "unsupported linear source node #{node.class}") unless template
           instructions << { 'op' => 'value', 'value' => template }
         end
-        events << { 'op' => 'scope_exit' }
-        { status: 'TESTED', path: { 'outcome' => outcome, 'events' => events },
-          paths: exception_paths + [{ 'outcome' => outcome, 'events' => events }],
+        emit.call({ 'op' => 'scope_exit' })
+        completed_paths = normal_paths || [events]
+        final_paths = completed_paths.map do |path|
+          row = { 'outcome' => outcome, 'events' => path }
+          row['exception_class'] = outcome_class if outcome_class
+          row
+        end
+        terminal_paths.each do |path|
+          path['events'] << { 'op' => 'scope_exit' } unless path.fetch('events').last&.fetch('op') == 'scope_exit'
+        end
+        all_paths = exception_paths + terminal_paths + final_paths
+        { status: 'TESTED', path: all_paths.last,
+          paths: all_paths,
           instructions: instructions, linear_locals: Array(linear_locals).map(&:to_s) }
       rescue StandardError => error
         failure('LINEAR_SOURCE_LOWERING', "#{error.class}: #{error.message}")
@@ -189,6 +446,58 @@ module RubyVow
       end
       private_class_method :value_template
 
+      def loop_backedge_safe?(instructions, condition_name, exit_value)
+        walk = lambda do |sequence, assigned|
+          states = [[:normal, assigned]]
+          sequence.each do |instruction|
+            next_states = []
+            states.each do |status, current|
+              if status != :normal
+                next_states << [status, current]
+                next
+              end
+              case instruction.fetch('op')
+              when 'assign'
+                value = instruction.fetch('value')
+                updated = if instruction.fetch('name') == condition_name && value[:kind] == 'literal'
+                  value[:value]
+                else
+                  current
+                end
+                next_states << [:normal, updated]
+              when 'if'
+                truthy = walk.call(instruction.fetch('then'), current)
+                falsy = walk.call(instruction.fetch('else'), current)
+                next_states.concat(truthy + falsy)
+              when 'break' then next_states << [:break, current]
+              when 'next' then next_states << [:next, current]
+              when 'return', 'return_owned' then next_states << [:return, current]
+              else next_states << [:normal, current]
+              end
+            end
+            states = next_states
+          end
+          states
+        end
+        outcomes = walk.call(instructions, nil)
+        backedges = outcomes.select { |status, _value| %i[normal next].include?(status) }
+        !backedges.empty? && backedges.all? { |_status, value| value == exit_value }
+      end
+      private_class_method :loop_backedge_safe?
+
+      def deferred_instructions(instructions)
+        Array(instructions).flat_map do |instruction|
+          case instruction.fetch('op')
+          when 'defer', 'errdefer' then [instruction]
+          when 'if' then deferred_instructions(instruction.fetch('then')) + deferred_instructions(instruction.fetch('else'))
+          when 'loop' then deferred_instructions(instruction.fetch('body'))
+          when 'rescue' then deferred_instructions(instruction.fetch('body')) + deferred_instructions(instruction.fetch('handler'))
+          else []
+          end
+        end
+      end
+      private_class_method :deferred_instructions
+
       def references_linear_value?(node, linear)
         return false unless node
         return true if node.is_a?(Prism::LocalVariableReadNode) && linear.include?(node.name.to_s)
@@ -198,6 +507,7 @@ module RubyVow
 
       def operation_template(node, linear, allowed_operations)
         return nil unless node.is_a?(Prism::CallNode) && node.receiver
+        return nil if node.respond_to?(:block_argument) && node.block_argument
         receiver = constant_name(node.receiver)
         return nil unless receiver
         return nil unless Array(allowed_operations).map(&:to_s).include?("#{receiver}.#{node.name}")
