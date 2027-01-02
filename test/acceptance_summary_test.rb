@@ -373,6 +373,26 @@ class AcceptanceSummaryTest < Minitest::Test
     clear_receipt_environment("T40")
   end
 
+  def test_t40_receipt_rejects_stale_or_omitted_candidate_inventory_files
+    with_t40_signed_receipt do |payload, private_key, public_bytes, receipt_path, key_path, candidate_root|
+      configure_t40_receipt(payload, private_key, public_bytes, receipt_path, key_path)
+      assert RubyVow::Acceptance.supported_suite?("t40")
+
+      source = File.join(candidate_root, "lib", "fixture.rb")
+      original = File.binread(source)
+      File.binwrite(source, original + "# changed after the signed inventory\n")
+      refute RubyVow::Acceptance.supported_suite?("t40"),
+        "a receipt must reject when a candidate source digest is stale"
+
+      File.binwrite(source, original)
+      File.delete(source)
+      refute RubyVow::Acceptance.supported_suite?("t40"),
+        "a receipt must reject when an inventoried candidate file is omitted"
+    end
+  ensure
+    clear_receipt_environment("T40")
+  end
+
   def test_t35_runs_the_bridge_matrix_and_requires_its_kernel_sources
     expected_tests = %w[
       test/conformance/T35_test.rb
@@ -698,7 +718,7 @@ class AcceptanceSummaryTest < Minitest::Test
       key_path = File.join(directory, "t40-public.pem")
       File.binwrite(key_path, public_bytes)
       write_signed_receipt(payload, key, receipt_path)
-      yield payload, key, public_bytes, receipt_path, key_path
+      yield payload, key, public_bytes, receipt_path, key_path, candidate_root
     ensure
       RubyVow::Acceptance.define_singleton_method(:repository_root, original_root) if original_root
     end
