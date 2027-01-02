@@ -46,6 +46,7 @@ module RubyVow
         raise ParseError, 'only required positional or keyword parameters are supported' if @params.empty? || @params.length > 4
         raise ParseError, 'method body is empty' unless definition[:body]
         @ir = lower_sequence(definition[:body], nil)
+        raise ParseError, 'method body has no modeled normal exit' unless @ir
       end
 
       def smt = emit(ir, :smt)
@@ -53,6 +54,10 @@ module RubyVow
 
       def evaluate(env)
         evaluate_ir(ir, env)
+      end
+
+      def inferred_type(environment = {})
+        infer_ir(ir, environment)
       end
 
       private
@@ -68,24 +73,21 @@ module RubyVow
                      [:expr, expression(args.first)]
                    when Prism::IfNode
                      condition = expression(node.predicate)
+                     raise ParseError, 'multiple statements in a conditional branch are unsupported' if Array(node.statements&.body).length > 1
                      consequent = lower_sequence(node.statements, result)
-                     alternative = if node.subsequent.is_a?(Prism::ElseNode)
-                                     lower_sequence(node.subsequent.statements, result)
-                                   elsif node.subsequent
-                                     lower_sequence(node.subsequent, result)
-                                   else
-                                     result
-                                   end
-                     raise ParseError, 'if without an else path is unsupported' unless alternative
+                     alternative = conditional_alternative(node.subsequent, result)
                      [:ite, condition, consequent, alternative]
                    when Prism::LocalVariableWriteNode
                      value = expression(node.value)
                      result ? [:let, node.name.to_s, value, result] : [:expr, value]
                    when Prism::UnlessNode
-                     condition = expression(node.predicate)
+                     condition = IR::Expression.new("!(#{node.predicate.location.slice})")
+                     raise ParseError, 'multiple statements in a conditional branch are unsupported' if Array(node.statements&.body).length > 1
                      consequent = lower_sequence(node.statements, result)
-                     raise ParseError, 'unless without a continuation is unsupported' unless result
-                     [:ite, IR::Expression.new("!(#{node.predicate.location.slice})"), consequent, result]
+                     alternative = conditional_alternative(node.else_clause, result)
+                     [:ite, condition, consequent, alternative]
+                   when Prism::BeginNode
+                     lower_begin(node, result)
                    else
                      if result
                        # A discarded expression is allowed only when it is a literal/local read.
@@ -97,6 +99,49 @@ module RubyVow
                    end
         end
         result || (nodes.empty? ? nil : nil)
+      end
+
+      def conditional_alternative(clause, continuation)
+        if clause.is_a?(Prism::ElseNode)
+          raise ParseError, 'multiple statements in a conditional branch are unsupported' if Array(clause.statements&.body).length > 1
+          lower_sequence(clause.statements, continuation)
+        elsif clause
+          lower_sequence(clause, continuation)
+        else
+          continuation || [:expr, IR::Expression.new('nil')]
+        end
+      end
+
+      def lower_begin(node, continuation)
+        rescue_clause = node.rescue_clause
+        ensure_clause = node.ensure_clause
+        return nil unless harmless_ensure?(ensure_clause)
+        if rescue_clause
+          return nil if rescue_clause.subsequent
+          body = Array(node.statements&.body)
+          raise_node = body.fetch(0) if body.length == 1
+          exception = exact_raise_class(raise_node)
+          handled = Array(rescue_clause.exceptions).map { |item| item.location.slice }
+          return nil unless exception && handled == [exception]
+          return lower_sequence(rescue_clause.statements, continuation)
+        end
+        lower_sequence(node.statements, continuation)
+      end
+
+      def exact_raise_class(node)
+        return nil unless node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :raise
+        arguments = node.arguments&.arguments || []
+        return nil unless arguments.length == 1 && arguments.first.is_a?(Prism::ConstantReadNode)
+        arguments.first.location.slice
+      end
+
+      def harmless_ensure?(clause)
+        return true unless clause
+        statements = Array(clause.statements&.body)
+        !statements.empty? && statements.all? do |statement|
+          statement.is_a?(Prism::IntegerNode) || statement.is_a?(Prism::TrueNode) ||
+            statement.is_a?(Prism::FalseNode) || statement.is_a?(Prism::NilNode)
+        end
       end
 
       def expression(node)
@@ -128,6 +173,25 @@ module RubyVow
           value = node[2].evaluate(env)
           evaluate_ir(node[3], env.merge(node[1] => value))
         when :ite then node[1].evaluate(env) ? evaluate_ir(node[2], env) : evaluate_ir(node[3], env)
+        end
+      end
+
+      def infer_ir(node, environment)
+        case node[0]
+        when :expr
+          node[1].inferred_type(node[1].tree, environment)
+        when :let
+          value_type = node[2].inferred_type(node[2].tree, environment)
+          return :type_error if value_type == :type_error || value_type == :unknown
+          infer_ir(node[3], environment.merge(node[1] => value_type))
+        when :ite
+          condition_type = node[1].inferred_type(node[1].tree, environment)
+          return :type_error unless condition_type == :boolean
+          yes_type = infer_ir(node[2], environment)
+          no_type = infer_ir(node[3], environment)
+          yes_type == no_type ? yes_type : :type_error
+        else
+          :type_error
         end
       end
     end

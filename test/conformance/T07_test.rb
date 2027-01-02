@@ -9,14 +9,9 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     'short circuit' => ['n > 0 && true', 'RETURN_TYPE_MISMATCH'],
     'nil' => ['nil', 'RETURN_TYPE_MISMATCH'],
     'false' => ['false', 'RETURN_TYPE_MISMATCH'],
-    'early return' => ['return n', 'UNSUPPORTED_EXPRESSION'],
     'rescue' => ["begin\n n\nrescue RuntimeError\n 0\nend", 'UNSUPPORTED_BODY'],
     'ensure' => ["begin\n n\nensure\n n\nend", 'UNSUPPORTED_BODY'],
     'multiple statements in a branch' => ["if n > 0\n n\n n + 1\nelse\n 0\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
-    'nested conditional' => ["if n > 0\n if n > 1\n  n\n else\n  1\n end\nelse\n 0\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
-    'missing else branch' => ["if n > 0\n n\nend", %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
-    'inline conditional body' => ['if n > 0 then n else 0 end', %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]],
-    'modifier if' => ['n if n > 0', %w[UNSUPPORTED_BODY UNSUPPORTED_EXPRESSION]]
   }.freeze
 
   def test_unmodeled_control_and_non_integer_values_are_explicitly_refused
@@ -29,6 +24,48 @@ class T07ControlFlowBoundaryTest < Minitest::Test
     end
   end
 
+  def test_early_returns_nested_and_inline_conditionals_are_source_lowered
+    early = check("if n >= 0\n  return n\nelse\n  return 0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', early[:status], early.inspect
+
+    nested = check("if n > 0\n  if n > 1\n    n\n  else\n    1\n  end\nelse\n  0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', nested[:status], nested.inspect
+
+    inline = check('if n > 0 then n else 0 end', 'result >= 0')
+    assert_equal 'SMT_VALID', inline[:status], inline.inspect
+
+    unless_body = check("unless n < 0\n  n\nelse\n  0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', unless_body[:status], unless_body.inspect
+
+    modifier = check("return n if n >= 0\nreturn 0", 'result >= 0')
+    assert_equal 'SMT_VALID', modifier[:status], modifier.inspect
+
+    modifier_unless = check("return n unless n < 0\nreturn 0", 'result >= 0')
+    assert_equal 'SMT_VALID', modifier_unless[:status], modifier_unless.inspect
+
+    rescued = check("begin\n  raise RuntimeError\nrescue RuntimeError\n  0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', rescued[:status], rescued.inspect
+
+    ensured = check("begin\n  n\nensure\n  0\nend", 'result >= 0')
+    assert_equal 'SMT_VALID', ensured[:status], ensured.inspect
+  end
+
+  def test_early_return_and_nested_branch_mutants_replay_counterexamples
+    early = check("if n > 0\n  return n\nelse\n  return -1\nend", 'result >= 0')
+    assert_equal 'REFUTED', early[:status], early.inspect
+    assert_equal(-1, early.dig(:obligations, 0, :counterexample, 'result'))
+
+    nested = check("if n > 0\n  if n > 1\n    n\n  else\n    -1\n  end\nelse\n  0\nend", 'result >= 0')
+    assert_equal 'REFUTED', nested[:status], nested.inspect
+  end
+
+  def test_missing_else_remains_a_typed_nil_path
+    report = check("if n > 0\n  n\nend", 'result >= 0')
+    refute_equal 'SMT_VALID', report[:status], report.inspect
+    codes = report[:errors].map { |error| error[:code] } + report[:obligations].flat_map { |item| item[:reason_codes] }
+    assert_includes codes, 'RETURN_TYPE_MISMATCH', report.inspect
+  end
+
   def test_rescue_and_ensure_are_reported_as_unmodeled_control_flow
     ["begin\n n\nrescue RuntimeError\n 0\nend", "begin\n n\nensure\n n\nend"].each do |body|
       report = check(body)
@@ -37,6 +74,14 @@ class T07ControlFlowBoundaryTest < Minitest::Test
       refute_includes codes, 'UNSUPPORTED_EXPRESSION', report.inspect
       refute_equal 'SMT_VALID', report[:status], report.inspect
     end
+  end
+
+  def test_mismatched_rescue_and_effectful_ensure_are_not_promoted
+    mismatched_rescue = check("begin\n  raise RuntimeError\nrescue ArgumentError\n  0\nend", 'result >= 0')
+    refute_equal 'SMT_VALID', mismatched_rescue[:status], mismatched_rescue.inspect
+
+    raising_ensure = check("begin\n  n\nensure\n  raise RuntimeError\nend", 'result >= 0')
+    refute_equal 'SMT_VALID', raising_ensure[:status], raising_ensure.inspect
   end
 
   def test_supported_boolean_short_circuit_matches_cruby_without_evaluating_right_side

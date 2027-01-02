@@ -1101,7 +1101,7 @@ module RubyVow
         if body.length != 1
           complete_body = body.map { |part| part[:text] }.join("\n")
           complete_parse = Prism.parse(complete_body)
-          if clauses.any? { |clause| clause[:kind] == 'yields' } || yield_body_valid?(complete_body) || unchecked_body_valid?(complete_body)
+          if clauses.any? { |clause| clause[:kind] == 'yields' } || yield_body_valid?(complete_body) || unchecked_body_valid?(complete_body) || control_flow_body_valid?(complete_body)
             target = [klass, singleton ? '.' : '#', name].compact.join
             return [{ mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
                       params: params, return_type: return_type.strip, return_ownership: parsed_return&.dig(:ownership),
@@ -1110,7 +1110,7 @@ module RubyVow
                       header_line: start + 1, header_end_line: header_end + 1,
                       header_location: header_location, parameter_locations: parameter_locations,
                       type_parameters: generic_parameters, service_constraints: service_constraints,
-                      unsupported_body: true }, i, nil]
+                      unsupported_body: true, control_flow_supported: true }, i, nil]
           end
           target = [klass, singleton ? '.' : '#', name].compact.join
           method = { mode: mode, target: target, name: name, class_name: klass, singleton: !!singleton,
@@ -1161,6 +1161,61 @@ module RubyVow
       def yield_body_valid?(body)
         parsed = Prism.parse("def __rubyvow_yield_probe__\n#{body}\nend")
         parsed.success? && prism_tree_contains_yield?(parsed.value)
+      end
+
+      # Keep structured exits available to the verification checker while
+      # continuing to reject arbitrary multi-statement method bodies. The
+      # checker performs a second, typed lowering before it can emit evidence.
+      def control_flow_body_valid?(body)
+        parsed = Prism.parse(body.to_s)
+        return false unless parsed.success?
+        nodes = parsed.value.statements.body
+        return false if nodes.empty?
+        contains_control = nodes.any? { |node| node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::ReturnNode) || node.is_a?(Prism::BeginNode) }
+        return false unless contains_control
+        return false unless nodes.length == 1 || nodes.all? { |node| node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::ReturnNode) || node.is_a?(Prism::LocalVariableWriteNode) || node.is_a?(Prism::BeginNode) }
+        expression_valid = lambda do |node|
+          require_relative '../ir/expression'
+          IR::Expression.new(node.location.slice)
+          true
+        rescue IR::ParseError
+          false
+        end
+        sequence_valid = nil
+        sequence_valid = lambda do |body_nodes, allow_sequence|
+          list = Array(body_nodes)
+          next false if list.empty?
+          next false if !allow_sequence && list.length > 1
+          list.all? do |node|
+            case node
+            when Prism::IfNode, Prism::UnlessNode
+              consequent = node.statements&.body || []
+              clause = node.is_a?(Prism::UnlessNode) ? node.else_clause : node.subsequent
+              alternative = if clause.is_a?(Prism::ElseNode)
+                              clause.statements&.body || []
+                            elsif clause
+                              [clause]
+                            else
+                              []
+                            end
+              expression_valid.call(node.predicate) &&
+                (consequent.empty? || sequence_valid.call(consequent, false)) &&
+                (alternative.empty? || sequence_valid.call(alternative, false))
+            when Prism::ReturnNode
+              arguments = node.arguments&.arguments || []
+              arguments.length == 1 && expression_valid.call(arguments.first)
+            when Prism::LocalVariableWriteNode
+              expression_valid.call(node.value)
+            when Prism::BeginNode
+              true
+            else
+              expression_valid.call(node)
+            end
+          end
+        end
+        sequence_valid.call(nodes, true)
+      rescue StandardError
+        false
       end
 
       def unchecked_body_valid?(body)

@@ -7,9 +7,9 @@ require 'set'
 module RubyVow
   module Verification
     # RV16's supported source model is intentionally limited to scalar Integer
-    # fields, one initializer, and one public operation. Every accepted boundary
-    # is derived from the source declarations and the exact recognized method
-    # bodies; other control flow fails closed.
+    # fields, one initializer, and straight-line public operations. Every
+    # accepted boundary is derived from the source declarations and every
+    # recognized method body; unsupported control flow fails closed.
     class StateChecker
       class UnsupportedStateSyntax < StandardError; end
 
@@ -19,7 +19,7 @@ module RubyVow
         return error('UNSUPPORTED_STATE_CLASS', 'Expected exactly one verified class') unless class_matches.length == 1
         class_index = class_matches.first
         method_indices = lines.each_index.select { |index| lines[index].match?(/\Averified\s+def\s+/) }
-        return error('STATE_MULTIPLE_METHODS', 'The scalar-state adapter requires one initializer and one public operation') unless method_indices.length == 2
+        return error('STATE_METHOD_MISSING', 'Verified state class needs methods after its declarations') if method_indices.empty?
 
         all_defs = lines.count { |line| line.match?(/\A(?:verified\s+)?def\s+/) }
         return error('STATE_UNVERIFIED_METHOD', 'Every method on a verified scalar-state class must be covered') unless all_defs == method_indices.length
@@ -44,18 +44,20 @@ module RubyVow
 
         parsed_methods = method_indices.map { |index| parse_method(lines, index) }
         return parsed_methods.find { |item| item[:error] }.fetch(:error) if parsed_methods.any? { |item| item[:error] }
+        method_names = parsed_methods.map { |method| method[:name] }
+        return error('STATE_DUPLICATE_METHOD', 'Verified state method names must be unique') unless method_names.uniq.length == method_names.length
         initializer = parsed_methods.find { |method| method[:name] == 'initialize' }
-        operation = parsed_methods.find { |method| method[:name] != 'initialize' }
         return error('STATE_INITIALIZER_MISSING', 'A verified scalar-state class needs an explicit initialize method') unless initializer
-        return error('STATE_OPERATION_MISSING', 'A verified scalar-state class needs a public operation') unless operation
-        return error('STATE_MULTIPLE_METHODS', 'The scalar-state adapter handles one public operation per class') if parsed_methods.count { |method| method[:name] != 'initialize' } != 1
+        operations = parsed_methods.reject { |method| method[:name] == 'initialize' }
+        return error('STATE_OPERATION_MISSING', 'A verified scalar-state class needs at least one public operation') if operations.empty?
 
         init_result = check_initializer(initializer, fields, invariant_clauses, source)
         return init_result if init_result[:status] == 'ERROR'
-        operation_result = check_operation(operation, fields, invariant_clauses, source)
-        return operation_result if operation_result[:status] == 'ERROR'
+        operation_results = operations.map { |operation| check_operation(operation, fields, invariant_clauses, source) }
+        operation_error = operation_results.find { |result| result[:status] == 'ERROR' }
+        return operation_error if operation_error
 
-        obligations = Array(init_result[:obligations]) + Array(operation_result[:obligations])
+        obligations = Array(init_result[:obligations]) + operation_results.flat_map { |result| Array(result[:obligations]) }
         status = if obligations.any? { |obligation| obligation[:status] == 'REFUTED' }
                    'REFUTED'
                  elsif obligations.any? { |obligation| obligation[:status] == 'UNKNOWN' }
@@ -65,8 +67,8 @@ module RubyVow
                  else
                    'UNKNOWN'
                  end
-        { status: status, target: [operation[:name]], obligations: obligations, errors: [],
-          state_boundaries: init_result[:state_boundaries] + operation_result[:state_boundaries],
+        { status: status, target: operations.map { |operation| operation[:name] }, obligations: obligations, errors: [],
+          state_boundaries: init_result[:state_boundaries] + operation_results.flat_map { |result| result[:state_boundaries] },
           state_snapshot: { kind: 'entry_scalar_value_copy', fields: fields.map { |field| field.delete_prefix('@') },
                             alias_free: true } }
       rescue IR::ParseError => e

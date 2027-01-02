@@ -70,22 +70,98 @@ class T28ScalarStateTest < Minitest::Test
     end
   end
 
-  def test_core_rejects_a_mixed_state_file_instead_of_omitting_another_method
+  def test_all_public_operations_keep_normal_and_exception_invariant_boundaries
+    deposit = <<~RBV
+      verified def deposit(amount: Integer) -> Integer
+        requires amount > 0
+        modifies @balance
+        ensures result == old(@balance) + amount
+        ensures @balance == old(@balance) + amount
+        @balance = @balance + amount
+        @balance
+      end
+    RBV
+    reject = <<~RBV
+      verified def reject(amount: Integer) -> Integer
+        requires amount > @balance
+        modifies @balance
+        fails InsufficientFunds
+        ensures_on InsufficientFunds, @balance == old(@balance)
+        raise InsufficientFunds
+      end
+    RBV
+    source = append_public_methods(withdraw_source, deposit + reject)
+
+    result = RubyVow::Verification::StateChecker.new.check(source)
+    assert_equal 'CONDITIONAL', result[:status], result.inspect
+    assert_equal %w[withdraw deposit reject], result.fetch(:target)
+    assert result.fetch(:obligations).all? { |item| item[:status] == 'CONDITIONAL' && item.dig(:evidence, :lean_valid) },
+      result.fetch(:obligations).inspect
+    boundaries = result.fetch(:state_boundaries)
+    assert_equal %w[withdraw deposit reject], boundaries.select { |item| item[:kind] == 'public_entry' }.map { |item| item[:method] }
+    assert_equal ['initialize'], boundaries.select { |item| item[:kind] == 'initialization' }.map { |item| item[:method] }
+    assert_equal %w[initialize withdraw deposit], boundaries.select { |item| item[:kind] == 'normal_exit' }.map { |item| item[:method] }
+    assert_equal ['reject'], boundaries.select { |item| item[:kind] == 'exception_exit' }.map { |item| item[:method] }
+    assert result.fetch(:obligations).any? { |item| item[:id].to_s.start_with?('reject:') && item[:state_boundaries].include?('exception_exit') }
+
+    Dir.mktmpdir('rubyvow-t28-multiple') do |dir|
+      path = File.join(dir, 'account.rbv')
+      File.write(path, source)
+      core_report = RubyVow::Core.check(path)
+      refute_equal 'PROVED', core_report[:status]
+      assert_equal %w[withdraw deposit reject], core_report[:target]
+      assert_includes core_report[:reason_codes], 'K_TRANSLATION_OUTSIDE_SCOPE'
+      state_obligations = core_report[:obligations].select { |item| %w[initialize withdraw deposit reject].any? { |name| item[:id].start_with?("#{name}:") } }
+      refute_empty state_obligations
+      assert_includes state_obligations.flat_map { |item| item[:state_boundaries] || [] }, 'normal_exit'
+      deposit_obligations = state_obligations.select { |item| item[:id].start_with?('deposit:') }
+      refute_empty deposit_obligations
+      assert deposit_obligations.all? { |item| item[:status] == 'CONDITIONAL' }, deposit_obligations.inspect
+      deposit_obligations.each do |item|
+        lean_source = item.dig(:evidence, :lean_source).to_s
+        guard = lean_source.lines.find { |line| line.include?('(hpre :') }
+        refute_nil guard, item.inspect
+        assert_includes guard, 'balance'
+        assert_includes guard, 'amount'
+      end
+      assert deposit_obligations.all? { |item| item[:state_boundaries]&.include?('public_entry') && item[:state_boundaries]&.include?('normal_exit') },
+        deposit_obligations.inspect
+      reject_obligations = state_obligations.select { |item| item[:id].start_with?('reject:') }
+      assert reject_obligations.any? { |item| item[:state_boundaries]&.include?('exception_exit') }, reject_obligations.inspect
+    end
+
+    changed_reject = reject.sub('raise InsufficientFunds', "@balance = @balance - amount\n        raise InsufficientFunds")
+    changed = RubyVow::Verification::StateChecker.new.check(append_public_methods(withdraw_source, deposit + changed_reject))
+    assert_equal 'REFUTED', changed[:status], changed.inspect
+    refuted = changed.fetch(:obligations).find { |item| item[:id] == 'reject:exception_state' }
+    refute_nil refuted, changed.fetch(:obligations).inspect
+    assert_includes refuted.fetch(:reason_codes), 'STATE_CHANGED_BEFORE_RAISE'
+    assert refuted.fetch(:counterexample)
+
+    missing_post = deposit.lines.reject { |line| line.strip.start_with?('ensures ') }.join
+    missing = RubyVow::Verification::StateChecker.new.check(append_public_methods(withdraw_source, missing_post))
+    assert_equal 'ERROR', missing[:status], missing.inspect
+    assert_includes missing.fetch(:errors).map { |item| item[:code] }, 'MISSING_STATE_POSTCONDITION'
+
+    duplicate = RubyVow::Verification::StateChecker.new.check(append_public_methods(withdraw_source, deposit + deposit))
+    assert_equal 'ERROR', duplicate[:status], duplicate.inspect
+    assert_includes duplicate.fetch(:errors).map { |item| item[:code] }, 'STATE_DUPLICATE_METHOD'
+  end
+
+  def test_core_rejects_an_unverified_method_in_a_verified_state_class
     source = withdraw_source.sub(/\nend\s*\z/, "\n" + <<~RBV.chomp)
-      # rubyvow: 1.1
-      verified def unsafe(amount: Integer) -> Integer
-        ensures result == amount + 100
+      def unsafe(amount)
         amount
       end
       end
     RBV
-    assert_equal 3, source.lines.map(&:strip).count { |line| line.match?(/\Averified def\s+/) }, source
+    assert_equal 2, source.lines.map(&:strip).count { |line| line.match?(/\Averified def\s+/) }, source
     Dir.mktmpdir('rubyvow-t28-mixed') do |dir|
       path = File.join(dir, 'account.rbv')
       File.write(path, source)
       report = RubyVow::Core.check(path)
       assert_equal 'ERROR', report[:status], report.inspect
-      assert_includes report[:reason_codes], 'STATE_MULTIPLE_METHODS'
+      assert_includes report[:reason_codes], 'STATE_UNVERIFIED_METHOD'
       refute_equal ['withdraw', 'unsafe'], report[:target]
     end
   end
@@ -265,5 +341,9 @@ class T28ScalarStateTest < Minitest::Test
         end
       end
     RBV
+  end
+
+  def append_public_methods(source, methods)
+    source.sub(/\nend\s*\z/, "\n#{methods}end\n")
   end
 end

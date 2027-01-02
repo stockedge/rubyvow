@@ -2,6 +2,7 @@
 
 require 'digest'
 require_relative '../analysis/yield_counts'
+require_relative '../ir/ruby_flow'
 
 module RubyVow
   module Verification
@@ -65,10 +66,15 @@ module RubyVow
         pre_texts = @method[:clauses].select { |c| c[:kind] == 'requires' }.map { |c| expand_specfuns(c[:text]) }.reject { |text| nullable_guard_text?(text) }
         @method[:params].each { |p| pre_texts.concat(Analysis::Types.refinement_constraints(p[:type], p[:name], types)) }
         declared_posts = @method[:clauses].select { |c| c[:kind] == 'ensures' }.map { |c| expand_specfuns(c[:text]) }
+        source_flow = source_control_flow
         body_text = supported_conditional_body(@method[:body]) || @method[:body]
         return_refinements = Analysis::Types.refinement_constraints(@method[:return_type], 'result', types)
         post_claims = declared_posts + return_refinements.map { |constraint| "return type refinement: #{constraint}" }
-        post_texts = (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{body_text})") }
+        post_texts = if source_flow
+                       declared_posts + return_refinements
+                     else
+                       (declared_posts + return_refinements).map { |s| s.gsub(/\bresult\b/, "(#{body_text})") }
+                     end
         state_origins = Array(@method[:state_postcondition_origins])
         post_vacuous = declared_posts.each_with_index.map do |text, index|
           origin = state_origins[index]
@@ -81,18 +87,19 @@ module RubyVow
         if nullable_operation_in_source?(@method[:body], nullable_guards) || declared_posts.any? { |text| nullable_operation_in_source?(text, nullable_guards) }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches an arithmetic or ordering operation without a non-nil precondition')
         end
-        if @method[:unsupported_body] && body_text == @method[:body]
+        if @method[:unsupported_body] && body_text == @method[:body] && !source_flow
           return unknown_result('UNSUPPORTED_BODY', 'Method body has multiple statements outside the supported expression subset')
         end
-        if unmodeled_control_body?(@method[:body])
+        if unmodeled_control_body?(@method[:body]) && !source_flow
           return unknown_result('UNSUPPORTED_BODY', 'Rescue and ensure control flow are outside the supported expression subset')
         end
-        if body_text == @method[:body] && @method[:body].to_s.lines.any? { |line| line.strip.start_with?('if ') }
+        if body_text == @method[:body] && @method[:body].to_s.lines.any? { |line| line.strip.start_with?('if ') } && !source_flow
           return unknown_result('UNSUPPORTED_BODY', 'Conditional body shape is outside the supported single if/else subset')
         end
         pre = parse(pre_texts.empty? ? 'true' : pre_texts.map { |s| "(#{s})" }.join(' && '))
         posts = post_texts.map { |s| parse(s) }
-        body_expression = parse(body_text)
+        posts = posts.map { |post| FlowPost.new(post, source_flow) } if source_flow
+        body_expression = source_flow || parse(body_text)
         parameter_types = @method[:params].to_h do |p|
           type = p[:type] == 'Integer?' && nullable_guards.include?(p[:name]) ? 'Integer' : p[:type]
           [p[:name], type == 'Bool' ? :boolean : type == 'Integer' ? :integer : type]
@@ -100,7 +107,11 @@ module RubyVow
         if posts.any? { |post| post.inferred_type(post.tree, parameter_types) == :nullable_unsafe }
           return unknown_result('NULLABLE_NOT_NARROWED', 'Nullable value reaches a contract arithmetic or ordering operation without a non-nil precondition')
         end
-        inferred_body_type = body_expression.inferred_type(body_expression.tree, parameter_types)
+        inferred_body_type = if source_flow
+                               source_flow.inferred_type(parameter_types)
+                             else
+                               body_expression.inferred_type(body_expression.tree, parameter_types)
+                             end
         expected_ir_type = { 'Integer' => :integer, 'Bool' => :boolean }.fetch(@method[:return_type], @method[:return_type])
         compatible = inferred_body_type == expected_ir_type || Analysis::Types.compatible?(inferred_body_type.to_s, @method[:return_type], types)
         if @method[:return_type] == 'Integer' && inferred_body_type == :integer
@@ -458,6 +469,48 @@ module RubyVow
           origin[:normalized_digest] == Digest::SHA256.hexdigest(normalized_text)
       end
 
+      class FlowPost
+        attr_reader :tree
+
+        def initialize(expression, flow)
+          @expression, @flow = expression, flow
+          @tree = expression.tree
+        end
+
+        def evaluate(env)
+          @expression.evaluate(env.merge('result' => @flow.evaluate(env)))
+        end
+
+        def inferred_type(_node = nil, environment = {})
+          @expression.inferred_type(@expression.tree, environment.merge('result' => @flow.inferred_type(environment)))
+        end
+
+        def smt
+          @expression.smt.gsub(/\bresult\b/, @flow.smt)
+        end
+
+        def lean
+          @expression.lean.gsub(/\bresult\b/, "(#{@flow.lean})")
+        end
+      end
+
+      def source_control_flow
+        body = @method[:body].to_s
+        return nil if @method[:unsupported_body] && !@method[:control_flow_supported]
+        return nil unless body.match?(/\breturn\b|\b(?:if|unless)\b|\A\s*begin\b/m)
+        return nil unless @method[:params].any?
+        method_name = @method[:target].to_s.split(/[.#]/).last
+        return nil unless method_name&.match?(/\A[a-z_]\w*[!?=]?\z/)
+        parameters = @method[:params].map { |parameter| parameter[:name] }
+        synthetic_target = "RubyVowFlow.#{method_name}"
+        synthetic = "class RubyVowFlow\n  def self.#{method_name}(#{parameters.join(', ')})\n#{body.lines.map { |line| "    #{line}" }.join}  end\nend\n"
+        flow = IR::RubyFlow.from_source(synthetic, synthetic_target)
+        return nil unless flow.params == parameters
+        flow
+      rescue IR::ParseError, StandardError
+        nil
+      end
+
       def kernel_sort(type, declarations, nullable: false)
         text = type.to_s
         is_nullable = text.end_with?('?')
@@ -549,7 +602,7 @@ module RubyVow
       end
 
       def find_counterexample(params, pre, post)
-        body = parse(@method[:body])
+        body = source_control_flow || parse(@method[:body])
         each_env(params) do |env|
           next unless pre.evaluate(env) == true
           result = body.evaluate(env)
