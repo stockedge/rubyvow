@@ -139,14 +139,23 @@ module RubyVow
       end
 
       def cancel!(cause: nil)
+        changed, callback = mark_cancelled!(cause: cause)
+        callback&.call
+        changed
+      end
+
+      # Publish the cancellation state under the token lock and return its
+      # observer callback separately. Scopes can set the state before starting
+      # a child, then invoke user-supplied observers without holding a scope
+      # lock.
+      def mark_cancelled!(cause: nil)
         changed = @mutex.synchronize do
           next false if @cancelled
           @cancelled = true
           @cause_error = cause
           true
         end
-        @on_cancel.call if changed && @on_cancel
-        changed
+        [changed, changed && @on_cancel ? -> { @on_cancel.call } : nil]
       end
       def cancelled? = @mutex.synchronize { @cancelled }
       def check!
@@ -179,6 +188,7 @@ module RubyVow
             @error = error
             @on_failure.call(@index, error)
           ensure
+            @mutex.synchronize { @finished = true }
             @on_finish.call
           end
         end
@@ -210,6 +220,7 @@ module RubyVow
       end
       def error = @error
       def awaited? = @mutex.synchronize { @awaited }
+      def finished? = @mutex.synchronize { @finished == true }
       def joined? = @mutex.synchronize { @joined }
       def close_scope! = @mutex.synchronize { @scope_closed = true }
 
@@ -237,56 +248,94 @@ module RubyVow
         @on_cancel = on_cancel
         @cancel_requested = false
         @mutex = Mutex.new
+        @await_condition = ConditionVariable.new
+        @awaiting_count = 0
         @closed = false
       end
 
       def fork(&block)
         raise ArgumentError, "fork requires a block" unless block
-        raise TaskScopeError, "scope is closed" if @closed
-        active = @tasks.count { |task| !task.joined? }
-        raise TaskScopeError, "task limit #{@limit} exceeded" if active >= @limit
-        index = @tasks.length
-        token = CancellationToken.new(on_cancel: -> { @on_cancel.call(index) if @on_cancel })
-        cancel_on_creation = @mutex.synchronize do
+        task = nil
+        token = nil
+        cancel_on_creation = false
+        cancel_callback = nil
+        @mutex.synchronize do
+          raise TaskScopeError, "scope is closed" if @closed
+          active = @tasks.count { |child| !child.finished? }
+          raise TaskScopeError, "task limit #{@limit} exceeded" if active >= @limit
+          index = @tasks.length
+          token = CancellationToken.new(on_cancel: -> { @on_cancel.call(index) if @on_cancel })
           failure_unhandled = @failed_indices.any? do |failed_index|
             failed_task = @tasks[failed_index]
             failed_task.nil? || !failed_task.awaited?
           end
           @cancel_requested = false if @cancel_requested && !failure_unhandled
+          cancel_on_creation = @cancel_requested && failure_unhandled
+          if cancel_on_creation
+            failed_task = @tasks[@failed_indices.find do |failed_index|
+              candidate = @tasks[failed_index]
+              candidate.nil? || !candidate.awaited?
+            end]
+            _changed, cancel_callback = token.mark_cancelled!(cause: failed_task&.error)
+          end
+          task = Task.new(index, token,
+                          on_failure: lambda do |failed_index, error|
+                            # An in-flight await has already taken responsibility for receiving this failure.
+                            unless error.is_a?(TaskCancelled) || task.awaited?
+                              cancel_after_child_failure(failed_index, error)
+                            end
+                          end,
+                          on_finish: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } },
+                          on_join: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } }, &block)
+          @tasks << task
           @tokens << [index, token]
-          @cancel_requested && failure_unhandled
+          begin
+            # Registration and thread start are atomic with respect to scope
+            # closure and concurrent forks.
+            task.start
+          rescue Exception
+            @tasks.pop if @tasks.last.equal?(task)
+            @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) }
+            raise
+          end
         end
-        task = Task.new(index, token,
-                        on_failure: lambda do |failed_index, error|
-                          # An in-flight await has already taken responsibility
-                          # for receiving this failure; do not cancel siblings.
-                          unless error.is_a?(TaskCancelled) || task.awaited?
-                            cancel_after_child_failure(failed_index, error)
-                          end
-                        end,
-                        on_finish: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } },
-                        on_join: -> { @mutex.synchronize { @tokens.delete_if { |_task_index, candidate| candidate.equal?(token) } } }, &block)
-        @tasks << task
-        token.cancel! if cancel_on_creation
-        task.start
-        @tasks.last
+        cancel_callback&.call
+        task
       end
 
       def await(task)
-        raise TaskScopeError, "scope is closed" if @closed
-        ensure_owned!(task)
+        registered = false
+        Thread.handle_interrupt(Exception => :never) do
+          @mutex.synchronize do
+            raise TaskScopeError, "scope is closed" if @closed
+            ensure_owned!(task)
+            @awaiting_count += 1
+            registered = true
+          end
+        end
         task.await
+      ensure
+        if registered
+          Thread.handle_interrupt(Exception => :never) do
+            @mutex.synchronize do
+              @awaiting_count -= 1
+              @await_condition.broadcast
+            end
+          end
+        end
       end
 
       def errors
-        @tasks.filter_map do |task|
+        tasks = @mutex.synchronize { @tasks.dup }
+        tasks.filter_map do |task|
           error = task.error
           { "task" => task.index, "class" => error.class.name, "message" => error.message } if error
         end.freeze
       end
 
       def all_tasks_joined?
-        @closed && @tasks.all?(&:joined?)
+        tasks, closed = @mutex.synchronize { [@tasks.dup, @closed] }
+        closed && tasks.all?(&:joined?)
       end
 
       def run
@@ -296,16 +345,24 @@ module RubyVow
           result = yield self
         rescue Exception => error
           parent_error = error
-          @tasks.each { |task| task.cancel!(cause: error) }
+          @mutex.synchronize { @closed = true }
+          cancel_all(cause: error)
         ensure
-          @tasks.each(&:join)
-          @closed = true
-          @tasks.each(&:close_scope!)
+          tasks = @mutex.synchronize do
+            @closed = true
+            @tasks.dup
+          end
+          tasks.each(&:join)
+          @mutex.synchronize do
+            @await_condition.wait(@mutex) while @awaiting_count.positive?
+          end
+          tasks.each(&:close_scope!)
         end
-        unhandled = @tasks.select { |task| task.error && !task.awaited? }
+        failed_indices = @mutex.synchronize { @failed_indices.dup }
+        unhandled = tasks.select { |task| task.error && !task.awaited? }
         failed = unhandled.find { |task| !task.error.is_a?(TaskCancelled) }
-        failed ||= unhandled.first if @failed_indices.empty?
-        awaited_cancellation = parent_error.is_a?(TaskCancelled) && @tasks.any? do |task|
+        failed ||= unhandled.first if failed_indices.empty?
+        awaited_cancellation = parent_error.is_a?(TaskCancelled) && tasks.any? do |task|
           task.awaited? && task.error.equal?(parent_error)
         end
         raise failed.error if awaited_cancellation && parent_error.cause_error &&
@@ -321,12 +378,12 @@ module RubyVow
         raise TaskScopeError, "task does not belong to this scope" unless @tasks.include?(task)
       end
 
-      def cancel_all(except: nil)
+      def cancel_all(except: nil, cause: nil)
         tokens = @mutex.synchronize do
           @cancel_requested = true
           @tokens.filter_map { |index, token| token unless index == except }
         end
-        tokens.each(&:cancel!)
+        tokens.each { |token| token.cancel!(cause: cause) }
       end
 
       def cancel_after_child_failure(failed_index, failure_error)

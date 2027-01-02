@@ -63,6 +63,242 @@ class T44TaskScopeReplayTest < Minitest::Test
     end
   end
 
+  def test_finished_unjoined_task_releases_limit_but_running_task_does_not
+    scope = Runtime::TaskScope.new(limit: 1)
+    first = second = nil
+    scope.run do |owned|
+      first = owned.fork { |_token| :first }
+      Timeout.timeout(2) { Thread.pass until first.finished? }
+      second = owned.fork { |_token| :second }
+      assert_equal :first, owned.await(first)
+      assert_equal :second, owned.await(second)
+    end
+    assert scope.all_tasks_joined?
+
+    gate = Queue.new
+    started = Queue.new
+    Runtime::TaskScope.new(limit: 1).run do |owned|
+      running = owned.fork { |_token| started << true; gate.pop; :done }
+      started.pop
+      assert_raises(Runtime::TaskScopeError) { owned.fork { |_token| :over_limit } }
+      gate << true
+      assert_equal :done, owned.await(running)
+    end
+  ensure
+    gate << true if gate
+  end
+
+  def test_concurrent_forks_reserve_the_limit_atomically
+    token_class = Runtime::CancellationToken.singleton_class
+    original_new = Runtime::CancellationToken.method(:new)
+    token_entered = Queue.new
+    second_token_entered = Queue.new
+    token_release = Queue.new
+    token_lock = Mutex.new
+    token_calls = 0
+    token_class.define_method(:new) do |on_cancel: nil|
+      call_number = token_lock.synchronize { token_calls += 1 }
+      if call_number == 1
+        token_entered << true
+        token_release.pop
+      else
+        second_token_entered << true
+      end
+      original_new.call(on_cancel: on_cancel)
+    end
+
+    scope = Runtime::TaskScope.new(limit: 1)
+    child_release = Queue.new
+    outcomes = Queue.new
+    callers = []
+    scope.run do |owned|
+      callers << Thread.new do
+        outcomes << [:ok, owned.fork { |_token| child_release.pop; :first }]
+      rescue Runtime::TaskScopeError => error
+        outcomes << [:rejected, error]
+      end
+      token_entered.pop
+      second_attempt = Queue.new
+      callers << Thread.new do
+        second_attempt << true
+        outcomes << [:ok, owned.fork { |_token| child_release.pop; :second }]
+      rescue Runtime::TaskScopeError => error
+        outcomes << [:rejected, error]
+      end
+      second_attempt.pop
+      # The first fork is paused after its capacity check. A second constructor
+      # call here would show both callers passed the same unreserved slot.
+      extra_constructor = begin
+        Timeout.timeout(0.1) { second_token_entered.pop }
+        true
+      rescue Timeout::Error
+        false
+      end
+      refute extra_constructor
+      token_release << true
+      callers.each(&:join)
+      records = 2.times.map { outcomes.pop }
+      successful = records.select { |kind, _value| kind == :ok }
+      rejected = records.select { |kind, _value| kind == :rejected }
+      assert_equal 1, successful.length
+      assert_equal 1, rejected.length
+      child_release << true
+      assert_equal :first, owned.await(successful.first.last) if successful.first.last.index == 0
+      assert_equal :second, owned.await(successful.first.last) if successful.first.last.index == 1
+    end
+  ensure
+    token_release << true if token_release
+    2.times { child_release << true } if child_release
+    callers&.each { |thread| thread.join(2) }
+    token_class.define_method(:new, original_new) if token_class && original_new
+  end
+
+  def test_scope_close_waits_for_inflight_fork_registration
+    token_class = Runtime::CancellationToken.singleton_class
+    original_new = Runtime::CancellationToken.method(:new)
+    token_entered = Queue.new
+    token_release = Queue.new
+    body_return_gate = Queue.new
+    token_class.define_method(:new) do |on_cancel: nil|
+      token_entered << true
+      token_release.pop
+      original_new.call(on_cancel: on_cancel)
+    end
+
+    scope = Runtime::TaskScope.new(limit: 1)
+    fork_caller = nil
+    result = Queue.new
+    owner = Thread.new do
+      result << scope.run do |owned|
+        fork_caller = Thread.new { owned.fork { |_token| :done } }
+        body_return_gate.pop
+        :scope_result
+      end
+    end
+    token_entered.pop
+    body_return_gate << true
+    returned_before_fork = begin
+      Timeout.timeout(0.1) { result.pop }
+      true
+    rescue Timeout::Error
+      false
+    end
+    refute returned_before_fork, "scope must include a fork already inside its registration critical section"
+    token_release << true
+    Timeout.timeout(2) { owner.join }
+    Timeout.timeout(2) { fork_caller.join }
+    assert_equal :scope_result, result.pop
+    assert scope.all_tasks_joined?
+  ensure
+    token_release << true if token_release
+    body_return_gate << true if body_return_gate
+    owner&.join(2)
+    fork_caller&.join(2)
+    token_class.define_method(:new, original_new) if token_class && original_new
+  end
+
+  def test_scope_close_waits_for_registered_await_to_finish
+    scope_ready = Queue.new
+    leave_body = Queue.new
+    child_release = Queue.new
+    child_started = Queue.new
+    await_returned = Queue.new
+    leave_await = Queue.new
+    scope_result = Queue.new
+    task = nil
+    scope = Runtime::TaskScope.new(limit: 1)
+    owner = Thread.new do
+      scope_result << scope.run do |owned|
+        task = owned.fork { |_token| child_started << true; child_release.pop; :done }
+        scope_ready << owned
+        leave_body.pop
+        :scope_result
+      end
+    end
+    owned = scope_ready.pop
+    child_started.pop
+    original_await = task.method(:await)
+    task.define_singleton_method(:await) do
+      value = original_await.call
+      await_returned << true
+      leave_await.pop
+      value
+    end
+    waiter_result = Queue.new
+    waiter = Thread.new { waiter_result << owned.await(task) }
+    Timeout.timeout(2) { Thread.pass until task.awaited? }
+    leave_body << true
+    child_release << true
+    await_returned.pop
+    returned_while_await_registered = begin
+      Timeout.timeout(0.1) { scope_result.pop }
+      true
+    rescue Timeout::Error
+      false
+    end
+    refute returned_while_await_registered
+    leave_await << true
+    Timeout.timeout(2) { waiter.join }
+    Timeout.timeout(2) { owner.join }
+    assert_equal :done, waiter_result.pop
+    assert_equal :scope_result, scope_result.pop
+    assert scope.all_tasks_joined?
+  ensure
+    leave_body << true if leave_body
+    child_release << true if child_release
+    leave_await << true if leave_await
+    waiter&.join(2)
+    owner&.join(2)
+  end
+
+  def test_interrupted_registered_await_does_not_strand_scope_close
+    task_ready = Queue.new
+    body_return = Queue.new
+    child_release = Queue.new
+    scope_result = Queue.new
+    scope = Runtime::TaskScope.new(limit: 1)
+    task = nil
+    owner = Thread.new do
+      scope_result << scope.run do |owned|
+        task = owned.fork { |_token| task_ready << true; child_release.pop; :done }
+        task_ready.pop
+        body_return.pop
+        :scope_result
+      end
+    end
+    Timeout.timeout(2) { Thread.pass until task }
+    original_await = task.method(:await)
+    await_returned = Queue.new
+    hold_await_return = Queue.new
+    task.define_singleton_method(:await) do
+      value = original_await.call
+      await_returned << true
+      hold_await_return.pop
+      value
+    end
+    waiter = Thread.new do
+      scope.await(task)
+    rescue RuntimeError => error
+      error.message
+    end
+    Timeout.timeout(2) { Thread.pass until task.awaited? }
+    body_return << true
+    child_release << true
+    await_returned.pop
+    waiter.raise("interrupt await")
+    Timeout.timeout(2) { waiter.join }
+    assert_equal "interrupt await", waiter.value
+    Timeout.timeout(2) { owner.join }
+    assert_equal :scope_result, scope_result.pop
+    assert scope.all_tasks_joined?
+  ensure
+    body_return << true if body_return
+    child_release << true if child_release
+    hold_await_return << true if hold_await_return
+    waiter&.join(2)
+    owner&.join(2)
+  end
+
   def test_scope_closes_unawaited_handles_and_propagates_non_standard_child_failures
     escaped = nil
     scope = Runtime::TaskScope.new(limit: 1)
@@ -136,6 +372,36 @@ class T44TaskScopeReplayTest < Minitest::Test
       sibling_gate << :continue
       assert_equal :sibling_completed, scope.await(sibling)
     end
+  end
+
+  def test_new_child_is_cancelled_before_its_first_checkpoint_after_unhandled_failure
+    cancellation_observer_entered = Queue.new
+    cancellation_observer_release = Queue.new
+    observed_cancelled = Queue.new
+    scope = Runtime::TaskScope.new(limit: 2, on_cancel: ->(_index) { cancellation_observer_entered << true; cancellation_observer_release.pop })
+    failure = nil
+    child = nil
+    forker = nil
+    scope.run do |owned|
+      failure = owned.fork { |_token| raise "unhandled root failure" }
+      Timeout.timeout(2) { Thread.pass until failure.error }
+      forker = Thread.new do
+        child = owned.fork do |token|
+          observed_cancelled << token.cancelled?
+          token.check!
+        end
+      end
+      cancellation_observer_entered.pop
+      assert_equal true, observed_cancelled.pop
+      cancellation_observer_release << true
+      Timeout.timeout(2) { forker.join }
+      assert_raises(Runtime::TaskCancelled) { owned.await(child) }
+      assert_raises(RuntimeError) { owned.await(failure) }
+    end
+    assert scope.all_tasks_joined?
+  ensure
+    cancellation_observer_release << true
+    forker&.join(2)
   end
 
   def test_awaited_child_failure_escaping_parent_cancels_and_joins_sibling
