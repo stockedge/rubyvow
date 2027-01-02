@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'digest'
+require 'json'
 require 'open3'
 require 'rbconfig'
+require 'rubygems/package'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/spec_packages'
 
@@ -66,14 +69,33 @@ class RubyVowIsolatedPackageTest < Minitest::Test
         chdir: ROOT
       )
       assert build_status.success?, "gem build failed: #{build_error}\n#{built}"
+      runtime_lock = JSON.parse(File.read(File.join(ROOT, 'test/fixtures/spec_packages/t37_runtime_lock.json')))
+      base64_lock = runtime_lock.fetch('packages').find { |package| package.fetch('name') == 'base64' }
+      assert_equal '0.3.0', base64_lock.fetch('version')
+      dependency = Gem::Package.new(gem_file).spec.runtime_dependencies.find { |item| item.name == 'base64' }
+      assert dependency && dependency.requirement == Gem::Requirement.new("= #{base64_lock.fetch('version')}"),
+        'package must pin the validated base64 runtime dependency'
+      base64_gem = File.join(Gem.default_dir, 'cache', base64_lock.fetch('artifact'))
+      assert File.file?(base64_gem), "validated base64 artifact is missing from pinned Ruby cache: #{base64_gem}"
+      assert_equal base64_lock.fetch('sha256'), Digest::SHA256.file(base64_gem).hexdigest
+      isolated_env = { 'GEM_HOME' => gem_home, 'GEM_PATH' => gem_home }
+      base64_installed, base64_error, base64_status = Open3.capture3(
+        isolated_env, RbConfig.ruby, '-S', 'gem', 'install', '--local', '--ignore-dependencies', '--no-document',
+        '--install-dir', gem_home, base64_gem
+      )
+      assert base64_status.success?, "isolated base64 install failed: #{base64_error}\n#{base64_installed}"
       installed, install_error, install_status = Open3.capture3(
-        RbConfig.ruby, '-S', 'gem', 'install', '--local', '--ignore-dependencies', '--no-document',
+        isolated_env, RbConfig.ruby, '-S', 'gem', 'install', '--local', '--ignore-dependencies', '--no-document',
         '--install-dir', gem_home, gem_file
       )
       assert install_status.success?, "isolated install failed: #{install_error}\n#{installed}"
 
       script = <<~'RUBY'
+        require 'base64'
         require 'rubyvow'
+        base64_spec = Gem.loaded_specs.fetch('base64')
+        abort "base64 loaded outside isolated GEM_HOME: #{base64_spec.full_gem_path}" unless
+          File.expand_path(base64_spec.full_gem_path).start_with?(File.expand_path(ENV.fetch('GEM_HOME')))
         spec = Gem.loaded_specs.fetch('rubyvow')
         abort "loaded outside isolated GEM_HOME: #{spec.full_gem_path}" unless
           File.expand_path(spec.full_gem_path).start_with?(File.expand_path(ENV.fetch('GEM_HOME')))
@@ -83,7 +105,7 @@ class RubyVowIsolatedPackageTest < Minitest::Test
         puts RubyVow::Core.identity
       RUBY
       missing_solver = File.join(dir, 'solver-not-installed.exe')
-      env = { 'GEM_HOME' => gem_home, 'GEM_PATH' => gem_home, 'RUBYVOW_Z3' => missing_solver, 'RUBYLEMMA_ROOT' => nil }
+      env = isolated_env.merge('RUBYVOW_Z3' => missing_solver, 'RUBYLEMMA_ROOT' => nil)
       stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, '-e', script, chdir: dir)
       assert status.success?, "installed gem could not load outside checkout: #{stderr}\n#{stdout}"
       assert_match(/\A[0-9a-f]{64}\s*\z/, stdout)
