@@ -124,7 +124,8 @@ module RubyVow
       manifest_path = File.join(package_dir, "package.json")
       return route_unknown("PACKAGE_NOT_INSTALLED", "spec package is not installed") unless File.file?(manifest_path)
       manifest = read_stored_package(package_dir, package_id)
-      routes_doc = JSON.parse(File.read(safe_child(package_dir, manifest.dig("contracts", "path"))), allow_duplicate_key: false)
+      contracts_bytes = read_locked_payload(package_dir, manifest, "contracts")
+      routes_doc = JSON.parse(contracts_bytes, allow_duplicate_key: false)
       routes = routes_doc.is_a?(Hash) ? routes_doc["routes"] : nil
       return route_unknown("CONTRACT_ROUTE_MISSING", "contract sidecar has no routes") unless routes.is_a?(Array) && !routes.empty?
       matching_routes = routes.select { |item| item.is_a?(Hash) && item["target"] == target }
@@ -132,13 +133,21 @@ module RubyVow
       raise ArgumentError, "contract route target is duplicated" unless matching_routes.length == 1
       route = matching_routes.first
       expected_external = "#{manifest.dig('gem', 'name')}@#{manifest.dig('gem', 'version')}"
-      rbs = File.read(safe_child(package_dir, manifest.dig("rbs", "path")))
-      effects = JSON.parse(File.read(safe_child(package_dir, manifest.dig("effects", "path"))), allow_duplicate_key: false)
+      rbs = read_locked_payload(package_dir, manifest, "rbs").force_encoding(Encoding::UTF_8)
+      effects = JSON.parse(read_locked_payload(package_dir, manifest, "effects"), allow_duplicate_key: false)
       validate_monitor_route!(route, target, expected_external, rbs, effects)
       monitor = route.fetch("dynamic_monitor")
+      package_binding = {
+        "manifest_sha256" => Digest::SHA256.hexdigest(canonical_manifest(manifest)),
+        "files_sha256" => FILE_FIELDS.to_h { |field| [field, manifest.dig(field, "sha256")] },
+        "route_sha256" => Digest::SHA256.hexdigest(canonical_manifest(route)),
+        "dynamic_monitor_sha256" => Digest::SHA256.hexdigest(canonical_manifest(monitor)),
+        "provenance" => manifest.fetch("provenance")
+      }
       {
         "schema" => 1, "status" => "DYNAMIC_MONITOR_ONLY", "package_id" => package_id,
         "target" => target, "external_spec" => expected_external,
+        "package_binding" => package_binding,
         "dynamic_monitoring" => { "available" => true, "parameters" => monitor.fetch("parameters"),
           "requires" => monitor.fetch("requires"), "ensures" => monitor.fetch("ensures") },
         "trusted_contract" => { "available" => false, "trusted" => false, "approved" => false },
@@ -448,6 +457,17 @@ module RubyVow
         end
       end
       JSON.generate(canonical_value.call(manifest))
+    end
+
+    # Recheck the digest of the exact bytes consumed by a route. The earlier
+    # whole-package validation and this read are separate operations, so a
+    # concurrent replacement must not slip between them.
+    def read_locked_payload(package_dir, manifest, field)
+      record = manifest.fetch(field)
+      bytes = File.binread(safe_child(package_dir, record.fetch("path")))
+      actual = Digest::SHA256.hexdigest(bytes)
+      raise ArgumentError, "#{field} payload changed after package validation" unless actual == record.fetch("sha256")
+      bytes
     end
 
     def write_manifest_lock(package_dir, manifest)

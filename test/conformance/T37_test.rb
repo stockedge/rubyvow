@@ -170,6 +170,45 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
       assert_equal "DYNAMIC_MONITOR_ONLY", route.fetch("status")
       refute route.dig("trusted_contract", "trusted")
       assert_equal "UNKNOWN", route.dig("individual_proof", "status")
+      manifest = JSON.parse(File.read(File.join(installed.fetch("package_path"), "package.json")))
+      binding = route.fetch("package_binding")
+      assert_equal Digest::SHA256.hexdigest(RubyVow::SpecPackages.canonical_manifest(manifest)), binding.fetch("manifest_sha256")
+      assert_equal %w[artifact contracts effects rbs].to_h { |field| [field, manifest.dig(field, "sha256")] }, binding.fetch("files_sha256")
+      route_doc = JSON.parse(File.read(File.join(installed.fetch("package_path"), manifest.dig("contracts", "path"))))
+      locked_route = route_doc.fetch("routes").first
+      assert_equal Digest::SHA256.hexdigest(RubyVow::SpecPackages.canonical_manifest(locked_route)), binding.fetch("route_sha256")
+      assert_equal Digest::SHA256.hexdigest(RubyVow::SpecPackages.canonical_manifest(locked_route.fetch("dynamic_monitor"))), binding.fetch("dynamic_monitor_sha256")
+      assert_equal manifest.fetch("provenance"), binding.fetch("provenance")
+    end
+  end
+
+  def test_contract_route_rechecks_exact_locked_payload_bytes_after_manifest_validation
+    Dir.mktmpdir("rubyvow-t37-route-race") do |root|
+      source = generic_routed_package(root)
+      store = File.join(root, "store")
+      installed = RubyVow::SpecPackages.install(source, store: store)
+      package_dir = installed.fetch("package_path")
+      original_read = RubyVow::SpecPackages.method(:read_stored_package)
+      mutated = false
+      RubyVow::SpecPackages.define_singleton_method(:read_stored_package) do |directory, package_id|
+        manifest = original_read.call(directory, package_id)
+        unless mutated
+          contracts_path = File.join(directory, manifest.dig("contracts", "path"))
+          contracts = JSON.parse(File.read(contracts_path))
+          contracts.dig("routes", 0, "dynamic_monitor", "ensures")[0] = "result <= 0"
+          File.write(contracts_path, JSON.generate(contracts))
+          mutated = true
+        end
+        manifest
+      end
+      route = RubyVow::SpecPackages.contract_route(store: store, package_id: "example-1.2.3", target: "Example#call")
+      assert_equal true, mutated
+      assert_equal "UNKNOWN", route.fetch("status")
+      assert_includes route.fetch("reason_codes"), "PACKAGE_ROUTE_INVALID"
+      assert_match(/payload changed after package validation/, route.fetch("message"))
+      assert File.directory?(package_dir)
+    ensure
+      RubyVow::SpecPackages.define_singleton_method(:read_stored_package, original_read) if original_read
     end
   end
 
