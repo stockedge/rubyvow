@@ -5,7 +5,7 @@ require "digest"
 require_relative "../../lib/rubyvow/analysis/source_effects"
 
 class SourceEffectSoundnessTest < Minitest::Test
-  def pinned_contract(id, effects, dependencies: [], approved: true, revoked: false)
+  def pinned_contract(id, effects, target: "Ledger.write", dependencies: [], approved: true, revoked: false)
     artifact_digest = Digest::SHA256.hexdigest("artifact-for-#{id}")
     history = [{ event_id: "#{id}:approval", decision: "approved", approver: "security-team",
                  timestamp: "2026-12-30T00:00:00Z", artifact_sha256: artifact_digest }]
@@ -13,7 +13,7 @@ class SourceEffectSoundnessTest < Minitest::Test
       history << { event_id: "#{id}:revocation", decision: "revoked", approver: "security-team",
                    timestamp: "2026-12-31T00:00:00Z", artifact_sha256: artifact_digest }
     end
-    { id: id, effects: effects, dependencies: dependencies, approved: approved, revoked: revoked,
+    { id: id, target: target, effects: effects, dependencies: dependencies, approved: approved, revoked: revoked,
       package: { name: "test-gem", version: "1.0.0", platform: "ruby", artifact_path: "test-gem.gem",
                  artifact_sha256: artifact_digest },
       approval_history: history.map { |event| event.transform_keys(&:to_s) } }
@@ -261,6 +261,24 @@ class SourceEffectSoundnessTest < Minitest::Test
     assert_match(/ambiguous trusted contract id/, result.dig("contract_errors", 0, "reason"))
   end
 
+  def test_trusted_external_contract_is_bound_to_the_exact_call_target
+    source = "class Worker; def run; Ledger.write; end; end"
+    effects = { needs: [], reads: [], writes: ["ledger"], fails: [] }
+    exact = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { writes: ["ledger"] },
+      external_effects: { "Ledger.write" => pinned_contract("ledger-write", effects) })
+    assert_equal "CONDITIONAL", exact.fetch("status"), exact.inspect
+    assert_equal "ledger-write", exact.dig("resolved_calls", 0, "contract_id")
+
+    # Mutant: a fully pinned package cannot lend its effects to another method.
+    wrong_target = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { writes: ["ledger"] },
+      external_effects: { "Ledger.write" => pinned_contract("ledger-write", effects, target: "Other.write") })
+    assert_equal "UNKNOWN", wrong_target.fetch("status"), wrong_target.inspect
+    assert_match(/target mismatch/, wrong_target.dig("unresolved_calls", 0, "reason"))
+    assert_match(/target mismatch/, wrong_target.dig("contract_errors", 0, "reason"))
+  end
+
   def test_missing_dependency_id_is_not_resolved_through_external_key_alias
     source = "class Worker; def run; Ledger.write; end; end"
     empty = { needs: [], reads: [], writes: [], fails: [] }
@@ -409,7 +427,8 @@ class SourceEffectSoundnessTest < Minitest::Test
     empty = { needs: [], reads: [], writes: [], fails: [] }
     result = RubyVow::Analysis::SourceEffects.analyze(
       "class Worker; def run; Ledger.write; end; end", target: "Worker#run", declared_effects: {},
-      external_effects: { "Ledger.write" => { id: "ledger", effects: empty, dependencies: "bad", approved: true, revoked: "false" } }
+      external_effects: { "Ledger.write" => { id: "ledger", target: "Ledger.write", effects: empty,
+        dependencies: "bad", approved: true, revoked: "false" } }
     )
     assert_equal "UNKNOWN", result.fetch("status")
     assert_match(/invalid revoked flag/, result.dig("contract_errors", 0, "reason"))

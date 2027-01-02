@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "digest"
+require "json"
 require "time"
 require "prism"
 require "rubygems/version"
@@ -117,6 +118,13 @@ module RubyVow
               end
               if contract_record?(raw_contract)
                 contract_id = raw_contract["id"] || raw_contract[:id]
+                contract_target = raw_contract["target"] || raw_contract[:target]
+                unless contract_target == label
+                  reason = "external contract target mismatch: call #{label} does not match #{contract_target.inspect}"
+                  contract_errors << { "contract_id" => contract_id, "chain" => chain + [label], "reason" => reason }
+                  unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => reason }
+                  next
+                end
                 closure = contract_closure(contract_id, contract_index, raw_contract)
                 if closure[:error]
                   contract_errors << { "contract_id" => contract_id, "chain" => chain + [label], "reason" => closure[:error] }
@@ -693,7 +701,8 @@ module RubyVow
           return "invalid external effect contract: #{id}" unless effects
           package = record["package"] || record[:package]
           approval_history = record["approval_history"] || record[:approval_history]
-          digest_payload = { "id" => id, "effects" => effects, "dependencies" => dependency_ids.sort,
+          digest_payload = { "id" => id, "target" => record["target"] || record[:target],
+                             "effects" => effects, "dependencies" => dependency_ids.sort,
                              "approved" => approved, "revoked" => revoked,
                              "package" => canonical_package_pin(package),
                              "approval_history" => canonical_approval_history(approval_history) }
@@ -711,6 +720,7 @@ module RubyVow
         return nil unless dependencies.is_a?(Array)
         dependencies = dependencies.map { |entry| contract_record?(entry) ? (entry["id"] || entry[:id]) : entry }
         { "id" => record["id"] || record[:id],
+          "target" => record["target"] || record[:target],
           "effects" => normalize_effects(record["effects"] || record[:effects]),
           "dependencies" => dependencies,
           "approved" => record.key?("approved") ? record["approved"] : record[:approved],
@@ -721,6 +731,10 @@ module RubyVow
       private_class_method :contract_identity
 
       def external_pin_error(record)
+        target = record["target"] || record[:target]
+        unless target.is_a?(String) && target.match?(/\A[A-Z]\w*(?:::[A-Z]\w*)*(?:#|\.)[a-z_]\w*[!?=]?\z/)
+          return "external contract target is missing or malformed"
+        end
         package = canonical_package_pin(record["package"] || record[:package])
         expected_keys = %w[name version platform artifact_path artifact_sha256]
         return "external contract package pin is missing or malformed" unless package.is_a?(Hash) &&
