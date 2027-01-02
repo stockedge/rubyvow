@@ -40,6 +40,87 @@ class RubyVowCliBoundaryTest < Minitest::Test
     assert_equal 1, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "replay_result" => "REFUTED", "obligations" => [obligation] })
   end
 
+  def test_real_cli_prefers_input_error_to_confirmed_refutation
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED",
+      "assurance" => "independently_replayed_counterexample", "counterexample" => { "x" => -1 } }
+    code, report = with_cli({ "status" => "REFUTED", "replay_result" => "REFUTED",
+      "errors" => [{ "code" => "SOURCE_INPUT_INVALID" }], "obligations" => [obligation] })
+    assert_equal 2, code
+    assert_equal "ERROR", report.fetch("status")
+  end
+
+  def test_real_cli_prefers_internal_conflict_to_input_error_and_refutation
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED",
+      "assurance" => "independently_replayed_counterexample", "counterexample" => { "x" => -1 } }
+    code, report = with_cli({ "status" => "REFUTED", "replay_result" => "REFUTED",
+      "errors" => [{ "code" => "SOLVER_REPLAY_CONFLICT" }], "obligations" => [obligation] })
+    assert_equal 4, code
+    assert_equal "ERROR", report.fetch("status")
+  end
+
+  def test_real_cli_integrity_conflict_precedes_top_level_input_error
+    obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "UNKNOWN",
+      "reason_codes" => ["SOLVER_REPLAY_CONFLICT"] }
+    quarantine = RubyVow::Verification::Quarantine
+    original_record = quarantine.method(:record)
+    original_plan = quarantine.method(:plan_recovery)
+    quarantine.define_singleton_method(:record) { |**_options| true }
+    quarantine.define_singleton_method(:plan_recovery) { |**_options| { "status" => "PLANNED" } }
+    code, report = with_cli({ "status" => "UNKNOWN", "errors" => [{ "code" => "SOURCE_INPUT_INVALID" }],
+      "obligations" => [obligation] })
+    assert_equal 4, code
+    assert_equal "ERROR", report.fetch("status")
+    assert_equal "QUARANTINED", report.dig("quarantine", "status")
+  ensure
+    quarantine.define_singleton_method(:record, original_record) if original_record
+    quarantine.define_singleton_method(:plan_recovery, original_plan) if original_plan
+  end
+
+  def test_real_cli_integrity_state_and_invalid_refutation_precede_input_error
+    impossible = { "id" => "bad-state", "status" => "CHECKED" }
+    code, report = with_cli({ "status" => "UNKNOWN", "errors" => [{ "code" => "SOURCE_INPUT_INVALID" }],
+      "obligations" => [impossible] })
+    assert_equal 4, code
+    assert_equal "ERROR", report.fetch("status")
+
+    malformed = { "id" => "bad-refutation", "status" => "REFUTED",
+      "assurance" => "producer_claim", "counterexample" => { "x" => -1 } }
+    code, report = with_cli({ "status" => "REFUTED", "replay_result" => "REFUTED",
+      "errors" => [{ "code" => "SOURCE_INPUT_INVALID" }], "obligations" => [malformed] })
+    assert_equal 4, code
+    assert_equal "ERROR", report.fetch("status")
+  end
+
+  def test_multi_status_adjudication_uses_refutation_before_unknown
+    refuted = { "id" => "bad", "status" => "REFUTED",
+      "assurance" => "independently_replayed_counterexample", "counterexample" => { "x" => -1 } }
+    unknown = { "id" => "open", "status" => "UNKNOWN" }
+    code, report = with_cli({ "status" => "REFUTED", "replay_result" => "REFUTED",
+      "obligations" => [unknown, refuted] })
+    assert_equal 1, code
+    assert_equal "REFUTED", report.fetch("status")
+  end
+
+  def test_invalid_command_and_option_still_emit_single_json_object_when_requested
+    [
+      ["not-a-command", "--format", "json"],
+      ["check", "--not-supported", "--format", "json"],
+      ["check", "--not-supported", "--format=json"],
+      ["--format", "json"],
+      ["--format=json"]
+    ].each do |argv|
+      out = StringIO.new
+      old = $stdout
+      $stdout = out
+      code = RubyVow::CLI.run(argv)
+      assert_equal 2, code
+      assert_equal 1, out.string.lines.length
+      assert_equal "ERROR", JSON.parse(out.string).fetch("status")
+    ensure
+      $stdout = old
+    end
+  end
+
   def test_malformed_refutation_is_rejected
     obligation = { "id" => "o1", "claim" => "x >= 0", "status" => "REFUTED", "scope" => "ir", "backend" => "cruby", "assurance" => "independently_replayed_counterexample", "basis" => "counterexample", "source_digest" => "abc", "spec_digest" => "def", "counterexample" => "x=-1" }
     assert_equal 4, RubyVow::CLI.adjudicate({ "schema" => 3, "status" => "REFUTED", "obligations" => [obligation] })

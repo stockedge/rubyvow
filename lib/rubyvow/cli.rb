@@ -95,15 +95,23 @@ module RubyVow
     end
 
     def self.run(argv)
+      requested_format = requested_format(argv)
       args = argv.dup
       command = args.shift
-      return usage unless command
-      return status_line("ERROR", "unknown command: #{command}", 2) unless COMMANDS.include?(command)
+      unless command
+        return emit({ schema: 3, status: "ERROR", errors: [{ code: "CLI_COMMAND_MISSING", message: "provide a RubyVow command" }] }, 2, requested_format) if requested_format == "json"
+        return usage
+      end
+      unless COMMANDS.include?(command)
+        payload = { schema: 3, status: "ERROR", errors: [{ code: "CLI_COMMAND_INVALID", message: "unknown command: #{command}" }] }
+        return emit(payload, 2, requested_format) if requested_format == "json"
+        return status_line("ERROR", "unknown command: #{command}", 2)
+      end
       return RubyVow::LSP.run if command == "lsp"
       command = "equiv" if command == "prove-equivalent"
       command = "verify" if command == "prove"
 
-      opts = { format: "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil, property: nil,
+      opts = { format: requested_format || "text", backend: nil, effect_manifest: nil, seed: nil, runs: nil, property: nil,
                left_target: "call", right_target: "call",
                before: nil,
                target: nil, contract_repair: false, counterexamples: nil,
@@ -454,20 +462,33 @@ module RubyVow
     end
 
     def self.adjudicate(result)
+      errors = Array(result["errors"])
+      error_codes = errors.filter_map { |item| item["code"] if item.is_a?(Hash) }
+      if error_codes.any? { |code| code.to_s.match?(/\A(?:INTERNAL|CHECKER_INTERNAL|CORE_FAILURE|EVIDENCE_INCONSISTENT|SOLVER_REPLAY_CONFLICT|.*(?:TAMPERED|PROTOCOL_VIOLATION))/) }
+        return integrity_error(result)
+      end
       obligations = result["obligations"]
-      return 3 unless obligations.is_a?(Array) && !obligations.empty?
-      return 4 unless obligations.all? { |o| o.is_a?(Hash) }
-      return 4 if obligations.any? { |o| Array(o["reason_codes"]).include?("SOLVER_REPLAY_CONFLICT") }
-      states = obligations.map { |o| o["status"].to_s }
-      return 4 if states.any? { |s| !%w[PROVED REFUTED BOUNDED TESTED ASSUMED UNKNOWN UNSUPPORTED STALE CONDITIONAL SMT_VALID].include?(s) }
-      refuted = obligations.select { |o| o["status"] == "REFUTED" }
+      return integrity_error(result) unless obligations.nil? || obligations.is_a?(Array)
+      return integrity_error(result) if obligations && !obligations.all? { |o| o.is_a?(Hash) }
+      return integrity_error(result) if obligations&.any? { |o| Array(o["reason_codes"]).include?("SOLVER_REPLAY_CONFLICT") }
+      states = obligations ? obligations.map { |o| o["status"].to_s } : []
+      return integrity_error(result) if states.any? { |s| !%w[PROVED REFUTED BOUNDED TESTED ASSUMED UNKNOWN UNSUPPORTED STALE CONDITIONAL SMT_VALID].include?(s) }
+      refuted = obligations ? obligations.select { |o| o["status"] == "REFUTED" } : []
       unless refuted.empty?
         concrete = refuted.all? do |obligation|
           obligation["assurance"] == "independently_replayed_counterexample" && obligation["counterexample"].is_a?(Hash)
         end
-        return 4 unless concrete
+        return integrity_error(result) unless concrete
+      end
+      if result["status"] == "ERROR" || !errors.empty?
+        result["status"] = "ERROR"
+        return 2
+      end
+      return 3 unless obligations && !obligations.empty?
+      unless refuted.empty?
         return result["replay_result"] == "REFUTED" ? 1 : 3
       end
+      return 3 if obligations.empty?
       required = %w[id claim status scope backend assurance basis source_digest spec_digest]
       return 3 unless obligations.all? { |o| required.all? { |k| o.key?(k) && !o[k].nil? } }
       return 3 unless states.all? { |s| s == "PROVED" }
@@ -475,13 +496,27 @@ module RubyVow
       obligation_ids = obligations.map { |o| o["id"].to_s }
       expected_keys = result["expected_keys"]
       checked_keys = result["checked_keys"]
-      return 3 unless obligation_ids.uniq.length == obligation_ids.length
+      return integrity_error(result) unless obligation_ids.uniq.length == obligation_ids.length
       return 3 unless expected_keys.is_a?(Array) && expected_keys.map(&:to_s).sort == obligation_ids.sort
       return 3 unless checked_keys.is_a?(Array) && checked_keys.map(&:to_s).sort == obligation_ids.sort
       # PROVED requires independent kernel evidence and no unreviewed assumptions.
       return 3 unless obligations.all? { |o| o["assurance"] == "kernel_checked" && o["backend"] == "lean" && o["basis"] == "independent_checker" && o["assumptions"] == [] }
       return 3 unless result["independent_checker"] == true && result["complete"] == true
       0
+    end
+
+    def self.integrity_error(result)
+      result["status"] = "ERROR"
+      4
+    end
+
+    def self.requested_format(argv)
+      values = Array(argv).map(&:to_s)
+      inline = values.find { |value| value.start_with?("--format=") }
+      return inline.split("=", 2).last if inline && %w[text json].include?(inline.split("=", 2).last)
+      index = values.index("--format")
+      return values[index + 1] if index && %w[text json].include?(values[index + 1])
+      "text"
     end
 
     def self.static_check(path, opts)
