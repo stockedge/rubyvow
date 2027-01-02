@@ -3,6 +3,7 @@
 require 'minitest/autorun'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/evidence_checker'
 
 class T07ControlFlowBoundaryTest < Minitest::Test
   CASES = {
@@ -82,6 +83,36 @@ class T07ControlFlowBoundaryTest < Minitest::Test
 
     raising_ensure = check("begin\n  n\nensure\n  raise RuntimeError\nend", 'result >= 0')
     refute_equal 'SMT_VALID', raising_ensure[:status], raising_ensure.inspect
+  end
+
+  def test_isolated_replay_binds_structured_source_and_replays_real_mutants
+    flunk 'T07 isolated replay requires RUBYVOW_Z3' unless ENV['RUBYVOW_Z3'] && File.file?(ENV['RUBYVOW_Z3'])
+
+    valid, valid_replay = check_with_isolated_replay(
+      "if n > 0\n  return n\nelse\n  return 0\nend", 'result >= 0'
+    )
+    assert_equal 'SMT_VALID', valid[:status], valid[:errors].inspect
+    assert valid_replay[:valid], valid_replay.inspect
+    assert_equal 'UNKNOWN', valid_replay[:decision], valid_replay.inspect
+
+    rescued, rescued_replay = check_with_isolated_replay(
+      "begin\n  raise RuntimeError\nrescue RuntimeError\n  0\nend", 'result >= 0'
+    )
+    assert_equal 'SMT_VALID', rescued[:status], rescued[:errors].inspect
+    assert rescued_replay[:valid], rescued_replay.inspect
+
+    ensured, ensured_replay = check_with_isolated_replay(
+      "begin\n  n\nensure\n  0\nend", 'result >= 0'
+    )
+    assert_equal 'SMT_VALID', ensured[:status], ensured[:errors].inspect
+    assert ensured_replay[:valid], ensured_replay.inspect
+
+    mutant, mutant_replay = check_with_isolated_replay(
+      "if n > 0\n  return n\nelse\n  return -1\nend", 'result >= 0'
+    )
+    assert_equal 'REFUTED', mutant[:status], mutant.inspect
+    assert mutant_replay[:valid], mutant_replay.inspect
+    assert_equal 'REFUTED', mutant_replay[:decision], mutant_replay.inspect
   end
 
   def test_supported_boolean_short_circuit_matches_cruby_without_evaluating_right_side
@@ -175,6 +206,26 @@ class T07ControlFlowBoundaryTest < Minitest::Test
       path = File.join(dir, 'boundary.rbv')
       File.write(path, source)
       RubyVow::Core.check(path)
+    end
+  end
+
+  def check_with_isolated_replay(body, postcondition)
+    source = <<~RBV
+      # rubyvow: 1
+      class T07Boundary
+        verified def self.value(n: Integer) -> Integer
+          requires n >= 0
+          ensures #{postcondition}
+          #{body.lines.map { |line| "    #{line}" }.join.rstrip}
+        end
+      end
+    RBV
+    Dir.mktmpdir('rubyvow-t07-replay') do |dir|
+      path = File.join(dir, 'boundary.rbv')
+      File.write(path, source)
+      report = RubyVow::Core.check(path, backend: :smt)
+      replay = RubyVow::EvidenceChecker.verify_isolated(path, report, timeout_seconds: 120)
+      return [report, replay]
     end
   end
 end

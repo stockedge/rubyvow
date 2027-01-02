@@ -603,9 +603,11 @@ class FullKProofTest < Minitest::Test
         }
       )
       replayed = RubyVow::EvidenceChecker.verify(path, covered, require_full_k: true)
-      assert replayed.fetch(:valid), replayed.fetch(:errors).inspect
+      refute replayed.fetch(:valid), 'coverage rows alone must not satisfy a Full-K request'
+      assert_includes replayed.fetch(:errors), 'FULL_K_TRANSLATION_COVERAGE_MISMATCH'
       isolated = RubyVow::EvidenceChecker.verify_isolated(path, covered, timeout_seconds: 10, require_full_k: true)
-      assert isolated.fetch(:valid), isolated.fetch(:errors).inspect
+      refute isolated.fetch(:valid), 'isolated checker accepted a fabricated coverage-only Full-K report'
+      assert_includes isolated.fetch(:errors), 'FULL_K_TRANSLATION_COVERAGE_MISMATCH'
 
       dropped = Marshal.load(Marshal.dump(covered))
       dropped['full_k_proof'].delete('source_coverage_inventory')
@@ -627,10 +629,90 @@ class FullKProofTest < Minitest::Test
             'source_coverage_digest' => release_inventory.fetch('digest')
           }
         )
-        assert RubyVow::EvidenceChecker.verify(release_path, release_report,
-          require_full_k: true).fetch(:valid)
+        rejected_release = RubyVow::EvidenceChecker.verify(release_path, release_report,
+          require_full_k: true)
+        refute rejected_release.fetch(:valid), 'dialect metadata plus coverage rows cannot establish Full K'
+        assert_includes rejected_release.fetch(:errors), 'FULL_K_TRANSLATION_COVERAGE_MISMATCH'
       end
     end
+  end
+
+  def test_isolated_full_k_replay_binds_exact_emitted_ruby_bytes_to_prism_bridge
+    root = File.expand_path('../..', __dir__)
+    Dir.mktmpdir('rubyvow-rv37-ast-binding-', File.join(root, 'work')) do |directory|
+      path = File.join(directory, 'identity.rbv')
+      File.write(path, <<~RBV)
+        # rubyvow: 2.0
+        class Rv37Identity
+          verified def self.identity(value: Integer) -> Integer
+            pure
+            requires value >= 0
+            ensures result == value
+            value
+          end
+        end
+      RBV
+      report = RubyVow::Verification::FullKProof.release_report(path, repository_root: root)
+      assert_equal 'PROVED', report.fetch(:status), report.fetch(:errors).inspect
+      assert report.fetch(:translation_checks).all? { |item| item.fetch(:bridge_status) == 'KERNEL_CHECKED' }
+
+      replayed = RubyVow::EvidenceChecker.verify_isolated(path, report, require_full_k: true,
+        timeout_seconds: 630, lean_timeout_seconds: 600)
+      assert replayed.fetch(:valid), replayed.fetch(:errors).inspect
+
+      tampered = Marshal.load(Marshal.dump(report))
+      evidence = tampered.fetch(:translation_checks).first.fetch(:obligations).first.fetch(:evidence)
+      original = evidence.fetch(:emitted_ruby)
+      changed = original.sub(/^([ \t]*)value(?=\r?$)/, '\\1value + 1')
+      refute_equal original, changed, 'generated Ruby mutation did not reach its target'
+      evidence[:emitted_ruby] = changed
+      evidence[:emitted_ruby_digest] = Digest::SHA256.hexdigest(changed)
+      evidence[:reparsed_artifact_digest] = evidence[:emitted_ruby_digest]
+
+      rejected = RubyVow::EvidenceChecker.verify_isolated(path, tampered, require_full_k: true,
+        timeout_seconds: 630, lean_timeout_seconds: 600)
+      refute rejected.fetch(:valid), 'refreshed generated-Ruby digests bypassed the independent AST binding'
+      assert_includes rejected.fetch(:errors), 'FULL_K_TRANSLATION_BYTES_MISMATCH'
+
+      forged_rows = Marshal.load(Marshal.dump(report))
+      forged_evidence = forged_rows.fetch(:translation_checks).first.fetch(:obligations).first.fetch(:evidence)
+      forged_node_rows = forged_evidence.fetch(:translation_node_certificate)
+      forged_node_rows.first['payload'] = '999'
+      forged_coverage = forged_evidence.fetch(:translation_coverage_certificate)
+      forged_coverage['rows'] = Marshal.load(Marshal.dump(forged_node_rows))
+      forged_coverage['source_rows_digest'] = Digest::SHA256.hexdigest(JSON.generate(
+        RubyVow::EvidenceChecker.canonical_replay_value(forged_node_rows)))
+      forged_evidence[:translation_node_certificate_digest] =
+        Digest::SHA256.hexdigest(JSON.generate(forged_node_rows))
+      forged_evidence[:translation_coverage_certificate_digest] = Digest::SHA256.hexdigest(JSON.generate(forged_coverage))
+      assert_equal forged_evidence[:translation_node_certificate_digest], Digest::SHA256.hexdigest(JSON.generate(forged_node_rows))
+      assert_equal forged_evidence[:translation_coverage_certificate_digest], Digest::SHA256.hexdigest(JSON.generate(forged_coverage))
+      bridge_rejected = RubyVow::EvidenceChecker.verify_isolated(path, forged_rows, require_full_k: true,
+        timeout_seconds: 630, lean_timeout_seconds: 600)
+      refute bridge_rejected.fetch(:valid), 'a fabricated AST row bypassed independent Prism reconstruction'
+      assert_includes bridge_rejected.fetch(:errors), 'FULL_K_TRANSLATION_BRIDGE_REJECTED'
+    end
+  end
+
+  def test_isolated_full_k_replay_rejects_nontrivial_withdraw_generated_return_mutation
+    root = File.expand_path('../..', __dir__)
+    path = File.expand_path('../../examples/verified_withdraw.rbv', __dir__)
+    report = RubyVow::Verification::FullKProof.release_report(path, repository_root: root)
+    assert_equal 'PROVED', report.fetch(:status), report.fetch(:errors).inspect
+    evidence = report.fetch(:translation_checks).first.fetch(:obligations).first.fetch(:evidence)
+    original = evidence.fetch(:emitted_ruby)
+    changed = original.sub('balance - amount', 'balance + amount')
+    refute_equal original, changed, 'withdraw generated-return mutation did not reach its target'
+
+    tampered = Marshal.load(Marshal.dump(report))
+    evidence = tampered.fetch(:translation_checks).first.fetch(:obligations).first.fetch(:evidence)
+    evidence[:emitted_ruby] = changed
+    evidence[:emitted_ruby_digest] = Digest::SHA256.hexdigest(changed)
+    evidence[:reparsed_artifact_digest] = evidence[:emitted_ruby_digest]
+    rejected = RubyVow::EvidenceChecker.verify_isolated(path, tampered, require_full_k: true,
+      timeout_seconds: 630, lean_timeout_seconds: 600)
+    refute rejected.fetch(:valid), 'refreshed artifact hashes hid a changed withdraw return expression'
+    assert_includes rejected.fetch(:errors), 'FULL_K_TRANSLATION_BYTES_MISMATCH'
   end
 
   def test_proves_mixed_normal_and_declared_exception_outcomes_from_source_guard

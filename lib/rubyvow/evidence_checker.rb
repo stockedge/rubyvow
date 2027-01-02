@@ -6,6 +6,8 @@ require "rbconfig"
 require "prism"
 require_relative "core"
 require_relative "verification/generic_service_replay"
+require_relative "verification/full_k_proof"
+require_relative "verification/prism_bridge"
 require_relative "ir/expression"
 require_relative "verification/lean"
 
@@ -423,6 +425,7 @@ module RubyVow
             executable_statements = statements.reject do |statement|
               statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name)
             end
+            lowered_control_body = independent_control_body(executable_statements)
             proof_models[target] = { "parameters" => parameters, "requires" => requires, "ensures" => ensures,
               "ensure_claims" => statements.filter_map do |statement|
                 next unless statement.type == :call_node && statement.name == :ensures
@@ -430,7 +433,7 @@ module RubyVow
                 slice(source, expression.location) if expression
               end,
               "exception_ensures" => exception_ensures, "fails" => fails,
-              "body" => body, "body_statement_count" => executable_statements.length,
+              "body" => lowered_control_body || body, "body_statement_count" => executable_statements.length,
               "pure" => clauses.any? { |clause| clause.name == :pure }, "return_type" => meta["return_type"] }
             declared_proofs = view.fetch(:proof_metadata, {}).select do |line, _name|
               line > header_line && line <= node.location.end_line
@@ -1074,6 +1077,37 @@ module RubyVow
     end
 
     def independent_lean_term(node, source, parameter_names, result_term: nil, bool_names: [], bool_context: false)
+      if node.is_a?(Array)
+        return case node[0]
+        when :rvnil
+          return nil
+        when :rvexpr
+          return independent_lean_term(node[1], source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: bool_context)
+        when :rvnot
+          predicate = independent_lean_term(node[1], source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: true)
+          return predicate && "(not #{predicate})"
+        when :rvbranch
+          condition = independent_lean_term(node[1], source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: true)
+          yes = independent_lean_term(node[2], source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: bool_context)
+          no = independent_lean_term(node[3], source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: bool_context)
+          return nil unless condition && yes && no
+          return "(if #{condition} then #{yes} else #{no})"
+        when :rvlet
+          value = independent_lean_term(node[2], source, parameter_names, result_term: result_term,
+            bool_names: bool_names)
+          body = independent_lean_term(node[3], source, parameter_names + [node[1]],
+            result_term: result_term, bool_names: bool_names, bool_context: bool_context)
+          return nil unless value && body
+          return "(let #{node[1]} := #{value}; #{body})"
+        else
+          return nil
+        end
+      end
       return nil unless node.respond_to?(:type)
       case node.type
       when :integer_node
@@ -1163,6 +1197,109 @@ module RubyVow
       false
     end
 
+    # Independently lower structured Ruby exits from Prism nodes. This path is
+    # separate from the producer's RubyFlow tree and solver strings.
+    def independent_control_body(statements)
+      nodes = Array(statements).compact
+      return nil if nodes.empty?
+      return nil unless nodes.any? do |node|
+        node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) ||
+          node.is_a?(Prism::ReturnNode) || node.is_a?(Prism::BeginNode)
+      end
+      independent_control_sequence(nodes, nil, allow_sequence: true)
+    rescue StandardError
+      nil
+    end
+
+    def independent_control_sequence(nodes, continuation, allow_sequence:)
+      list = Array(nodes).compact
+      return nil if list.empty? || (!allow_sequence && list.length > 1)
+      result = continuation
+      list.reverse_each do |node|
+        result = case node
+                 when Prism::ReturnNode
+                   args = Array(node.arguments&.arguments)
+                   return nil unless args.length == 1
+                   [:rvexpr, args.first]
+                 when Prism::IfNode
+                   return nil if Array(node.statements&.body).length > 1
+                   yes = independent_control_sequence(Array(node.statements&.body), result, allow_sequence: false)
+                   return nil unless yes
+                   no = independent_control_alternative(node.subsequent, result)
+                   return nil unless no
+                   [:rvbranch, node.predicate, yes, no]
+                 when Prism::UnlessNode
+                   return nil if Array(node.statements&.body).length > 1
+                   yes = independent_control_sequence(Array(node.statements&.body), result, allow_sequence: false)
+                   return nil unless yes
+                   no = independent_control_alternative(node.else_clause, result)
+                   return nil unless no
+                   [:rvbranch, [:rvnot, node.predicate], yes, no]
+                 when Prism::BeginNode
+                   independent_control_begin(node, result)
+                 when Prism::LocalVariableWriteNode
+                   return nil unless result
+                   [:rvlet, node.name.to_s, node.value, result]
+                 else
+                   if result
+                     return nil unless independent_discardable_control_expression?(node)
+                     result
+                   else
+                     [:rvexpr, node]
+                   end
+                 end
+        return nil unless result
+      end
+      result || [:rvnil]
+    end
+
+    def independent_control_alternative(clause, continuation)
+      if clause.is_a?(Prism::ElseNode)
+        return nil if Array(clause.statements&.body).length > 1
+        independent_control_sequence(Array(clause.statements&.body), continuation, allow_sequence: false)
+      elsif clause
+        independent_control_sequence([clause], continuation, allow_sequence: false)
+      else
+        continuation || [:rvnil]
+      end
+    end
+
+    def independent_control_begin(node, continuation)
+      ensure_clause = node.ensure_clause
+      if ensure_clause
+        ensure_nodes = Array(ensure_clause.statements&.body)
+        return nil if ensure_nodes.empty? || !ensure_nodes.all? do |item|
+          item.is_a?(Prism::IntegerNode) || item.is_a?(Prism::TrueNode) ||
+            item.is_a?(Prism::FalseNode) || item.is_a?(Prism::NilNode)
+        end
+      end
+      rescue_clause = node.rescue_clause
+      if rescue_clause
+        return nil if rescue_clause.subsequent
+        body = Array(node.statements&.body)
+        return nil unless body.length == 1 && body.first.is_a?(Prism::CallNode) &&
+          body.first.receiver.nil? && body.first.name == :raise
+        args = Array(body.first.arguments&.arguments)
+        return nil unless args.length == 1 && args.first.is_a?(Prism::ConstantReadNode)
+        exception = args.first.location.slice
+        handled = Array(rescue_clause.exceptions).map { |item| item.location.slice }
+        return nil unless handled == [exception]
+        handler = Array(rescue_clause.statements&.body)
+        return nil if handler.length > 1
+        independent_control_sequence(handler, continuation, allow_sequence: false)
+      else
+        body = Array(node.statements&.body)
+        return nil if body.length > 1
+        independent_control_sequence(body, continuation, allow_sequence: false)
+      end
+    end
+
+    def independent_discardable_control_expression?(node)
+      node.is_a?(Prism::IntegerNode) || node.is_a?(Prism::TrueNode) ||
+        node.is_a?(Prism::FalseNode) || node.is_a?(Prism::NilNode) ||
+        node.is_a?(Prism::LocalVariableReadNode)
+    end
+
     def independent_counterexample_valid?(model, source, ordinal, counterexample)
       return :invalid unless counterexample.is_a?(Hash) && ordinal.positive?
       parameters = model.fetch("parameters")
@@ -1208,6 +1345,24 @@ module RubyVow
     end
 
     def independent_eval(node, source, values)
+      if node.is_a?(Array)
+        return case node[0]
+        when :rvnil then nil
+        when :rvexpr then independent_eval(node[1], source, values)
+        when :rvnot
+          value = independent_eval(node[1], source, values)
+          [true, false].include?(value) ? !value : nil
+        when :rvbranch
+          condition = independent_eval(node[1], source, values)
+          return nil unless [true, false].include?(condition)
+          independent_eval(condition ? node[2] : node[3], source, values)
+        when :rvlet
+          value = independent_eval(node[2], source, values)
+          return nil if value.nil?
+          independent_eval(node[3], source, values.merge(node[1] => value))
+        else nil
+        end
+      end
       return nil unless node.respond_to?(:type)
       case node.type
       when :integer_node then node.value
@@ -1401,6 +1556,7 @@ module RubyVow
         coverage_check = verify_source_coverage_inventory(expected.fetch(:source),
           full_k['source_coverage_inventory'], full_k['source_coverage_digest'])
         errors.concat(coverage_check.fetch(:errors))
+        errors.concat(replay_full_k_source_artifacts(path, report, full_k, expected)) if require_full_k
       end
       effective_expected = if generic_present
                              ordinary_expected
@@ -1956,6 +2112,142 @@ module RubyVow
       end
     rescue StandardError
       false
+    end
+
+    # A Full-K report is only a claim until the isolated checker reconstructs
+    # its proof and translation from the current source bytes. FullKProof
+    # reparses source and generated Ruby with Prism and validates the exact
+    # source/output node certificate through PrismBridge. Compare that replay
+    # to both the proof object and the emitted-byte rows carried by the report.
+    def replay_full_k_source_artifacts(path, report, supplied_proof, expected_source)
+      bytes = File.binread(path)
+      checks = report['translation_checks']
+      supplied_methods = supplied_proof.is_a?(Hash) ? Array(supplied_proof['methods'] || supplied_proof[:methods]) : []
+      return ['FULL_K_TRANSLATION_COVERAGE_MISMATCH'] unless checks.is_a?(Array) &&
+        checks.length == supplied_methods.length && checks.all? { |item| item.is_a?(Hash) } &&
+        supplied_methods.all? { |item| item.is_a?(Hash) }
+      targets = checks.map { |item| item['target'] }
+      return ['FULL_K_TRANSLATION_COVERAGE_MISMATCH'] unless targets.all? { |item| item.is_a?(String) && !item.empty? } &&
+        targets.uniq.length == targets.length && targets.sort == supplied_methods.map { |item| item['target'] || item[:target] }.sort
+
+      proof_by_target = supplied_methods.to_h { |item| [(item['target'] || item[:target]), stringify(item)] }
+      checks.each do |check|
+        target = check.fetch('target')
+        proof = proof_by_target[target]
+        obligations = check['obligations']
+        return ['FULL_K_TRANSLATION_PROOF_BINDING_MISMATCH'] unless proof &&
+          proof['status'] == 'PROVED' && proof['bridge_status'] == 'KERNEL_CHECKED' &&
+          check['status'] == 'PROVED' && check['full_k_proof_digest'] == proof['proof_digest'] &&
+          check['bridge_status'] == 'KERNEL_CHECKED' && obligations.is_a?(Array) && obligations.length == 1
+
+        obligation = obligations.first
+        return ['FULL_K_TRANSLATION_PROOF_BINDING_MISMATCH'] unless
+          obligation.is_a?(Hash) && obligation['id'] == "#{target}:k_correspondence"
+        evidence = obligation.is_a?(Hash) ? obligation['evidence'] : nil
+        return ['FULL_K_TRANSLATION_EVIDENCE_MISSING'] unless evidence.is_a?(Hash)
+        source_rubyv = evidence['source_rubyv']
+        source_ruby = evidence['translation_source_ruby']
+        emitted_ruby = evidence['emitted_ruby']
+        source_tree = evidence['source_k_tree']
+        ir_tree = evidence['reparsed_ir_tree']
+        target_metadata = evidence['emitted_target']
+        rows = evidence['translation_node_certificate']
+        coverage = evidence['translation_coverage_certificate']
+        return ['FULL_K_TRANSLATION_BYTES_MISMATCH'] unless source_rubyv.is_a?(String) &&
+          source_rubyv.b == bytes && evidence['source_rubyv_digest'] == expected_source.fetch(:digest) &&
+          source_ruby.is_a?(String) && evidence['translation_source_ruby_digest'] == Digest::SHA256.hexdigest(source_ruby.b) &&
+          emitted_ruby.is_a?(String) && evidence['emitted_ruby_digest'] == Digest::SHA256.hexdigest(emitted_ruby.b) &&
+          evidence['reparsed_artifact_digest'] == evidence['emitted_ruby_digest'] && evidence['emitted_ruby_reparsed'] == true &&
+          evidence['source_k_ast_digest'] == Digest::SHA256.hexdigest(JSON.generate(source_tree)) &&
+          evidence['reparsed_ir_digest'] == Digest::SHA256.hexdigest(JSON.generate(ir_tree)) &&
+          proof['emitted_ruby_digest'] == evidence['emitted_ruby_digest'] &&
+          proof['source_k_digest'] == evidence['source_k_ast_digest'] && proof['ir_digest'] == evidence['reparsed_ir_digest']
+        return ['FULL_K_TRANSLATION_EVIDENCE_MISSING'] unless target_metadata.is_a?(Hash) && rows.is_a?(Array) &&
+          coverage.is_a?(Hash) && evidence['translation_coverage_certificate_digest'] ==
+            Digest::SHA256.hexdigest(JSON.generate(coverage)) &&
+          evidence['translation_node_certificate_digest'] == Digest::SHA256.hexdigest(JSON.generate(rows))
+
+        target_name = [target_metadata['class_name'] || target_metadata[:class_name],
+          target_metadata['method_name'] || target_metadata[:method_name]].join('.')
+        return ['FULL_K_TRANSLATION_PROOF_BINDING_MISMATCH'] unless target_name == target
+
+        record_declarations = evidence['record_declarations'] || {}
+        declared_exceptions = evidence['declared_exceptions'] || []
+        parameter_types = evidence['parameter_types'] || {}
+        begin
+          Verification::PrismBridge.validate_record_runtime!(source_ruby, emitted_ruby, record_declarations)
+          Verification::PrismBridge.validate_exception_runtime!(source_ruby, emitted_ruby, declared_exceptions)
+          source_body, source_parameters, source_context_node, _source_receiver, source_kind =
+            Verification::PrismBridge.selected_body(source_ruby, target_metadata)
+          output_body, output_parameters, output_context_node, _output_receiver, output_kind =
+            Verification::PrismBridge.selected_body(emitted_ruby, target_metadata)
+          expected_parameter_kind = target_metadata['parameter_kind'] || target_metadata[:parameter_kind]
+          return ['FULL_K_TRANSLATION_TARGET_MISMATCH'] unless source_parameters == output_parameters &&
+            source_kind == output_kind && (expected_parameter_kind.nil? || source_kind == expected_parameter_kind) &&
+            source_parameters == Array(target_metadata['parameters'] || target_metadata[:parameters]).map(&:to_s)
+          source_view = Verification::PrismBridge.normalize_prism_body(source_body,
+            context: Verification::PrismBridge.normalization_context(source_context_node, source_ruby,
+              record_declarations: record_declarations, declared_exceptions: declared_exceptions,
+              parameter_types: parameter_types), terminal: true)
+          output_view = Verification::PrismBridge.normalize_prism_body(output_body,
+            context: Verification::PrismBridge.normalization_context(output_context_node, emitted_ruby,
+              record_declarations: record_declarations, declared_exceptions: declared_exceptions,
+              parameter_types: parameter_types), terminal: true)
+          normalized_rows = Verification::PrismBridge.normalize_rows(rows)
+          source_rows = Verification::PrismBridge.rows_for_view(source_view)
+          output_rows = Verification::PrismBridge.rows_for_view(output_view)
+          expected_coverage = Verification::PrismBridge.coverage_certificate_for(
+            source_ruby: source_ruby, emitted_ruby: emitted_ruby, target: target_metadata,
+            rows: source_rows, source_rubyv: source_rubyv, record_declarations: record_declarations,
+            declared_exceptions: declared_exceptions, parameter_types: parameter_types)
+        rescue StandardError
+          return ['FULL_K_TRANSLATION_AST_REPLAY_FAILED']
+        end
+        return ['FULL_K_TRANSLATION_BRIDGE_REJECTED'] unless normalized_rows == source_rows &&
+          normalized_rows == output_rows && canonical_replay_value(stringify(coverage)) ==
+            canonical_replay_value(stringify(expected_coverage))
+      end
+
+      replay = Verification::FullKProof.prove(path)
+      unless replay[:status] == 'PROVED' && replay[:complete] == true && replay[:promotion_eligible] == false
+        replay_codes = Array(replay[:errors]).filter_map do |item|
+          code = item[:code] || item['code'] if item.is_a?(Hash)
+          code if code.is_a?(String) && code.match?(/\A[A-Z0-9_]+\z/)
+        end
+        return ['FULL_K_PROOF_REPLAY_FAILED', "FULL_K_REPLAY_STATUS_#{replay[:status]}", *replay_codes]
+      end
+      return ['FULL_K_PROOF_REPLAY_MISMATCH'] unless
+        canonical_replay_value(full_k_replay_value(supplied_proof)) == canonical_replay_value(full_k_replay_value(replay))
+
+      []
+    rescue StandardError => error
+      ['FULL_K_PROOF_REPLAY_FAILED', "FULL_K_REPLAY_ERROR_#{error.class.name.to_s.gsub(/[^A-Za-z0-9]/, '_')}"]
+    end
+
+    def canonical_replay_value(value)
+      case value
+      when Hash
+        value.keys.sort_by(&:to_s).to_h { |key| [key.to_s, canonical_replay_value(value.fetch(key))] }
+      when Array
+        value.map { |item| canonical_replay_value(item) }
+      else
+        value
+      end
+    end
+
+    def full_k_replay_value(value)
+      clone = stringify(value)
+      return clone unless clone.is_a?(Hash)
+      strip_local_budget = lambda do |environment|
+        next unless environment.is_a?(Hash)
+        environment.delete('seconds')
+        environment.delete('source')
+      end
+      strip_local_budget.call(clone['proof_environment'])
+      Array(clone['methods']).each do |method|
+        strip_local_budget.call(method['proof_environment']) if method.is_a?(Hash)
+      end
+      clone
     end
 
     def slice(source, location)
