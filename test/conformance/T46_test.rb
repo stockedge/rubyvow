@@ -230,6 +230,34 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_match(/\A[0-9a-f]{64}\z/, feasible.dig(:evidence, :spec_digest))
   end
 
+  def test_external_exit_witness_uses_large_z3_model_and_remains_tested
+    checker = RubyVow::Verification::Guarantees.new
+    feasible = with_stubbed_external_z3('((input 1000) (result 1000))') do
+      checker.external_exit_feasibility(
+        preconditions: ['input >= 1000'], exits: ['result == input && result >= 1000'],
+        variables: { 'input' => 'Integer', 'result' => 'Integer' }, id: 'External.large:exit_feasibility'
+      )
+    end
+    assert_equal 'TESTED', feasible[:status], feasible.inspect
+    witness = feasible.dig(:evidence, :feasible_exits, 0)
+    assert_operator witness.dig(:input, 'input'), :>=, 1000
+    assert_equal witness.dig(:input, 'input'), witness.dig(:outcome, 'result')
+    assert_equal 'bounded_witness_only', feasible[:assurance]
+    refute_equal 'PROVED', feasible[:status]
+  end
+
+  def test_external_solver_sat_without_replay_witness_stays_unknown
+    checker = RubyVow::Verification::Guarantees.new
+    result = with_stubbed_external_z3('((input 0) (result 0))') do
+      checker.external_exit_feasibility(
+        preconditions: ['input >= 1000'], exits: ['result == input && result >= 1000'],
+        variables: { 'input' => 'Integer', 'result' => 'Integer' }, id: 'External.no_replay:exit_feasibility'
+      )
+    end
+    assert_equal 'UNKNOWN', result[:status]
+    assert_includes result[:reason_codes], 'EXTERNAL_CONTRACT_REPLAY_CONFLICT'
+  end
+
   def test_independent_guarantee_classification_does_not_promote_witnesses_or_cross_dimensions
     checker = RubyVow::Verification::Guarantees.new
     report = checker.classify(
@@ -377,6 +405,23 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
   end
 
   private
+
+  def with_stubbed_external_z3(model_output)
+    z3_class = RubyVow::Verification::Z3
+    z3_original = z3_class.instance_method(:check_unsat)
+    runner = RubyVow::Verification::ProcessRunner.singleton_class
+    runner_original = RubyVow::Verification::ProcessRunner.method(:run)
+    z3_class.define_method(:check_unsat) { |_script| { status: :sat, detail: 'stubbed SAT' } }
+    runner.define_method(:run) do |_argv, input:, **_options|
+      out = input.include?('(get-value') ? "sat\n#{model_output}\n" : "sat\n"
+      status = Struct.new(:success?).new(true)
+      { out: out, err: '', status: status, timeout: false }
+    end
+    yield
+  ensure
+    z3_class.define_method(:check_unsat, z3_original) if z3_class && z3_original
+    runner.define_method(:run, runner_original) if runner && runner_original
+  end
 
   def check(source, backend: nil)
     Dir.mktmpdir('rubyvow-t46') do |dir|

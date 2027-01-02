@@ -3,6 +3,7 @@
 require 'prism'
 require_relative '../analysis/enums'
 require_relative '../analysis/types'
+require_relative '../analysis/state_machine'
 
 module RubyVow
   module Frontend
@@ -196,6 +197,7 @@ module RubyVow
         end.uniq
         exceptions = parse_exception_declarations(scan_lines, errors)
         @exceptions = exceptions
+        machines = Analysis::StateMachine.parse(lexically_masked_source, errors: errors)
         @specfuns = parse_specfuns(scan_lines, errors)
         i = 0
         klass = nil
@@ -222,7 +224,7 @@ module RubyVow
           line_no = methods.select { |m| m[:target] == target }.last[:header_line]
           errors << { code: 'DUPLICATE_TARGET', message: "Multiple contracts or definitions for #{target}", line: line_no, column: 0 }
         end
-        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors, enum_declarations, records, exceptions)
+        Result.new(methods.reject { |m| duplicates.include?(m[:target]) }, errors, enum_declarations, records, exceptions, machines)
       end
 
       private
@@ -1364,7 +1366,7 @@ module RubyVow
       end
     end
 
-    Result = Struct.new(:methods, :errors, :enums, :records, :exceptions) do
+    Result = Struct.new(:methods, :errors, :enums, :records, :exceptions, :machines) do
       attr_accessor :implementation_source
     end
   end

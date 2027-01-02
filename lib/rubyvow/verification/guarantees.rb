@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require_relative 'process_runner'
 
 module RubyVow
   module Verification
@@ -54,10 +55,11 @@ module RubyVow
 
       def external_exit_feasibility(preconditions:, exits:, variables:, id: 'external:exit_feasibility')
         return unknown(id, 'EXTERNAL_CONTRACT_NO_EXIT', 'External contract has no declared exits') if exits.empty?
+        return unknown(id, 'EXTERNAL_CONTRACT_UNSUPPORTED', 'External variables must be named Integer or Bool values') unless
+          variables.is_a?(Hash) && variables.all? { |name, type| name.to_s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/) && %w[Integer Bool].include?(type.to_s) }
         pre = conjunction(preconditions)
-        domains = variables.map { |name, type| [name.to_s, type == 'Bool' ? [false, true] : [-2, -1, 0, 1, 2]] }
         declarations = variables.map do |name, type|
-          "(declare-const #{name} #{type == 'Bool' ? 'Bool' : 'Int'})"
+          "(declare-const #{name} #{type.to_s == 'Bool' ? 'Bool' : 'Int'})"
         end.join("\n")
         solver = Z3.new
         feasible = exits.filter_map do |text|
@@ -66,7 +68,7 @@ module RubyVow
           check = solver.check_unsat("(set-logic ALL)\n#{declarations}\n(assert (and #{all.map(&:smt).join(' ')}))")
           next if check[:status] == :unsat
           return unknown(id, 'EXTERNAL_CONTRACT_UNKNOWN', check[:detail]) unless check[:status] == :sat
-          witness = find_witness(domains, all)
+          witness = find_witness(declarations, all, variables)
           return unknown(id, 'EXTERNAL_CONTRACT_REPLAY_CONFLICT', 'Solver reported a feasible exit without a concrete replay witness') unless witness
           { exit: text, input: witness.slice(*variables.keys.map(&:to_s)), outcome: witness }
         end
@@ -156,20 +158,36 @@ module RubyVow
         IR::Expression.new(conditions.empty? ? 'true' : conditions.map { |condition| "(#{condition})" }.join(' && '))
       end
 
-      def find_witness(domains, expressions)
-        search = lambda do |index, environment|
-          if index == domains.length
-            return environment if expressions.all? { |expression| expression.evaluate(environment) == true }
-            return nil
-          end
-          name, values = domains[index]
-          values.each do |value|
-            found = search.call(index + 1, environment.merge(name => value))
-            return found if found
-          end
-          nil
+      def find_witness(declarations, expressions, variables)
+        names = variables.keys.map(&:to_s)
+        query = "(set-logic ALL)\n#{declarations}\n(assert (and #{expressions.map(&:smt).join(' ')}))\n(check-sat)\n"
+        query << "(get-value (#{names.join(' ')}))\n" unless names.empty?
+        result = ProcessRunner.run([ENV.fetch('RUBYVOW_Z3', 'z3'), '-in', '-smt2'], input: query, timeout_seconds: 4)
+        return nil if result[:timeout] || !result[:status]&.success?
+        output = result[:out].strip
+        return nil unless output.match?(/\Asat(?:\s|\z)/)
+        return {} if names.empty?
+        environment = {}
+        names.each do |name|
+          match = output.match(/\(\s*#{Regexp.escape(name)}\s+(-?\d+|\(-\s+\d+\)|true|false)\s*\)/m)
+          return nil unless match
+          raw = match[1]
+          value = if raw == 'true'
+                    true
+                  elsif raw == 'false'
+                    false
+                  elsif raw.start_with?('(-')
+                    -Integer(raw[/\d+/], 10)
+                  else
+                    Integer(raw, 10)
+                  end
+          return nil if variables.fetch(name, variables[name.to_sym]).to_s == 'Bool' && ![true, false].include?(value)
+          return nil if variables.fetch(name, variables[name.to_sym]).to_s == 'Integer' && !value.is_a?(Integer)
+          environment[name] = value
         end
-        search.call(0, {})
+        expressions.all? { |expression| expression.evaluate(environment) == true } ? environment : nil
+      rescue IR::ParseError, KeyError, ArgumentError, TypeError, ZeroDivisionError
+        nil
       end
 
       def unknown(id, code, message)

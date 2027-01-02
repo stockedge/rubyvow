@@ -70,4 +70,38 @@ class FrontendLexicalPreservationTest < Minitest::Test
     assert_equal '"ok"', result.methods.first.fetch(:body)
     assert_includes result.methods.last.fetch(:clauses).find { |clause| clause[:kind] == 'ensures' }.fetch(:text), '/enabled/'
   end
+
+  def test_rv20_machine_declarations_are_source_derived_and_transition_mutations_fail
+    source = <<~'RBV'
+      # rubyvow: 1.2
+      machine OrderFlow
+        states Pending, Paid, Shipped, Cancelled
+        initial Pending
+        transition pay from Pending to Paid via Order#pay!
+        transition ship from Paid to Shipped via Order#ship! when authorized
+        transition cancel from Pending, Paid to Cancelled via Order#cancel!
+        invariant !visited(Shipped) || !visited(Cancelled)
+      end
+    RBV
+    parsed = RubyVow::Frontend::Source.new('order-flow.rbv', source).parse
+    assert_empty parsed.errors, parsed.errors.inspect
+    assert_equal 1, parsed.machines.length
+    machine = parsed.machines.first
+    assert_equal 'OrderFlow', machine.fetch(:name)
+    assert_equal %w[Pending Paid Shipped Cancelled], machine.fetch(:states)
+    assert_equal 'Pending', machine.fetch(:initial)
+    assert_equal %w[pay ship cancel], machine.fetch(:transitions).map { |item| item.fetch(:event) }
+    assert_equal 'authorized', machine.fetch(:transitions)[1].fetch(:guard)
+    assert_equal ['!visited(Shipped) || !visited(Cancelled)'], machine.fetch(:invariants)
+
+    unknown_target = source.sub('to Shipped via', 'to Archived via')
+    rejected = RubyVow::Frontend::Source.new('order-flow-mutant.rbv', unknown_target).parse
+    assert_empty rejected.machines
+    assert_includes rejected.errors.map { |item| item.fetch(:code) }, 'STATE_MACHINE_TRANSITION_STATE_UNKNOWN'
+
+    duplicate_event = source.sub('transition ship', 'transition pay')
+    duplicate = RubyVow::Frontend::Source.new('order-flow-duplicate.rbv', duplicate_event).parse
+    assert_empty duplicate.machines
+    assert_includes duplicate.errors.map { |item| item.fetch(:code) }, 'STATE_MACHINE_EVENT_DUPLICATE'
+  end
 end
