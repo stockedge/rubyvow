@@ -432,8 +432,20 @@ module RubyVow
           coverage = RubyVow::Consumers.verify_source_report(path, report) if report.is_a?(Hash)
         end
         return nil unless report.is_a?(Hash)
-        return nil unless coverage.fetch('valid') && freshness_before && freshness_before == workspace_fingerprint(uri)
-        normalized = coverage.fetch('report')
+        return nil unless freshness_before && freshness_before == workspace_fingerprint(uri)
+        normalized = if coverage && coverage.fetch('valid')
+                       coverage.fetch('report')
+                     else
+                       # A plain Ruby file has no RubyVow target to verify. Its
+                       # syntax repair can still be checked by the parser, but
+                       # only when Core reports precisely that expected case.
+                       # Any other coverage failure remains fail-closed.
+                       no_target = report[:errors] || report['errors']
+                       return nil unless Array(no_target).length == 1 &&
+                         (no_target.first[:code] || no_target.first['code']).to_s == 'NO_VERIFIED_TARGET' &&
+                         Array(report[:obligations] || report['obligations']).empty?
+                       RubyVow::Consumers.stringify(report)
+                     end
         errors = Array(normalized["errors"])
         return nil if errors.any? { |error| error.is_a?(Hash) && error["code"].to_s == "RUBY_SYNTAX" }
         return nil if defined?(Prism) && !Prism.parse(text).success?
