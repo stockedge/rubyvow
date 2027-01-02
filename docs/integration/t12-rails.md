@@ -24,12 +24,17 @@ conformance controller so the POST reaches the authorization code.
 
 The policy's Bool contract returns `SMT_VALID`; its obligation includes a valid
 Lean proof and an `unsat` Z3 result. A separately parsed contract body is
-evaluated against all eight rows of `document_policy_conformance.json`. A
-mutant changes only the implementation expression to
-`admin || (same_tenant && owner)`, preserves the postcondition, and is refuted
-with the cross-tenant administrator witness. The result remains `SMT_VALID`,
-not kernel-checked `PROVED`; it does not establish source correspondence
-between the production Rails policy and the separate contract fixture.
+evaluated against all eight rows of `document_policy_conformance.json`. The
+restricted `Rails::PolicyContract` audit parses the production policy and the
+separate contract independently, substitutes the declared snapshot-field
+mapping, and requires the resulting Boolean ASTs to match exactly. It includes
+both source digests in a binding digest and rejects the admin-before-tenant
+implementation and a changed contract formula. The runtime harness checks that
+the loaded policy method comes from the audited source file and that the
+controller passes the declared immutable snapshots. This is exact structural
+correspondence for the listed pure-policy subset; it does not prove arbitrary
+Ruby semantics or promote the contract's `SMT_VALID` result to kernel-checked
+`PROVED`.
 
 To run with the preinstalled portable Ruby 3.4 stack:
 

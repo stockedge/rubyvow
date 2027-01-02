@@ -8,6 +8,7 @@ require "pathname"
 require "tmpdir"
 require "fileutils"
 require "rubyvow/ir/expression"
+require "rubyvow/rails/policy_contract"
 
 class T12Test < Minitest::Test
   PROJECT_ROOT = Pathname(__dir__).join("../..").realpath
@@ -250,6 +251,35 @@ class T12Test < Minitest::Test
     File.write(controller_path, controller_source)
     Rails.application.reloader.reload!
     puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{File.realpath(installed_gem.full_gem_path)} FEATURES=#{loaded_rubyvow_features.length}"
+    policy_source_path = File.join(app_root, "app/policies/document_policy.rb")
+    policy_field_mapping = {
+      "same_tenant" => "actor.tenant_id == document.tenant_id",
+      "admin" => "actor.admin",
+      "owner" => "actor.id == document.owner_id"
+    }
+    policy_snapshot_fields = {
+      "actor" => { "id" => "Integer", "tenant_id" => "Integer", "admin" => "Bool" },
+      "document" => { "owner_id" => "Integer", "tenant_id" => "Integer" }
+    }
+    source_contract_binding = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: policy_source_path, contract_path: contract_path,
+      target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+      field_mapping: policy_field_mapping, snapshot_fields: policy_snapshot_fields
+    )
+    abort "production policy does not match the checked contract: #{source_contract_binding.inspect}" unless
+      source_contract_binding["status"] == "SOURCE_BOUND"
+    loaded_policy_path = File.realpath(DocumentPolicy.method(:allowed?).source_location.fetch(0))
+    abort "loaded policy method does not come from audited source: #{loaded_policy_path}" unless
+      loaded_policy_path == File.realpath(policy_source_path)
+    mutant_source_binding = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: File.join(app_root, "app/policies/mutated_document_policy.rb"),
+      contract_path: contract_path, target: "MutatedDocumentPolicy.allowed?",
+      contract_target: "DocumentPolicyContract.allowed?", field_mapping: policy_field_mapping,
+      snapshot_fields: policy_snapshot_fields
+    )
+    abort "admin-before-tenant source mutation was not rejected: #{mutant_source_binding.inspect}" unless
+      mutant_source_binding["status"] == "REJECTED" &&
+      mutant_source_binding["reason_code"] == "POLICY_SOURCE_CONTRACT_MISMATCH"
     snapshot_sql = []
     snapshot_subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
       sql = payload[:sql].to_s
@@ -274,6 +304,36 @@ class T12Test < Minitest::Test
         end
       abort "Boolean policy proof failed: #{contract_report[:status]} #{contract_report[:obligations].inspect}"
     end
+    policy_source_path = File.join(app_root, "app/policies/document_policy.rb")
+    policy_field_mapping = {
+      "same_tenant" => "actor.tenant_id == document.tenant_id",
+      "admin" => "actor.admin",
+      "owner" => "actor.id == document.owner_id"
+    }
+    policy_snapshot_fields = {
+      "actor" => { "id" => "Integer", "tenant_id" => "Integer", "admin" => "Bool" },
+      "document" => { "owner_id" => "Integer", "tenant_id" => "Integer" }
+    }
+    source_contract_binding = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: policy_source_path, contract_path: contract_path,
+      target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+      field_mapping: policy_field_mapping, snapshot_fields: policy_snapshot_fields
+    )
+    abort "production policy does not match the checked contract: #{source_contract_binding.inspect}" unless
+      source_contract_binding["status"] == "SOURCE_BOUND"
+    loaded_policy_path = File.realpath(DocumentPolicy.method(:allowed?).source_location.fetch(0))
+    abort "loaded policy method does not come from audited source: #{loaded_policy_path}" unless
+      loaded_policy_path == File.realpath(policy_source_path)
+    mutant_source_binding = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: File.join(app_root, "app/policies/mutated_document_policy.rb"),
+      contract_path: contract_path, target: "MutatedDocumentPolicy.allowed?",
+      contract_target: "DocumentPolicyContract.allowed?", field_mapping: policy_field_mapping,
+      snapshot_fields: policy_snapshot_fields
+    )
+    abort "admin-before-tenant source mutation was not rejected: #{mutant_source_binding.inspect}" unless
+      mutant_source_binding["status"] == "REJECTED" &&
+      mutant_source_binding["reason_code"] == "POLICY_SOURCE_CONTRACT_MISMATCH"
+    puts "T12_POLICY_SOURCE_BINDING=SOURCE_BOUND DIGEST=#{source_contract_binding.fetch('binding_digest')} MUTANT=REJECTED"
     parsed_contract = RubyVow::Frontend::Source.new(contract_path, File.read(contract_path)).parse
     parsed_method = parsed_contract.methods.fetch(0)
     expression = RubyVow::IR::Expression.new(parsed_method.fetch(:body))
@@ -514,6 +574,7 @@ class T12Test < Minitest::Test
     puts ["BASELINE=#{baseline.status}:#{baseline_state} GEM=#{gem_stage.status}:#{gem_stage_state}",
           "CONTRACT=#{contract_stage.status}:#{contract_state} RELOAD=#{reload_stage.status}",
           "MUTANT=#{mutant.status}:#{mutant_state} DENIED_UPDATES=#{baseline_updates.length} MUTANT_UPDATES=#{mutant_updates.length} CONTRACT_CHECK=#{contract_report[:status]} LEAN=VALID Z3=UNSAT BOOL_ROWS=#{oracle.length} INVERTED=#{mutant_report[:status]} RSpec=PASS GEM_REMOVED=403:pending GEMSPEC=ABSENT"].join(" ")
+    puts "POLICY_SOURCE=SOURCE_BOUND POLICY_BINDING=#{source_contract_binding.fetch('binding_digest')}"
   RUBY
 
   def test_ir_counterexample_detects_admin_before_tenant_check
@@ -523,6 +584,94 @@ class T12Test < Minitest::Test
     env = { "same_tenant" => false, "admin" => true, "owner" => false }
     assert_equal false, source.evaluate(env)
     assert_equal true, mutant.evaluate(env)
+  end
+
+  def test_production_policy_ast_is_bound_to_the_checked_contract_and_mutants_rejected
+    implementation = FIXTURE.join("app/policies/document_policy.rb").to_s
+    contract = FIXTURE.join("specs/document_policy.rbv").to_s
+    mapping = {
+      "same_tenant" => "actor.tenant_id == document.tenant_id",
+      "admin" => "actor.admin",
+      "owner" => "actor.id == document.owner_id"
+    }
+    snapshot_fields = {
+      "actor" => { "id" => "Integer", "tenant_id" => "Integer", "admin" => "Bool" },
+      "document" => { "owner_id" => "Integer", "tenant_id" => "Integer" }
+    }
+    binding = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: implementation, contract_path: contract,
+      target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+      field_mapping: mapping, snapshot_fields: snapshot_fields
+    )
+    assert_equal "SOURCE_BOUND", binding["status"], binding.inspect
+    assert_match(/\A[0-9a-f]{64}\z/, binding.fetch("implementation_digest"))
+    assert_match(/\A[0-9a-f]{64}\z/, binding.fetch("contract_digest"))
+    assert_match(/\A[0-9a-f]{64}\z/, binding.fetch("binding_digest"))
+
+    mutant = RubyVow::Rails::PolicyContract.audit(
+      implementation_path: FIXTURE.join("app/policies/mutated_document_policy.rb").to_s,
+      contract_path: contract, target: "MutatedDocumentPolicy.allowed?",
+      contract_target: "DocumentPolicyContract.allowed?", field_mapping: mapping,
+      snapshot_fields: snapshot_fields
+    )
+    assert_equal "REJECTED", mutant["status"], mutant.inspect
+    assert_equal "POLICY_SOURCE_CONTRACT_MISMATCH", mutant["reason_code"]
+
+    Dir.mktmpdir("rubyvow-t12-contract-mutant") do |directory|
+      changed_contract = File.join(directory, "document_policy.rbv")
+      contract_bytes = File.binread(contract)
+      changed = contract_bytes.gsub("same_tenant && (admin || owner)", "admin || (same_tenant && owner)")
+      refute_equal contract_bytes, changed
+      File.binwrite(changed_contract, changed)
+      mismatched_contract = RubyVow::Rails::PolicyContract.audit(
+        implementation_path: implementation, contract_path: changed_contract,
+        target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+        field_mapping: mapping, snapshot_fields: snapshot_fields
+      )
+      assert_equal "REJECTED", mismatched_contract["status"], mismatched_contract.inspect
+      assert_equal "POLICY_SOURCE_CONTRACT_MISMATCH", mismatched_contract["reason_code"]
+
+      optional_source = File.join(directory, "optional_policy.rb")
+      File.write(optional_source, File.read(implementation).sub(
+        "def self.allowed?(actor, document)", "def self.allowed?(actor, document = nil)"
+      ))
+      optional = RubyVow::Rails::PolicyContract.audit(
+        implementation_path: optional_source, contract_path: contract,
+        target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+        field_mapping: mapping, snapshot_fields: snapshot_fields
+      )
+      assert_equal "UNKNOWN", optional["status"], optional.inspect
+      assert_equal "POLICY_TARGET_AMBIGUOUS_OR_DYNAMIC", optional["reason_code"]
+
+      nested_source = File.join(directory, "nested_policy.rb")
+      nested_body = File.read(implementation).sub(
+        "  def self.allowed?(actor, document)", "  if true\n    def self.allowed?(actor, document)"
+      ).sub("  end\nend\n", "    end\n  end\nend\n")
+      File.write(nested_source, nested_body)
+      nested = RubyVow::Rails::PolicyContract.audit(
+        implementation_path: nested_source, contract_path: contract,
+        target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+        field_mapping: mapping, snapshot_fields: snapshot_fields
+      )
+      assert_equal "UNKNOWN", nested["status"], nested.inspect
+      assert_equal "POLICY_TARGET_AMBIGUOUS_OR_DYNAMIC", nested["reason_code"]
+
+      dynamic_source = File.join(directory, "dynamic_policy.rb")
+      File.write(dynamic_source, <<~RUBY)
+        class DocumentPolicy
+          define_singleton_method(:allowed?) do |actor, document|
+            actor.tenant_id == document.tenant_id && (actor.admin || actor.id == document.owner_id)
+          end
+        end
+      RUBY
+      dynamic = RubyVow::Rails::PolicyContract.audit(
+        implementation_path: dynamic_source, contract_path: contract,
+        target: "DocumentPolicy.allowed?", contract_target: "DocumentPolicyContract.allowed?",
+        field_mapping: mapping, snapshot_fields: snapshot_fields
+      )
+      assert_equal "UNKNOWN", dynamic["status"], dynamic.inspect
+      assert_equal "POLICY_TARGET_AMBIGUOUS_OR_DYNAMIC", dynamic["reason_code"]
+    end
   end
 
   def test_real_rails_migration_gem_contract_reload_rspec_and_rack_counterexample
@@ -570,6 +719,7 @@ class T12Test < Minitest::Test
                                               base_gem_path.strip)
       assert status.success?, "isolated Rails policy app failed (#{status.exitstatus}): #{stderr}\n#{stdout}"
       assert_includes stdout, "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403"
+      assert_includes stdout, "POLICY_SOURCE=SOURCE_BOUND POLICY_BINDING="
       assert_includes stdout, "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS"
       assert_includes stdout, "GEM_REMOVED=403:pending GEMSPEC=ABSENT"
       observation_line = stdout.lines.find { |line| line.start_with?("SCENARIO_C_OBSERVATION=") }
@@ -589,6 +739,7 @@ class T12Test < Minitest::Test
       required_markers = [
         "RUBYVOW_LOAD_AUDIT=PASS",
         "BASELINE=403:pending GEM=403:pending CONTRACT=403:pending RELOAD=403",
+        "POLICY_SOURCE=SOURCE_BOUND POLICY_BINDING=",
         "MUTANT=204:approved DENIED_UPDATES=0 MUTANT_UPDATES=1 CONTRACT_CHECK=SMT_VALID LEAN=VALID Z3=UNSAT BOOL_ROWS=8 INVERTED=REFUTED RSpec=PASS",
         "GEM_REMOVED=403:pending GEMSPEC=ABSENT",
         "SCENARIO_C_OBSERVATION="
