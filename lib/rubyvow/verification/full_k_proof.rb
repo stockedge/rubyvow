@@ -691,8 +691,11 @@ module RubyVow
                   emit_proof(method, source_tree, ir_tree, emitted, expected_contract_term,
                     expected_source_term, expected_shapes_term, expected_total)
                 end
+        typed_composition = if method[:return_type] == 'Integer' && method[:params].all? { |parameter| parameter[:type] == 'Integer' }
+                              emit_typed_acceptance_composition(method, source_tree)
+                            end
         proof = append_translation_composition(proof, bridge.fetch(:source_bridge_expression),
-          bridge.fetch(:output_bridge_expression))
+          bridge.fetch(:output_bridge_expression), typed_composition: typed_composition)
         checked = Lean.new.check(proof, timeout_seconds: lean_timeout_seconds)
         unless checked[:valid]
           diagnostic = sanitized_lean_diagnostic(checked[:output])
@@ -1628,7 +1631,7 @@ module RubyVow
         [semantics, generated].join("\n")
       end
 
-      def append_translation_composition(generated, source_expression, output_expression)
+      def append_translation_composition(generated, source_expression, output_expression, typed_composition: nil)
         root = File.expand_path('../../..', __dir__)
         bridge = File.read(File.join(root, 'lean', 'RubyVow', 'PrismBridge.lean'), encoding: 'UTF-8')
           .sub(/^import RubyVow\.KSemantics\s*/, '')
@@ -1662,7 +1665,201 @@ module RubyVow
               functions policy contract expectedTargets expectedSource expectedContract expectedShapes
               expectedTotal certificate accepted
         LEAN
-        [generated, bridge, composition].join("\n")
+        acceptance = if typed_composition
+                       File.read(File.join(root, 'lean', 'RubyVow', 'AcceptanceSoundness.lean'), encoding: 'UTF-8')
+                         .split(/\n(?=def positiveExamplePolicy)/, 2).first
+                         .sub(/^import RubyVow\.PrismBridge\s*/, '')
+                     else
+                       ''
+                     end
+        [generated, bridge, acceptance, composition, typed_composition].compact.reject(&:empty?).join("\n")
+      end
+
+      def emit_typed_acceptance_composition(method, source_tree)
+        return nil if method[:params].empty?
+        context = method[:params].reduce('emptyTypeContext') do |current, parameter|
+          "(extendTypeContext #{current} #{lean_string(parameter[:name])} .integer)"
+        end
+        variable_types = method[:params].to_h { |parameter| [parameter[:name].to_s, :integer] }
+        source_proof = lean_typed_control_proof(source_tree, 'typedContext', variable_types)
+        return nil unless source_proof && lean_k_control_type(source_tree, variable_types) == :integer
+        witness = find_witness(method[:params], method[:clauses].select { |clause| clause[:kind] == 'requires' }.map { |clause| clause[:text] })
+        return nil unless witness
+        witness_bindings = method[:params].zip(witness).map do |parameter, value|
+          "(#{lean_string(parameter[:name])}, .integer (#{Integer(value)}))"
+        end.join(', ')
+        witness_terms = witness.map { |value| Integer(value).to_s }.join(', ')
+        typed_environment_proof = lean_typed_environment_proof(method[:params], witness)
+
+        <<~LEAN
+
+          def typedContext : TypeContext := #{context}
+          def typedSignatures : KCallContext := fun _ => none
+          def typedSource : KOutcomeTyped typedContext typedSignatures sourceTerm (.normal .integer) :=
+            KOutcomeTyped.normal (#{source_proof})
+          def typedContract : TypedOutcomeContract typedContext typedSignatures (.normal .integer) := {
+            pre := fun environment => fullKPre functions contract environment,
+            post := fun environment outcome => fullKAllowed functions contract environment outcome
+          }
+          def typedPolicy : TypedAcceptancePolicy typedContext := {
+            requiredTargets := policy.requiredTargets,
+            admitted := policy.admitted,
+            requiresTotal := policy.requiresTotal
+          }
+          def typedWitnessEnvironment : Environment := [#{witness_bindings}]
+          theorem typedWitnessAdmitted : typedPolicy.admitted typedWitnessEnvironment := by
+            exact ⟨#{witness_terms}, rfl⟩
+          theorem typedWitnessHasType : HasTypedEnvironment typedWitnessEnvironment typedContext := by
+            #{typed_environment_proof.lines.map { |line| "#{line}" }.join}
+          theorem typedWitnessPrecondition : typedContract.pre typedWitnessEnvironment := by
+            simp [typedContract, fullKPre, contractFormulas, contractFormula, contract, evalK, lookup, intAt,
+              typedWitnessEnvironment] <;> omega
+          def typedCallsRespect : CallsRespectTypes functions typedSignatures := by
+            intro name signature argument signaturePresent argumentTyped
+            simp [typedSignatures] at signaturePresent
+          def typedEvidence :
+              TypedAcceptanceEvidence typedPolicy functions typedContract sourceTerm outputTerm := {
+            targetKeys := certificate.targetKeys,
+            postcondition := by
+              intro environment hadmitted environmentTyped precondition outcome observed
+              have acceptedFacts := of_decide_eq_true accepted
+              rcases acceptedFacts with ⟨_, _, _, _, _, _, _, _, outputMatches⟩
+              have contractPost := certificate.contractAllowed environment hadmitted precondition outcome observed
+              have typedEvaluation := typed_call_or_raise_evaluation_total_unique functions typedSignatures
+                typedCallsRespect typedSource environment environmentTyped
+              rcases typedEvaluation with ⟨sourceOutcome, evaluatedK, sourceOutcomeTyped, _⟩
+              have evaluatedIR : evalIR functions environment outputTerm = sourceOutcome := by
+                rw [outputMatches]
+                exact (typed_k_ir_outcome_correspond functions environment sourceTerm sourceOutcome).mp evaluatedK
+              have outcomeMatches : outcome = sourceOutcome := by
+                have singleton := List.mem_singleton.mp observed
+                rw [evaluatedIR] at singleton
+                exact singleton
+              subst outcome
+              exact ⟨sourceOutcomeTyped, contractPost⟩
+          }
+          theorem typedAcceptAccepted :
+              typedAccept typedPolicy functions typedContract sourceTerm outputTerm typedEvidence = true := by
+            unfold typedAccept
+            rw [decide_eq_true_eq]
+            have acceptedFacts := of_decide_eq_true accepted
+            rcases acceptedFacts with ⟨targetKeysMatch, _, _, _, _, _, targetsUnique, targetsNonempty, outputMatches⟩
+            exact ⟨targetsNonempty, targetsUnique, by simpa [typedEvidence, typedPolicy] using targetKeysMatch, outputMatches⟩
+          theorem typedTranslationAcceptance : typedCovers typedPolicy typedEvidence := by
+            have result := typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid
+              functions typedSignatures typedCallsRespect typedSource typedPolicy typedContract typedEvidence
+              typedAcceptAccepted typedWitnessEnvironment typedWitnessAdmitted typedWitnessHasType
+              typedWitnessPrecondition
+            exact result.1
+        LEAN
+      rescue ArgumentError, TypeError, KeyError
+        nil
+      end
+
+      def lean_typed_control_proof(tree, context, variables)
+        case tree&.first&.to_s
+        when 'expr'
+          lean_typed_expression_proof(tree.fetch(1), context, variables)
+        when 'ite'
+          condition = lean_typed_expression_proof(tree.fetch(1), context, variables)
+          yes = lean_typed_control_proof(tree.fetch(2), context, variables)
+          no = lean_typed_control_proof(tree.fetch(3), context, variables)
+          condition_type = lean_k_expression_type(tree.fetch(1), variables)
+          yes_type = lean_k_control_type(tree.fetch(2), variables)
+          no_type = lean_k_control_type(tree.fetch(3), variables)
+          return nil unless condition && condition_type == :boolean && yes && no && yes_type == no_type
+          "KTypedIn.branch (#{condition}) (#{yes}) (#{no})"
+        else
+          nil
+        end
+      end
+
+      def lean_typed_expression_proof(tree, context, variables)
+        tag = tree&.first&.to_s
+        case tag
+        when 'int'
+          "KTypedIn.integer #{context} (#{Integer(tree.fetch(1))})"
+        when 'bool'
+          "KTypedIn.boolean #{context} #{!!tree.fetch(1)}"
+        when 'var'
+          name = tree.fetch(1).to_s
+          type = variables[name]
+          return nil unless type
+          "KTypedIn.var #{context} #{lean_string(name)} #{lean_k_type_term(type)} (by simp [typedContext, extendTypeContext, emptyTypeContext])"
+        when 'unary'
+          child = lean_typed_expression_proof(tree.fetch(2), context, variables)
+          constructor = { '-' => 'negate', '!' => 'not' }[tree.fetch(1).to_s]
+          child && constructor && "KTypedIn.#{constructor} (#{child})"
+        when 'binary'
+          left = lean_typed_expression_proof(tree.fetch(2), context, variables)
+          right = lean_typed_expression_proof(tree.fetch(3), context, variables)
+          constructor = { '+' => 'add', '-' => 'subtract', '*' => 'multiply', '==' => 'equal', '!=' => 'notEqual',
+            '<' => 'less', '<=' => 'lessEqual', '>' => 'greater', '>=' => 'greaterEqual',
+            '&&' => 'andThen', '||' => 'orElse' }[tree.fetch(1).to_s]
+          left && right && constructor && "KTypedIn.#{constructor} (#{left}) (#{right})"
+        else
+          nil
+        end
+      rescue ArgumentError, KeyError, TypeError
+        nil
+      end
+
+      def lean_k_control_type(tree, variables)
+        case tree&.first&.to_s
+        when 'expr' then lean_k_expression_type(tree.fetch(1), variables)
+        when 'ite'
+          yes = lean_k_control_type(tree.fetch(2), variables)
+          no = lean_k_control_type(tree.fetch(3), variables)
+          yes == no ? yes : nil
+        else nil
+        end
+      rescue ArgumentError, KeyError, TypeError
+        nil
+      end
+
+      def lean_k_expression_type(tree, variables)
+        case tree&.first&.to_s
+        when 'int' then :integer
+        when 'bool' then :boolean
+        when 'var' then variables[tree.fetch(1).to_s]
+        when 'unary'
+          { '-' => :integer, '!' => :boolean }[tree.fetch(1).to_s]
+        when 'binary'
+          operator = tree.fetch(1).to_s
+          left = lean_k_expression_type(tree.fetch(2), variables)
+          right = lean_k_expression_type(tree.fetch(3), variables)
+          return nil unless left && right
+          %w[== != < <= > >= && ||].include?(operator) ? :boolean : %w[+ - *].include?(operator) ? :integer : nil
+        else nil
+        end
+      rescue ArgumentError, KeyError, TypeError
+        nil
+      end
+
+      def lean_k_type_term(type)
+        { integer: '.integer', boolean: '.boolean', nil: '.nil' }.fetch(type.to_sym)
+      end
+
+      def lean_typed_environment_proof(params, witness)
+        lines = ['intro name type contextHasType']
+        emit_case = nil
+        emit_case = lambda do |index, indent|
+          if index >= params.length
+            rejected_names = params.each_index.map { |item| "sameName#{item}" }.join(', ')
+            lines << "#{indent}simp [typedContext, extendTypeContext, emptyTypeContext, #{rejected_names}] at contextHasType"
+            next
+          end
+          parameter = params.fetch(index)
+          lines << "#{indent}by_cases sameName#{index} : name = #{lean_string(parameter[:name])}"
+          lines << "#{indent}· subst name"
+          lines << "#{indent}  have sameType : type = .integer := (Option.some.inj (by simpa [typedContext, extendTypeContext, emptyTypeContext] using contextHasType)).symm"
+          lines << "#{indent}  subst type"
+          lines << "#{indent}  exact ⟨.integer (#{Integer(witness[index])}), by simp [typedWitnessEnvironment, lookup], .integer (#{Integer(witness[index])})⟩"
+          lines << "#{indent}·"
+          emit_case.call(index + 1, "#{indent}  ")
+        end
+        emit_case.call(0, '  ')
+        lines.join("\n")
       end
 
       def find_witness(params, requires)

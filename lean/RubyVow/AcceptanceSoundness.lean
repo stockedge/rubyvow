@@ -20,6 +20,7 @@ def typedContractAllows {context : TypeContext} {signatures : KCallContext}
 
 structure TypedAcceptancePolicy (context : TypeContext) where
   requiredTargets : List String
+  admitted : Environment → Prop
   requiresTotal : Bool
 
 structure TypedAcceptanceEvidence {context : TypeContext} (policy : TypedAcceptancePolicy context)
@@ -27,7 +28,8 @@ structure TypedAcceptanceEvidence {context : TypeContext} (policy : TypedAccepta
     (functions : StaticCall) (contract : TypedOutcomeContract context signatures outcomeType)
     (source : KExpr) (body : IRExpr) where
   targetKeys : List String
-  postcondition : ∀ environment, HasTypedEnvironment environment context → contract.pre environment →
+  postcondition : ∀ environment, policy.admitted environment → HasTypedEnvironment environment context →
+    contract.pre environment →
     ∀ outcome, outcome ∈ observationsIR functions environment body →
       typedContractAllows contract environment outcome
 
@@ -60,11 +62,12 @@ theorem typed_accept_sound
     (body : IRExpr) (evidence : TypedAcceptanceEvidence policy functions contract source body)
     (haccepted : typedAccept policy functions contract source body evidence = true)
     (witnessEnvironment : Environment)
+    (witnessAdmitted : policy.admitted witnessEnvironment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
     (witnessPre : contract.pre witnessEnvironment) :
     typedCovers policy evidence ∧
-    (∃ environment, HasTypedEnvironment environment context ∧ contract.pre environment) ∧
-    (∀ environment, HasTypedEnvironment environment context → contract.pre environment →
+    (∃ environment, policy.admitted environment ∧ HasTypedEnvironment environment context ∧ contract.pre environment) ∧
+    (∀ environment, policy.admitted environment → HasTypedEnvironment environment context → contract.pre environment →
       (observationsK functions environment source = observationsIR functions environment body ∧
        (∀ outcome, outcome ∈ observationsIR functions environment body →
           typedContractAllows contract environment outcome) ∧
@@ -73,8 +76,8 @@ theorem typed_accept_sound
   rcases accepted with ⟨targetsNonempty, targetsUnique, keysMatch, bodyMatches⟩
   subst body
   refine ⟨⟨keysMatch, targetsUnique, targetsNonempty⟩,
-    ⟨witnessEnvironment, witnessTyped, witnessPre⟩, ?_⟩
-  intro environment environmentTyped contractPre
+    ⟨witnessEnvironment, witnessAdmitted, witnessTyped, witnessPre⟩, ?_⟩
+  intro environment environmentAdmitted environmentTyped contractPre
   have evaluation := typed_call_or_raise_evaluation_total_unique functions signatures callsTyped
     sourceTyped environment environmentTyped
   rcases evaluation with ⟨outcome, evaluatedK, outcomeTyped, unique⟩
@@ -87,7 +90,7 @@ theorem typed_accept_sound
         observed = evalIR functions environment (lower source) := List.mem_singleton.mp observedIn
         _ = outcome := evaluatedIR
     subst observed
-    exact evidence.postcondition environment environmentTyped contractPre outcome observedIn
+    exact evidence.postcondition environment environmentAdmitted environmentTyped contractPre outcome observedIn
   · intro _
     exact ⟨outcome, evaluatedIR⟩
 
@@ -101,13 +104,15 @@ theorem typed_accept_sound_no_extra_axioms
     (body : IRExpr) (evidence : TypedAcceptanceEvidence policy functions contract source body)
     (haccepted : typedAccept policy functions contract source body evidence = true)
     (witnessEnvironment : Environment)
+    (witnessAdmitted : policy.admitted witnessEnvironment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
     (witnessPre : contract.pre witnessEnvironment) :
     typedCovers policy evidence ∧
       (∃ environment, HasTypedEnvironment environment context ∧ contract.pre environment) := by
   have sound := typed_accept_sound functions signatures callsTyped sourceTyped policy contract body
-    evidence haccepted witnessEnvironment witnessTyped witnessPre
-  exact ⟨sound.1, sound.2.1⟩
+    evidence haccepted witnessEnvironment witnessAdmitted witnessTyped witnessPre
+  rcases sound.2.1 with ⟨environment, admitted, environmentTyped, pre⟩
+  exact ⟨sound.1, ⟨environment, environmentTyped, pre⟩⟩
 
 /-- Acceptance for the typed fragment includes the actual postcondition proof
     and the independently represented generated Ruby AST. The translation
@@ -125,11 +130,12 @@ theorem typed_accept_translation_sound
     (evidence : TypedAcceptanceEvidence policy functions contract translation.sourceK translation.outputIR)
     (accepted : typedAccept policy functions contract translation.sourceK translation.outputIR evidence = true)
     (witnessEnvironment : Environment)
+    (witnessAdmitted : policy.admitted witnessEnvironment)
     (witnessTyped : HasTypedEnvironment witnessEnvironment context)
     (witnessPre : contract.pre witnessEnvironment) :
     typedCovers policy evidence ∧
-    (∃ environment, HasTypedEnvironment environment context ∧ contract.pre environment) ∧
-    (∀ environment, HasTypedEnvironment environment context → contract.pre environment →
+    (∃ environment, policy.admitted environment ∧ HasTypedEnvironment environment context ∧ contract.pre environment) ∧
+    (∀ environment, policy.admitted environment → HasTypedEnvironment environment context → contract.pre environment →
       (observationsK functions environment translation.sourceK =
           observationsIR functions environment translation.outputIR ∧
        observationsIR functions environment translation.outputIR =
@@ -138,10 +144,10 @@ theorem typed_accept_translation_sound
           (PrismBridge.toRuby translation.output) → typedContractAllows contract environment outcome) ∧
        (policy.requiresTotal = true → terminates functions environment translation.outputIR))) := by
   have acceptedSound := typed_accept_sound functions signatures callsTyped sourceTyped policy contract
-    translation.outputIR evidence accepted witnessEnvironment witnessTyped witnessPre
+    translation.outputIR evidence accepted witnessEnvironment witnessAdmitted witnessTyped witnessPre
   refine ⟨acceptedSound.1, acceptedSound.2.1, ?_⟩
-  intro environment environmentTyped precondition
-  have base := acceptedSound.2.2 environment environmentTyped precondition
+  intro environment environmentAdmitted environmentTyped precondition
+  have base := acceptedSound.2.2 environment environmentAdmitted environmentTyped precondition
   have sourceGenerated := PrismBridge.translation_certificate_source_generated_ast_observations
     translation translationValid functions environment
   have irGenerated : observationsIR functions environment translation.outputIR =
@@ -157,6 +163,7 @@ theorem typed_accept_translation_sound
 
 def positiveExamplePolicy : TypedAcceptancePolicy emptyTypeContext := {
   requiredTargets := ["Example.constant"]
+  admitted := fun _ => True
   requiresTotal := true
 }
 
@@ -173,7 +180,7 @@ def positiveExampleEvidence :
       (.integer 7) (lower (.integer 7)) := {
   targetKeys := ["Example.constant"],
   postcondition := by
-    intro environment environmentTyped pre outcome observed
+    intro environment _ environmentTyped pre outcome observed
     have outcomeIsValue : outcome = .normal (.integer 7) := by
       simpa [observationsIR, positiveExampleFunctions, lower, evalIR] using observed
     subst outcome
@@ -199,8 +206,9 @@ theorem typed_accept_positive_example_is_sound :
     simp [emptyTypeContext] at typePresent
   have sound := typed_accept_sound positiveExampleFunctions (fun _ => none) callsTyped
     sourceTyped positiveExamplePolicy positiveExampleContract (lower (.integer 7))
-    positiveExampleEvidence typed_accept_positive_example_is_accepted [] environmentTyped trivial
-  exact ⟨sound.1, sound.2.1⟩
+    positiveExampleEvidence typed_accept_positive_example_is_accepted [] trivial environmentTyped trivial
+  rcases sound.2.1 with ⟨environment, admitted, typed, pre⟩
+  exact ⟨sound.1, ⟨environment, typed, pre⟩⟩
 
 def semanticWithdrawContext : TypeContext :=
   extendTypeContext (extendTypeContext emptyTypeContext "balance" .integer) "amount" .integer
@@ -222,6 +230,7 @@ def semanticWithdrawAllowed (environment : Environment) (outcome : Outcome) : Pr
 
 def semanticWithdrawPolicy : TypedAcceptancePolicy semanticWithdrawContext := {
   requiredTargets := ["Account.withdraw"]
+  admitted := fun _ => True
   requiresTotal := true
 }
 
@@ -289,7 +298,7 @@ def semanticWithdrawEvidence :
       semanticWithdrawSource (lower semanticWithdrawSource) := {
   targetKeys := ["Account.withdraw"],
   postcondition := by
-    intro environment environmentTyped precondition outcome observed
+    intro environment _ environmentTyped precondition outcome observed
     have allowed := withdraw_postcondition_from_semantics precondition outcome observed
     rcases allowed with ⟨balance, amount, balanceLookup, amountLookup, outcomeIsExpected, post⟩
     subst outcome

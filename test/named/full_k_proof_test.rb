@@ -31,6 +31,8 @@ class FullKProofTest < Minitest::Test
     assert_includes method.fetch(:proof), 'translation_certificate_source_generated_ast_observations'
     assert_includes method.fetch(:proof), 'fullK_accept_with_source_generated_ast_correspondence'
     assert_includes method.fetch(:proof), 'observationsK functions environment sourceTerm ='
+    assert_includes method.fetch(:proof), 'theorem typedTranslationAcceptance : typedCovers typedPolicy typedEvidence'
+    assert_includes method.fetch(:proof), 'typed_accept_translation_sound rubyvowTranslation rubyvowTranslationValid'
     refute_includes method.fetch(:proof), 'allowed :=', 'accepted contract is represented as data, not a caller predicate'
 
     substituted_contract = method.fetch(:proof).sub(
