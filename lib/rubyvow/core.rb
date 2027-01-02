@@ -23,6 +23,7 @@ require_relative 'verification/generic_parametric'
 require_relative 'dependency_closure'
 require_relative 'ir/ruby_flow'
 require_relative 'analysis/types'
+require_relative 'analysis/rbs_types'
 require_relative 'analysis/override_checker'
 require_relative 'analysis/enums'
 require_relative 'analysis/finite_collections'
@@ -158,7 +159,7 @@ module RubyVow
     end
 
     def check(path, source_path: nil, replay_candidate: false, candidate_root: nil,
-              transaction_model: nil, transaction_input: nil, backend: nil)
+              transaction_model: nil, transaction_input: nil, backend: nil, rbs_path: nil)
       backend = backend&.to_sym
       raise ArgumentError, "unknown verification backend: #{backend}" unless backend.nil? || %i[lean smt].include?(backend)
       candidate_root = File.realpath(candidate_root) if candidate_root
@@ -175,6 +176,18 @@ module RubyVow
         source.match?(/^\s*total\s+def\s+sum\b/m) &&
         source.match?(/^\s*(?:while\b|[a-z_]\w*\.each_with_index\s+do\b)/m)
       source_parts = [[File.expand_path(path), source]]
+      rbs_source = nil
+      adjacent_rbs = Analysis::RBSTypes.sidecar_path(path)
+      rbs_path ||= adjacent_rbs if adjacent_rbs && File.file?(adjacent_rbs)
+      if rbs_path
+        expected_rbs_path = adjacent_rbs
+        raise ArgumentError, 'RBS input requires a .rb, .rbv, or .rbvs source' unless expected_rbs_path
+        raise ArgumentError, 'RBS input must be the adjacent .rbs file for the checked source' unless File.expand_path(rbs_path) == File.expand_path(expected_rbs_path)
+        if File.extname(path) == '.rbvs' && source_path && File.expand_path(source_path) != File.expand_path(path.sub(/\.rbvs\z/, '.rb'))
+          raise ArgumentError, 'RBS input with .rbvs requires its adjacent .rb implementation'
+        end
+        rbs_source = File.binread(rbs_path)
+      end
       if File.extname(path) == '.rbvs'
         implementation = source_path || path.sub(/\.rbvs\z/, '.rb')
         source_parts << [File.expand_path(implementation), input.implementation_source] if input.implementation_source
@@ -186,6 +199,7 @@ module RubyVow
                                   end
                                 end
       source_parts << [File.expand_path(generic_manifest_path), generic_manifest_source] if generic_manifest_source
+      source_parts << [File.expand_path(rbs_path), rbs_source] if rbs_source
       digest = if source_parts.length == 1
                  Digest::SHA256.hexdigest(source_parts.first.last)
                else
@@ -209,6 +223,10 @@ module RubyVow
                         input.errors
                       end
       errors = source_errors.map { |e| error(e[:code], e[:message], e[:line], e[:column]).merge(file: File.expand_path(path)) }
+      if rbs_source
+        rbs_result = Analysis::RBSTypes.check(rbs_source, input.methods)
+        errors.concat(rbs_result[:errors].map { |item| error(item[:code], item[:message], nil, nil).merge(file: File.expand_path(rbs_path)) })
+      end
       override_source = input.implementation_source || source
       override_errors = Analysis::OverrideChecker.check(override_source, input.methods)
       override_error_file = if File.extname(path) == '.rbvs'

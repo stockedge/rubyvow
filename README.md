@@ -4,6 +4,8 @@ RubyVow is an early, fail closed Ruby contract checker. It currently exposes a g
 
 The gem requires Ruby 3.3 or later, where Prism is available as a default gem. There is no assigned public gem or product release version; gem metadata uses the internal placeholder `0`.
 
+RBS support is optional. Install the `rbs` gem when using type signatures; RubyVow refuses an RBS-backed check with `RBS_UNAVAILABLE` when it is missing. For a checked `Thing.rbv`, an adjacent `Thing.rbs` is loaded as type input and bound into the evidence input manifest. RBS types must agree with RubyVow's typed method declarations; they do not supply contracts, effects, or proofs.
+
 ## Install locally
 
 ```sh

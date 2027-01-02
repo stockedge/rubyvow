@@ -396,7 +396,10 @@ module RubyVow
         return false unless parsed
         return value.is_a?(Integer) if text == 'Integer'
         return value == true || value == false if text == 'Bool'
-        return value.is_a?(String) if text == 'String'
+        # Boundary checks must not dispatch through a value's overridable
+        # singleton is_a? method; otherwise an arbitrary object can claim to
+        # be a String at a dynamic entry point.
+        return Object.instance_method(:is_a?).bind_call(value, String) if text == 'String'
         if parsed[:kind] == :generic
           case parsed[:name]
           when 'Array'

@@ -5,6 +5,7 @@ require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/core'
+require_relative '../runtime/string_boundary_test'
 
 class T03ArbitraryPrecisionWithdrawTest < Minitest::Test
   def setup

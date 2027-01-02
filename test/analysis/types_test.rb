@@ -3,9 +3,11 @@
 require 'minitest/autorun'
 require 'tmpdir'
 require_relative '../../lib/rubyvow/analysis/types'
+require_relative '../../lib/rubyvow/analysis/rbs_types'
 require_relative '../../lib/rubyvow/analysis/override_checker'
 require_relative '../../lib/rubyvow/frontend/source'
 require_relative '../../lib/rubyvow/core'
+require_relative '../../lib/rubyvow/evidence_checker'
 require_relative '../../lib/rubyvow/runtime/boundary'
 
 class RubyVowTypesTest < Minitest::Test
@@ -25,6 +27,78 @@ class RubyVowTypesTest < Minitest::Test
     assert types.subtype?('Array[Positive]', 'Array[Positive]', TYPES)
     assert types.subtype?('Positive', 'Integer', TYPES)
     refute types.subtype?('TenantId', 'Integer', TYPES)
+  end
+
+  def test_rbs_is_type_input_only_and_maps_bool_to_bool
+    source = <<~RBS
+      class RbsTarget
+        def allowed?: (Integer) -> bool
+      end
+    RBS
+    method = { target: 'RbsTarget#allowed?', params: [{ name: 'id', type: 'Integer' }], return_type: 'Bool', clauses: [] }
+    result = RubyVow::Analysis::RBSTypes.check(source, [method])
+    assert_empty result.fetch(:errors)
+    assert_match(/\A[0-9a-f]{64}\z/, result.fetch(:digest))
+
+    mismatch = source.sub('Integer) -> bool', 'String) -> bool')
+    errors = RubyVow::Analysis::RBSTypes.check(mismatch, [method]).fetch(:errors)
+    assert_equal ['RBS_PARAMETER_TYPE_MISMATCH'], errors.map { |item| item.fetch(:code) }
+    assert_empty method.fetch(:clauses), 'RBS must not create contracts or prove correctness'
+    assert_nil RubyVow::Analysis::RBSTypes.sidecar_path('source.unknown')
+  end
+
+  def test_rbs_qualified_names_and_duplicate_method_inputs_are_rejected
+    qualified = <<~RBS
+      class RbsTarget::Nested
+        def allowed?: () -> bool
+      end
+    RBS
+    method = { target: 'RbsTarget::Nested#allowed?', params: [], return_type: 'Bool', clauses: [] }
+    assert_empty RubyVow::Analysis::RBSTypes.check(qualified, [method]).fetch(:errors)
+
+    duplicated = qualified + "\nclass RbsTarget::Nested\n  def allowed?: () -> bool\nend\n"
+    errors = RubyVow::Analysis::RBSTypes.check(duplicated, [method]).fetch(:errors)
+    assert_equal ['RBS_DUPLICATE_METHOD'], errors.map { |item| item.fetch(:code) }
+  end
+
+  def test_core_binds_rbs_bytes_into_the_input_manifest
+    Dir.mktmpdir('rubyvow-rbs-input-') do |directory|
+      source_path = File.join(directory, 'target.rbv')
+      rbs_path = File.join(directory, 'target.rbs')
+      File.write(source_path, <<~RBV)
+        # rubyvow: 2.0
+        class RbsTarget
+          verified def self.allowed?(id: Integer) -> Bool
+            pure
+            ensures result == (id >= 0)
+            id >= 0
+          end
+        end
+      RBV
+      File.write(rbs_path, "class RbsTarget\n  def self.allowed?: (Integer) -> bool\nend\n")
+
+      report = RubyVow::Core.check(source_path, rbs_path: rbs_path)
+      rbs_entry = report.fetch(:input_manifest).find { |item| item[:path] == File.expand_path(rbs_path) }
+      assert_equal Digest::SHA256.file(rbs_path).hexdigest, rbs_entry.fetch(:digest)
+      refute report.fetch(:errors).any? { |item| item[:code].to_s.start_with?('RBS_') }, report.fetch(:errors).inspect
+
+      original_report = JSON.parse(JSON.generate(report))
+      missing = Marshal.load(Marshal.dump(original_report))
+      missing.fetch('input_manifest').reject! { |item| item['path'] == File.expand_path(rbs_path) }
+      assert_includes RubyVow::EvidenceChecker.verify(source_path, missing).fetch(:errors), 'RBS_INPUT_MANIFEST_MISMATCH'
+      duplicated = Marshal.load(Marshal.dump(original_report))
+      duplicated.fetch('input_manifest') << Marshal.load(Marshal.dump(rbs_entry.transform_keys(&:to_s)))
+      assert_includes RubyVow::EvidenceChecker.verify(source_path, duplicated).fetch(:errors), 'RBS_INPUT_MANIFEST_MISMATCH'
+      reordered = Marshal.load(Marshal.dump(original_report))
+      reordered.fetch('input_manifest').reverse!
+      assert_includes RubyVow::EvidenceChecker.verify(source_path, reordered).fetch(:errors), 'RBS_INPUT_MANIFEST_MISMATCH'
+
+      File.write(rbs_path, "class RbsTarget\n  def self.allowed?: (String) -> bool\nend\n")
+      replay = RubyVow::EvidenceChecker.verify(source_path, original_report)
+      refute replay.fetch(:valid)
+      assert_includes replay.fetch(:errors), 'INPUT_MANIFEST_MISMATCH'
+      assert_includes replay.fetch(:errors), 'RBS_REPLAY_RBS_PARAMETER_TYPE_MISMATCH'
+    end
   end
 
   def test_nullable_control_flow_narrowing_requires_a_definite_nil_predicate

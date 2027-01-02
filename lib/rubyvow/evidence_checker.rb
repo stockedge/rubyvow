@@ -1413,6 +1413,26 @@ module RubyVow
       raise ArgumentError, "invalid Lean timeout configuration" if lean_timeout == :invalid
       expected = expected_from_source(path)
       errors = []
+      adjacent_rbs = RubyVow::Analysis::RBSTypes.sidecar_path(path)
+      if adjacent_rbs && File.file?(adjacent_rbs)
+        parsed_types = RubyVow::Frontend::Source.new(path, File.binread(path)).parse
+        rbs_check = RubyVow::Analysis::RBSTypes.check(File.binread(adjacent_rbs), parsed_types.methods)
+        errors.concat(Array(rbs_check[:errors]).map { |item| "RBS_REPLAY_#{item[:code]}" })
+        expected_inputs = [File.expand_path(path)]
+        if File.extname(path) == '.rbvs'
+          implementation = path.sub(/\.rbvs\z/, '.rb')
+          expected_inputs << File.expand_path(implementation) if File.file?(implementation)
+        end
+        generic_manifest = path.sub(/\.(?:rbv|rbvs)\z/, '.services.json')
+        constrained_generic = parsed_types.methods.any? do |method|
+          Array(method[:type_parameters]).any? { |parameter| parameter[:constraint] }
+        end
+        expected_inputs << File.expand_path(generic_manifest) if constrained_generic && File.file?(generic_manifest)
+        expected_inputs << File.expand_path(adjacent_rbs)
+        expected[:digest] = Digest::SHA256.hexdigest(expected_inputs.map do |input_path|
+          "#{input_path}\0#{Digest::SHA256.file(input_path).hexdigest}"
+        end.join("\n"))
+      end
       generic_check = nil
       parametric_check = nil
       generic_specialized_expected = []
@@ -1589,14 +1609,24 @@ module RubyVow
       if report.key?("input_manifest")
         manifest = report["input_manifest"]
         expected_path = File.expand_path(path)
+        main_digest = Digest::SHA256.file(expected_path).hexdigest
         main_inputs = Array(manifest).select do |item|
-          item.is_a?(Hash) && File.expand_path(item["path"].to_s) == expected_path && item["digest"] == expected[:digest]
+          item.is_a?(Hash) && File.expand_path(item["path"].to_s) == expected_path && item["digest"] == main_digest
         end
         good = manifest.is_a?(Array) && main_inputs.length == 1 && manifest.all? do |item|
           item.is_a?(Hash) && item["path"].is_a?(String) && item["digest"].to_s.match?(/\A[0-9a-f]{64}\z/) &&
             File.file?(File.expand_path(item["path"])) && Digest::SHA256.file(File.expand_path(item["path"])).hexdigest == item["digest"]
         end
         errors << "INPUT_MANIFEST_MISMATCH" unless good
+        rbs_inputs = Array(manifest).select { |item| item.is_a?(Hash) && item['path'].to_s.end_with?('.rbs') }
+        if adjacent_rbs && File.file?(adjacent_rbs)
+          expected_rbs_entries = rbs_inputs.select { |item| File.expand_path(item['path'].to_s) == File.expand_path(adjacent_rbs) }
+          errors << "RBS_INPUT_MANIFEST_MISMATCH" unless expected_rbs_entries.length == 1 &&
+            expected_rbs_entries.first['digest'] == Digest::SHA256.file(adjacent_rbs).hexdigest &&
+            Array(manifest).reject { |item| item.is_a?(Hash) && item['path'].to_s.start_with?('rubyvow:') }.last.equal?(expected_rbs_entries.first) && rbs_inputs.length == 1
+        elsif rbs_inputs.any?
+          errors << "RBS_INPUT_MANIFEST_MISMATCH"
+        end
       end
       obligations = report["obligations"]
       unless obligations.is_a?(Array)
