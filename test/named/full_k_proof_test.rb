@@ -84,6 +84,54 @@ class FullKProofTest < Minitest::Test
     assert_equal Digest::SHA256.hexdigest(method.fetch(:proof)), method.fetch(:proof_digest)
   end
 
+  def test_raw_prism_static_helper_encoder_binds_each_argument_and_tracks_helper_mutation
+    source = <<~RBV
+      # rubyvow: 2.0
+      class PairMath
+        verified def self.apply(x: Integer, y: Integer) -> Integer
+          pure
+          requires x >= 0
+          requires y >= 0
+          ensures result == x - y
+          PairMath.combine(x, y)
+        end
+
+        def self.combine(left, right)
+          left - right
+        end
+      end
+    RBV
+    proof = prove_changed_source(source)
+    assert_equal 'PROVED', proof[:status], proof[:errors].inspect
+    method_proof = proof.fetch(:methods).fetch(0)
+    assert_equal 'KERNEL_CHECKED', method_proof[:bridge_status]
+    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_1_left"'
+    assert_includes method_proof.fetch(:proof), '.bind "__rubyvow_inline_2_right"'
+    assert_includes method_proof.fetch(:proof), '.subtract (.variable "__rubyvow_inline_1_left") (.variable "__rubyvow_inline_2_right")'
+
+    swapped = prove_changed_source(source.sub('PairMath.combine(x, y)', 'PairMath.combine(y, x)'))
+    refute_equal 'PROVED', swapped[:status], swapped.inspect
+    assert_includes swapped.dig(:methods, 0, :errors), 'LEAN_KERNEL_REJECTED'
+
+    row = { static_methods_class: 'PairMath', params: [['x', 'Integer'], ['y', 'Integer']], records: {},
+      inline_reserved_names: ['__rubyvow_inline_1_left'] }
+    helpers = RubyVow::Verification::FullKProof.send(:prism_static_methods, source, 'PairMath.apply')
+    assert_equal %w[left right], helpers.fetch('combine').fetch(:params)
+
+    tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, y)', row.merge(static_methods: helpers))
+    assert_equal '.bind "__rubyvow_inline_2_left" (.variable "x") (.bind "__rubyvow_inline_3_right" (.variable "y") (.subtract (.variable "__rubyvow_inline_2_left") (.variable "__rubyvow_inline_3_right")))', tree
+
+    mutant_source = source.sub('left - right', 'left + right')
+    full_k_mutant = prove_changed_source(mutant_source)
+    refute_equal 'PROVED', full_k_mutant[:status], full_k_mutant.inspect
+    assert_includes full_k_mutant.dig(:methods, 0, :errors), 'LEAN_KERNEL_REJECTED'
+
+    mutant_helpers = RubyVow::Verification::FullKProof.send(:prism_static_methods, mutant_source, 'PairMath.apply')
+    mutant_tree = RubyVow::Verification::FullKProof.send(:prism_k_expression_tree, 'PairMath.combine(x, y)', row.merge(static_methods: mutant_helpers))
+    refute_equal tree, mutant_tree
+    assert_includes mutant_tree, '.add '
+  end
+
   def test_zero_parameter_integer_constant_uses_typed_translation_acceptance
     source = <<~RBV
       # rubyvow: 1

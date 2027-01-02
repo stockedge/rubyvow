@@ -446,7 +446,22 @@ module RubyVow
         prism_k_node_term(statements.first, row, tail: true)
       end
 
-      def prism_k_node_term(node, row, tail: false, renames: {}, call_stack: [])
+      def prism_identifier_names(source)
+        root = Prism.parse(source.to_s).value
+        return [] unless root
+        names = []
+        visit = lambda do |node|
+          if node.is_a?(Prism::LocalVariableReadNode) || node.is_a?(Prism::LocalVariableWriteNode)
+            names << node.name.to_s
+          end
+          node.child_nodes.compact.each { |child| visit.call(child) } if node.respond_to?(:child_nodes)
+        end
+        visit.call(root)
+        names.uniq
+      end
+
+      def prism_k_node_term(node, row, tail: false, renames: {}, call_stack: [], inline_state: nil)
+        inline_state ||= { counter: 0, used: Array(row[:inline_reserved_names]).map(&:to_s).dup }
         case node
         when Prism::IntegerNode then ".integer (#{node.value})"
         when Prism::TrueNode then '.boolean true'
@@ -457,19 +472,19 @@ module RubyVow
         when Prism::ParenthesesNode
           statements = Array(node.body&.body).compact
           raise ArgumentError, 'PRISM_PARENTHESES_ARITY' unless statements.length == 1
-          prism_k_node_term(statements.first, row, tail: tail, renames: renames, call_stack: call_stack)
+          prism_k_node_term(statements.first, row, tail: tail, renames: renames, call_stack: call_stack, inline_state: inline_state)
         when Prism::ReturnNode
           arguments = Array(node.arguments&.arguments)
           raise ArgumentError, 'PRISM_RETURN_ARITY' unless arguments.length == 1
           raise ArgumentError, 'PRISM_NONTERMINAL_RETURN' unless tail
-          prism_k_node_term(arguments.first, row, renames: renames, call_stack: call_stack)
+          prism_k_node_term(arguments.first, row, renames: renames, call_stack: call_stack, inline_state: inline_state)
         when Prism::IfNode
           yes = Array(node.statements&.body).compact
           no = node.subsequent.is_a?(Prism::ElseNode) ? Array(node.subsequent.statements&.body).compact : []
           raise ArgumentError, 'PRISM_BRANCH_EMPTY' if yes.empty? || no.length > 1 || yes.length > 1
-          yes_term = prism_k_node_term(yes.first, row, tail: tail, renames: renames, call_stack: call_stack)
-          no_term = no.empty? ? '.nil' : prism_k_node_term(no.first, row, tail: tail, renames: renames, call_stack: call_stack)
-          ".branch (#{prism_k_node_term(node.predicate, row, renames: renames, call_stack: call_stack)}) (#{yes_term}) (#{no_term})"
+          yes_term = prism_k_node_term(yes.first, row, tail: tail, renames: renames, call_stack: call_stack, inline_state: inline_state)
+          no_term = no.empty? ? '.nil' : prism_k_node_term(no.first, row, tail: tail, renames: renames, call_stack: call_stack, inline_state: inline_state)
+          ".branch (#{prism_k_node_term(node.predicate, row, renames: renames, call_stack: call_stack, inline_state: inline_state)}) (#{yes_term}) (#{no_term})"
         when Prism::CallNode
           if node.receiver.nil? && node.arguments.nil?
             return renames.fetch(node.name.to_s) { ".variable #{lean_string(node.name.to_s)}" }
@@ -484,13 +499,13 @@ module RubyVow
           if operators.key?(node.name) && node.receiver
             arguments = Array(node.arguments&.arguments)
             raise ArgumentError, 'PRISM_OPERATOR_ARITY' unless arguments.length == 1
-            return ".#{operators.fetch(node.name)} (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack)}) (#{prism_k_node_term(arguments.first, row, renames: renames, call_stack: call_stack)})"
+            return ".#{operators.fetch(node.name)} (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack, inline_state: inline_state)}) (#{prism_k_node_term(arguments.first, row, renames: renames, call_stack: call_stack, inline_state: inline_state)})"
           end
           if node.name == :! && node.receiver
-            return ".not (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack)})"
+            return ".not (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack, inline_state: inline_state)})"
           end
           if node.name == :-@ && node.receiver
-            return ".negate (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack)})"
+            return ".negate (#{prism_k_node_term(node.receiver, row, renames: renames, call_stack: call_stack, inline_state: inline_state)})"
           end
           target_class = row.fetch(:static_methods_class).to_s
           if node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver.name.to_s == target_class && node.arguments && node.block.nil?
@@ -499,15 +514,25 @@ module RubyVow
             raise ArgumentError, 'PRISM_STATIC_CALL_UNRESOLVED' unless helper
             raise ArgumentError, 'PRISM_STATIC_CALL_RECURSIVE' if call_stack.include?(name)
             arguments = Array(node.arguments.arguments)
-            raise ArgumentError, 'PRISM_STATIC_CALL_ARITY' unless helper.fetch(:params).length == 1
             raise ArgumentError, 'PRISM_STATIC_CALL_ARITY' unless arguments.length == helper.fetch(:params).length
-            lowered = arguments.map { |argument| prism_k_node_term(argument, row, renames: renames, call_stack: call_stack) }
-            alpha = { helper.fetch(:params).first => "__rubyvow_inline_#{call_stack.length + 1}_#{helper.fetch(:params).first}" }
+            lowered = arguments.map { |argument| prism_k_node_term(argument, row, renames: renames, call_stack: call_stack, inline_state: inline_state) }
+            alpha = helper.fetch(:params).to_h do |parameter|
+              inline_state[:counter] += 1
+              candidate = "__rubyvow_inline_#{inline_state[:counter]}_#{parameter}"
+              while inline_state[:used].include?(candidate)
+                inline_state[:counter] += 1
+                candidate = "__rubyvow_inline_#{inline_state[:counter]}_#{parameter}"
+              end
+              inline_state[:used] << candidate
+              [parameter, candidate]
+            end
             nested = renames.merge(alpha.transform_values { |local| ".variable #{lean_string(local)}" })
             statements = Array(helper.fetch(:body).body).compact
             raise ArgumentError, 'PRISM_STATIC_CALL_BODY' unless statements.length == 1
-            body = prism_k_node_term(statements.first, row, tail: true, renames: nested, call_stack: call_stack + [name])
-            body = ".bind #{lean_string(alpha.values.first)} (#{lowered.first}) (#{body})"
+            body = prism_k_node_term(statements.first, row, tail: true, renames: nested, call_stack: call_stack + [name], inline_state: inline_state)
+            alpha.to_a.each_with_index.to_a.reverse_each do |((_parameter, local), index)|
+              body = ".bind #{lean_string(local)} (#{lowered.fetch(index)}) (#{body})"
+            end
             return body
           end
           if node.receiver && node.arguments.nil?
@@ -578,8 +603,9 @@ module RubyVow
             helper_name = node.name.to_s
             invalid << helper_name if seen.include?(helper_name)
             seen << helper_name
-            if positional && Array(parameters.requireds).length == 1 &&
-               prism_static_helper_body?(node.body, parameters.requireds.first.name.to_s)
+            helper_parameters = Array(parameters&.requireds).map { |item| item.name.to_s }
+            if positional && !helper_parameters.empty? &&
+               prism_static_helper_body?(node.body, helper_parameters)
               methods[helper_name] = { params: Array(parameters.requireds).map { |item| item.name.to_s }, body: node.body }
             else
               invalid << helper_name
@@ -593,23 +619,24 @@ module RubyVow
         methods
       end
 
-      def prism_static_helper_body?(body, parameter_name)
+      def prism_static_helper_body?(body, parameter_names)
+        parameter_names = Array(parameter_names).map(&:to_s)
         statements = Array(body&.body).compact
         return false unless statements.length == 1
         node = statements.first
         case node
         when Prism::IntegerNode then true
-        when Prism::LocalVariableReadNode then node.name.to_s == parameter_name
+        when Prism::LocalVariableReadNode then parameter_names.include?(node.name.to_s)
         when Prism::ParenthesesNode
           children = Array(node.body&.body).compact
-          children.length == 1 && prism_static_helper_expression?(children.first, parameter_name)
+          children.length == 1 && prism_static_helper_expression?(children.first, parameter_names)
         when Prism::CallNode
           if node.receiver.nil? && node.arguments.nil?
-            node.name.to_s == parameter_name
+            parameter_names.include?(node.name.to_s)
           elsif node.receiver && node.block.nil? && %i[+ - *].include?(node.name) &&
                 Array(node.arguments&.arguments).length == 1
-            prism_static_helper_expression?(node.receiver, parameter_name) &&
-              prism_static_helper_expression?(node.arguments.arguments.first, parameter_name)
+            prism_static_helper_expression?(node.receiver, parameter_names) &&
+              prism_static_helper_expression?(node.arguments.arguments.first, parameter_names)
           else
             false
           end
@@ -618,8 +645,8 @@ module RubyVow
         end
       end
 
-      def prism_static_helper_expression?(node, parameter_name)
-        prism_static_helper_body?(Struct.new(:body).new([node]), parameter_name)
+      def prism_static_helper_expression?(node, parameter_names)
+        prism_static_helper_body?(Struct.new(:body).new([node]), parameter_names)
       end
 
       def lean_admission_exact(method, indent: 0)
@@ -783,7 +810,8 @@ module RubyVow
         # prove the caller's contract over the inlined result.
         raw_static_methods = prism_static_methods(source, method[:target])
         raw_source_tree = prism_k_expression_tree(trusted_row.fetch(:body),
-          trusted_row.merge(static_methods: raw_static_methods, static_methods_class: method[:class_name]))
+          trusted_row.merge(static_methods: raw_static_methods, static_methods_class: method[:class_name],
+            inline_reserved_names: prism_identifier_names(source)))
         expected_source_term = raw_source_tree
         expected_shapes_term = lean_policy_shapes(trusted_method)
         expected_total = trusted_row.fetch(:mode) == 'total' ? 'true' : 'false'
@@ -885,7 +913,7 @@ module RubyVow
           call.receiver.name.to_s == method[:class_name].to_s && call.block.nil? && !call.safe_navigation?
         names = method[:params].map { |parameter| parameter[:name].to_s }
         arguments = Array(call.arguments&.arguments)
-        return false unless arguments.length == 1
+        return false unless arguments.length.positive?
         return false unless arguments.all? do |argument|
           argument.is_a?(Prism::IntegerNode) ||
             (argument.is_a?(Prism::LocalVariableReadNode) && names.include?(argument.name.to_s)) ||
