@@ -77,6 +77,7 @@ class FrontendLexicalPreservationTest < Minitest::Test
       machine OrderFlow
         states Pending, Paid, Shipped, Cancelled
         initial Pending
+        inputs authorized: Bool
         transition pay from Pending to Paid via Order#pay!
         transition ship from Paid to Shipped via Order#ship! when authorized
         transition cancel from Pending, Paid to Cancelled via Order#cancel!
