@@ -5,6 +5,7 @@ require 'prism'
 require 'set'
 require_relative 'services'
 require_relative '../frontend/source'
+require_relative 'yield_counts'
 
 module RubyVow
   module Analysis
@@ -13,8 +14,10 @@ module RubyVow
     # receivers and are retained as instructions for the runtime executor.
     module LinearResources
       module_function
+      BLOCK_BINDING = '__rubyvow_runtime_block__'.freeze
 
-      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [], result_locals: [], inside_loop: false)
+      def lower(body, linear_locals: [], local_names: nil, allowed_operations: [], result_locals: [], inside_loop: false,
+                yield_bound: nil)
         source = body.to_s
         source_locals = Array(local_names || linear_locals).map(&:to_s)
         probe_source = inside_loop ? "while true;\n#{source}\nend" : source
@@ -48,9 +51,11 @@ module RubyVow
             rescue_source = rescue_node.statements&.location&.slice.to_s
             else_source = block.else_clause&.statements&.location&.slice.to_s
             body_lowered = lower(body_source.empty? ? 'nil' : body_source, linear_locals: linear_locals,
-              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals,
+              yield_bound: yield_bound)
             rescue_lowered = lower(rescue_source.empty? ? 'nil' : rescue_source, linear_locals: linear_locals,
-              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+              local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals,
+              yield_bound: yield_bound)
             else_lowered = if block.else_clause
               lower(else_source.empty? ? 'nil' : else_source, linear_locals: linear_locals,
                 local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
@@ -65,7 +70,8 @@ module RubyVow
               end
               return failure('LINEAR_SOURCE_ENSURE', 'empty ensure cleanup is not a resource guarantee') if cleanup_lines.empty?
               cleanup_lowered = lower(cleanup_lines.reverse.join("\n"), linear_locals: linear_locals,
-                local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+                local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals,
+                yield_bound: yield_bound)
             end
             failed = [body_lowered, rescue_lowered, else_lowered, cleanup_lowered].compact.find { |item| item[:status] != 'TESTED' }
             return failure('LINEAR_SOURCE_RESCUE', failed[:message]) if failed
@@ -132,7 +138,8 @@ module RubyVow
           body_source = block.statements&.location&.slice.to_s
           return failure('LINEAR_SOURCE_CONTROL_FLOW', 'statements before a terminal begin/ensure are not supported yet') unless nodes.length == 1
           return lower((cleanup_lines.reverse + [body_source]).join("\n"), linear_locals: linear_locals,
-            local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals)
+            local_names: local_names, allowed_operations: allowed_operations, result_locals: result_locals,
+            yield_bound: yield_bound)
         end
         events = Array(linear_locals).map { |name| { 'op' => 'acquire', 'name' => name.to_s } }
         instructions = []
@@ -165,7 +172,7 @@ module RubyVow
             lowered = arm_sources.map do |arm_source|
               lower(arm_source.empty? ? 'nil' : arm_source, linear_locals: linear.to_a,
                 local_names: locals.to_a, allowed_operations: allowed_operations, result_locals: result_locals,
-                inside_loop: inside_loop)
+                inside_loop: inside_loop, yield_bound: yield_bound)
             end
             failed = lowered.find { |item| item[:status] != 'TESTED' }
             return failure('LINEAR_SOURCE_BRANCH', failed[:message]) if failed
@@ -219,7 +226,7 @@ module RubyVow
             body_source = node.statements&.location&.slice.to_s
             body = lower(body_source.empty? ? 'nil' : body_source, linear_locals: linear.to_a,
               local_names: locals.to_a, allowed_operations: allowed_operations, result_locals: result_locals,
-              inside_loop: true)
+              inside_loop: true, yield_bound: yield_bound)
             return failure('LINEAR_SOURCE_LOOP', body[:message]) unless body[:status] == 'TESTED'
             forbidden = %w[release move escape defer errdefer return_owned]
             backedge_paths = body.fetch(:paths).select { |path| %w[normal next].include?(path.fetch('outcome')) }
@@ -282,7 +289,13 @@ module RubyVow
             return failure('LINEAR_SOURCE_BLOCK', 'block invocation count and control-flow effects are unverified')
           end
           if node.is_a?(Prism::YieldNode)
-            return failure('LINEAR_SOURCE_YIELD', 'yield cardinality and block ownership effects are unverified')
+            return failure('LINEAR_SOURCE_YIELD', 'yield requires a verified yields cardinality') unless yield_bound
+            return failure('LINEAR_SOURCE_YIELD', 'yield is not supported while this method owns linear resources') unless
+              Array(linear_locals).empty?
+            args = Array(node.arguments&.arguments).map { |argument| value_template(argument, linear) }
+            return failure('LINEAR_SOURCE_YIELD', 'yield arguments must be literals or non-linear locals') if args.any?(&:nil?)
+            instructions << { 'op' => 'yield', 'args' => args }
+            next
           end
           if node.is_a?(Prism::ReturnNode)
             return failure('LINEAR_SOURCE_RETURN', 'return may contain at most one value') if node.arguments&.arguments&.length.to_i > 1
@@ -571,11 +584,21 @@ module RubyVow
         result_locals = parsed_params.filter_map do |match|
           match[1] if match[2].match?(/\AResult\s*\[/)
         end
-        body = lines[(start + 1)...finish].reject do |line|
-          line.strip.empty? || line.lstrip.start_with?('#') || line.match?(/\A\s*(?:requires|ensures|fails|ensures_on|pure|modifies)\b/)
+        body_lines = lines[(start + 1)...finish]
+        yield_rows = body_lines.filter_map do |line|
+          match = line.match(/\A\s*yields\s+(once|at_most_once|many)\s*(?:#.*)?\z/)
+          match && match[1]
+        end
+        invalid_yield_rows = body_lines.any? do |line|
+          line.match?(/\A\s*yields\b/) && !line.match?(/\A\s*yields\s+(?:once|at_most_once|many)\s*(?:#.*)?\z/)
+        end
+        return [nil, nil] if yield_rows.length > 1 || invalid_yield_rows
+        body = body_lines.reject do |line|
+          line.strip.empty? || line.lstrip.start_with?('#') ||
+            line.match?(/\A\s*(?:requires|ensures|fails|ensures_on|pure|modifies|yields)\b/)
         end.join
         [{ name: header[1], params: linear.map { |name| { name: name, linear: true } }, local_names: names,
-          result_locals: result_locals }, body]
+          result_locals: result_locals, yield_bound: yield_rows.first }, body]
       end
       private_class_method :one_method
 
@@ -603,8 +626,23 @@ module RubyVow
         header, body = one_method(source.to_s)
         return unknown('LINEAR_SOURCE_METHOD', 'expected exactly one supported verified method') unless header
         return unknown('LINEAR_SOURCE_TARGET', 'requested resource method does not match source') if target && target.to_s != header[:name]
+        yield_summary = nil
+        ruby_probe = "def #{header[:name]}(#{header[:local_names].join(', ')});\n#{body}\nend\n"
+        if header[:yield_bound]
+          yield_summary = YieldCounts.analyze(ruby_probe, target: header[:name], bound: header[:yield_bound])
+          return refuted_source('YIELD_BOUND_VIOLATION', 'source yield count contradicts its declared cardinality', source, header[:name]) if
+            yield_summary.fetch('status') == 'REFUTED'
+          return unknown('YIELD_CARDINALITY_UNPROVED', 'source yield count is not established', source: source) unless
+            yield_summary.fetch('status') == 'TESTED'
+        elsif contains_yield_node?(body)
+          return unknown('YIELD_BOUND_MISSING', 'source yield requires a verified once/at_most_once/many row', source: source)
+        end
+        if yield_summary && header[:local_names].include?(BLOCK_BINDING)
+          return unknown('YIELD_BINDING_COLLISION', 'source parameter collides with the internal runtime block binding', source: source)
+        end
         lowered = lower(body, linear_locals: header[:params].map { |param| param[:name] }, local_names: header[:local_names],
-                        allowed_operations: allowed_operations, result_locals: header[:result_locals])
+                        allowed_operations: allowed_operations, result_locals: header[:result_locals],
+                        yield_bound: header[:yield_bound])
         if lowered[:status] == 'REFUTED'
           return { 'schema' => 1, 'status' => 'REFUTED', 'complete' => true, 'source_derived' => true,
             'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
@@ -614,7 +652,9 @@ module RubyVow
         Services.analyze('resource_paths' => lowered.fetch(:paths)).merge(
           'source_derived' => true, 'source_digest' => Digest::SHA256.hexdigest(source.to_s.b),
           'target' => header[:name], 'runtime_program' => lowered[:instructions], 'parameters' => header[:local_names],
-          'linear_locals' => lowered[:linear_locals]
+          'linear_locals' => lowered[:linear_locals],
+          'yield_count_summary' => yield_summary,
+          'block_effect_scope' => yield_summary ? 'yield cardinality checked; caller block effects are not attributed or proven' : nil
         )
       rescue StandardError => error
         unknown('LINEAR_SOURCE_ANALYSIS', "#{error.class}: #{error.message}")
@@ -635,6 +675,27 @@ module RubyVow
           'errors' => [{ 'code' => code, 'message' => message }] }
       end
       private_class_method :unknown
+
+      def refuted_source(code, message, source, target)
+        { 'schema' => 1, 'status' => 'REFUTED', 'complete' => true, 'source_derived' => true,
+          'source_digest' => Digest::SHA256.hexdigest(source.to_s.b), 'target' => target,
+          'errors' => [{ 'code' => code, 'message' => message }] }
+      end
+      private_class_method :refuted_source
+
+      def contains_yield_node?(source)
+        parsed = Prism.parse(source.to_s)
+        return true unless parsed.success?
+        found = false
+        visit = lambda do |node|
+          return unless node.is_a?(Prism::Node)
+          found = true if node.is_a?(Prism::YieldNode)
+          node.compact_child_nodes.each { |child| visit.call(child) }
+        end
+        visit.call(parsed.value)
+        found
+      end
+      private_class_method :contains_yield_node?
 
       def failure(code, message)
         { status: 'UNKNOWN', code: code, message: message }

@@ -129,6 +129,11 @@ module RubyVow
           else
             instruction['else'] ? execute_instruction_sequence(instruction.fetch('else')) : body_value
           end
+        when 'yield'
+          block = @bindings[RubyVow::Analysis::LinearResources::BLOCK_BINDING]
+          raise LocalJumpError, 'no block given (yield)' unless block
+          raise LinearSourceUnsupported, 'yield binding must be a Proc' unless block.is_a?(Proc)
+          block.call(*instruction.fetch('args').map { |argument| resolve_value(argument) })
         when 'loop'
           iterations = 0
           loop do

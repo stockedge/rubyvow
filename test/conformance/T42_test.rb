@@ -735,6 +735,49 @@ class T42LinearCleanupTest < Minitest::Test
     assert_equal "UNKNOWN", yield_report.fetch("status")
   end
 
+  def test_source_yield_uses_verified_cardinality_and_requires_no_live_linear_capture
+    once = <<~RBV
+      # rubyvow: 2.0
+      verified def relay(value: String) -> String
+        yields once
+        yield value
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(once)
+    assert_equal "TESTED", report.fetch("status"), report.inspect
+    assert_equal [1], report.dig("yield_count_summary", "normal_counts")
+    assert_match(/caller block effects are not attributed or proven/, report.fetch("block_effect_scope"))
+    block = ->(value) { value.upcase }
+    assert_equal "HELLO", Runtime::LinearScope.new.execute_source(once,
+      bindings: { value: "hello", RubyVow::Analysis::LinearResources::BLOCK_BINDING => block }, target: "relay")
+
+    without_bound = once.sub(/^\s*yields once\n/, "")
+    missing_bound = RubyVow::Analysis::LinearResources.analyze_source(without_bound)
+    assert_equal "UNKNOWN", missing_bound.fetch("status")
+    assert_equal "YIELD_BOUND_MISSING", missing_bound.fetch("errors").first.fetch("code")
+
+    repeated = once.sub(/^\s*yield value\n/, "        yield value\n        yield value\n")
+    repeated_report = RubyVow::Analysis::LinearResources.analyze_source(repeated)
+    assert_equal "REFUTED", repeated_report.fetch("status")
+    assert_equal "YIELD_BOUND_VIOLATION", repeated_report.fetch("errors").first.fetch("code")
+
+    linear_yield = <<~RBV
+      # rubyvow: 2.0
+      verified def relay(handle: linear Handle) -> Bool
+        yields once
+        yield handle
+      end
+    RBV
+    escaped = RubyVow::Analysis::LinearResources.analyze_source(linear_yield)
+    assert_equal "UNKNOWN", escaped.fetch("status")
+    assert_equal "LINEAR_SOURCE_YIELD", escaped.fetch("errors").first.fetch("code")
+
+    missing_block = assert_raises(LocalJumpError) do
+      Runtime::LinearScope.new.execute_source(once, bindings: { value: "hello" }, target: "relay")
+    end
+    assert_match(/no block given/, missing_block.message)
+  end
+
   def test_lowerer_rejects_non_single_method_shape_implicit_rescue_and_multi_value_return
     extra_top_level = RubyVow::Analysis::LinearResources.lower("true\nend; Object.new")
     assert_equal "UNKNOWN", extra_top_level.fetch(:status)
