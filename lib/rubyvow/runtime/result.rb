@@ -31,7 +31,8 @@ module RubyVow
         raise ArgumentError, "attempt requires a block" unless block
         begin
           Ok.new(block.call)
-        rescue error_class => error
+        rescue Exception => error
+          raise unless exception_class_descends_from?(error, error_class)
           Err.new(error)
         end
       end
@@ -70,11 +71,22 @@ module RubyVow
       end
 
       def validate_error_class!(klass)
-        unless klass.is_a?(Class) && klass <= StandardError
+        unless Object.instance_method(:is_a?).bind_call(klass, Class) &&
+            Module.instance_method(:ancestors).bind_call(klass).any? do |ancestor|
+              BasicObject.instance_method(:equal?).bind_call(ancestor, StandardError)
+            end
           raise ArgumentError, "attempt requires a StandardError class"
         end
       end
       private_class_method :validate_error_class!
+
+      def exception_class_descends_from?(exception, error_class)
+        actual_class = Object.instance_method(:class).bind_call(exception)
+        Module.instance_method(:ancestors).bind_call(actual_class).any? do |ancestor|
+          BasicObject.instance_method(:equal?).bind_call(ancestor, error_class)
+        end
+      end
+      private_class_method :exception_class_descends_from?
     end
   end
 end

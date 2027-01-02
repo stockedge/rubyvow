@@ -42,6 +42,41 @@ class T43ResultOptionTest < Minitest::Test
     assert_raises(ArgumentError) { R.attempt(Exception) { raise "invalid catcher" } }
   end
 
+  def test_attempt_does_not_dispatch_through_overridden_exception_class_matchers
+    selected = Class.new(StandardError)
+    selected.define_singleton_method(:===) { |_exception| true }
+    raised = selected.new("selected by ancestry")
+    captured = R.attempt(selected) { raise raised }
+    assert_instance_of R::Err, captured
+    assert_same raised, captured.error
+    assert_raises(Interrupt) { R.attempt(selected) { raise Interrupt, "outside declared hierarchy" } }
+    assert_raises(RuntimeError) { R.attempt(selected) { raise "outside declared hierarchy" } }
+    unrelated = Class.new(StandardError)
+    unrelated.define_singleton_method(:equal?) { |other| other.equal?(selected) }
+    assert_raises(unrelated) { R.attempt(selected) { raise unrelated, "spoofed ancestry identity" } }
+
+    fake_class = Class.new(Object)
+    fake_class.define_singleton_method(:<=) { |_other| true }
+    fake_class.define_singleton_method(:equal?) { |other| other.equal?(StandardError) }
+    assert_raises(ArgumentError) { R.attempt(fake_class) { :unreachable } }
+    fake_value = Object.new
+    fake_value.define_singleton_method(:is_a?) { |_type| true }
+    fake_value.define_singleton_method(:<=) { |_other| true }
+    assert_raises(ArgumentError) { R.attempt(fake_value) { :unreachable } }
+
+    source = <<~RBV
+      # rubyvow: 2.0
+      verified def capture(error_class: Class) -> Result[Integer, StandardError]
+        RubyVow::Runtime::Result.attempt(error_class) do
+          raise Interrupt, "outside declared hierarchy"
+        end
+      end
+    RBV
+    report = RubyVow::Analysis::LinearResources.analyze_source(source, target: "capture")
+    assert_equal "UNKNOWN", report.fetch("status"), report.inspect
+    refute_equal "TESTED", report.fetch("status")
+  end
+
   def test_attempt_wraps_a_normal_err_value_as_success_without_flattening
     inner = R::Err.new(:domain_failure)
 
