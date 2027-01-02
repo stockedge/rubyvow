@@ -138,6 +138,109 @@ class T44TaskScopeReplayTest < Minitest::Test
     end
   end
 
+  def test_awaited_child_failure_escaping_parent_cancels_and_joins_sibling
+    sibling_ready = Queue.new
+    failure_gate = Queue.new
+    events = []
+    scope = Runtime::TaskScope.new(limit: 2)
+    trigger = nil
+    error = assert_raises(RuntimeError) do
+      Timeout.timeout(3) do
+        scope.run do |owned|
+          owned.fork do |token|
+            sibling_ready << token
+            begin
+              token.check! until token.cancelled?
+              token.check!
+            rescue Runtime::TaskCancelled
+              events << :sibling_cancelled
+              raise
+            end
+          end
+          sibling_ready.pop
+          failed = owned.fork { |_token| failure_gate.pop; raise "awaited child failure" }
+          trigger = Thread.new do
+            Thread.pass until failed.awaited?
+            failure_gate << :fail
+          end
+          owned.await(failed)
+        end
+      end
+    ensure
+      if trigger&.alive?
+        trigger.kill
+        trigger.join
+      end
+    end
+    assert_equal "awaited child failure", error.message
+    assert_equal [:sibling_cancelled], events
+    assert scope.all_tasks_joined?
+    assert_equal ["RubyVow::Runtime::TaskCancelled", "RuntimeError"], scope.errors.map { |item| item.fetch("class") }
+  end
+
+  def test_interrupted_in_flight_await_cancels_and_joins_cooperative_child
+    child_ready = Queue.new
+    child_queue = Queue.new
+    release_child = Queue.new
+    child_outcome = Queue.new
+    scope = Runtime::TaskScope.new(limit: 1)
+    owner = Thread.new do
+      Thread.current.report_on_exception = false
+      begin
+        scope.run do |owned|
+          child = owned.fork do |token|
+            child_ready << :started
+            begin
+              loop do
+                token.check!
+                begin
+                  release_child.pop(true)
+                  child_outcome << :released
+                  break
+                rescue ThreadError
+                  Thread.pass
+                end
+              end
+              :completed
+            rescue Runtime::TaskCancelled
+              child_outcome << :cancelled
+              raise
+            end
+          end
+          child_ready.pop
+          child_queue << child
+          owned.await(child)
+        end
+      rescue Exception => error
+        error
+      end
+    end
+    child = Timeout.timeout(2) { child_queue.pop }
+    Timeout.timeout(2) { Thread.pass until child.awaited? }
+    owner.raise(RuntimeError, "interrupted await")
+    # If CRuby defers an asynchronous exception inside a native join, release
+    # the cooperative child after a bounded window so the test cannot strand a
+    # thread. The cancellation observation below still requires scope cleanup
+    # to have reached the child before this fallback release.
+    unless owner.join(0.1)
+      release_child << :bounded_fallback
+    end
+    Timeout.timeout(3) { owner.join }
+    error = owner.value
+    assert_equal "interrupted await", error.message
+    assert_equal RuntimeError, error.class
+    assert_equal :cancelled, child_outcome.pop
+    assert scope.all_tasks_joined?
+    assert_equal ["RubyVow::Runtime::TaskCancelled"], scope.errors.map { |item| item.fetch("class") }
+  ensure
+    if owner&.alive?
+      owner.raise(RuntimeError, "T44 cleanup")
+      owner.join(2)
+      owner.kill if owner.alive?
+      owner.join
+    end
+  end
+
   def test_non_standard_parent_exception_cancels_and_joins_cooperative_children_first
     ready = Queue.new
     never_released = Queue.new

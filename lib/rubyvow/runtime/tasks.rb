@@ -190,7 +190,13 @@ module RubyVow
           raise TaskScopeError, "task #{@index} escaped its closed scope" if @scope_closed
           @awaited = true
         end
-        @thread.join
+        # A parent exception must be able to escape an in-flight await so the
+        # owning scope can request cooperative cancellation before joining all
+        # remaining children. A single indefinite join can defer that raise
+        # until the child finishes on its own.
+        loop do
+          break if @thread.join(0.01)
+        end
         joined!
         raise @error if @error
         @value
