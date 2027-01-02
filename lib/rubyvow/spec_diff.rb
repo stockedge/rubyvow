@@ -126,9 +126,49 @@ module RubyVow
       declarations << "(declare-const result Int)" if [left, right].any? { |claim| claim.match?(/\bresult\b/) }
       script = "(set-logic ALL)\n#{declarations.join("\n")}\n(assert #{left_expression.smt})\n(assert (not #{right_expression.smt}))"
       result = Verification::Z3.new(timeout_ms: 3000).check_unsat(script)
-      result[:status] == :unsat ? true : result[:status] == :sat ? false : :unknown
+      return true if result[:status] == :unsat
+      return :unknown unless result[:status] == :sat
+      replay_implication_counterexample(left_expression, right_expression, names, names, script) ? false : :unknown
     rescue IR::ParseError, KeyError, TypeError
       :unknown
+    end
+
+    # Z3's SAT status alone is not a counterexample. Request the solver model,
+    # decode it, and check both sides with the independent IR evaluator.
+    def replay_implication_counterexample(left, right, names, parameters, script)
+      environment = implication_model(script, parameters)
+      return false unless environment && (names - environment.keys).empty?
+      left.evaluate(environment) == true && right.evaluate(environment) == false
+    rescue IR::ParseError, KeyError, TypeError, ZeroDivisionError
+      false
+    end
+
+    def implication_model(script, parameters)
+      return nil if parameters.any? { |name| !name.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/) }
+      executable = ENV.fetch("RUBYVOW_Z3", "z3")
+      get_values = parameters.empty? ? "" : "(get-value (#{parameters.join(' ')}))\n"
+      result = Verification::ProcessRunner.run([executable, "-in", "-smt2"],
+        input: "#{script}\n(check-sat)\n#{get_values}", timeout_seconds: 4)
+      return nil if result[:timeout] || !result[:status]&.success?
+      output = result[:out].strip
+      return nil unless output.match?(/\Asat(?:\s|\z)/)
+      return {} if parameters.empty?
+      values = {}
+      parameters.each do |name|
+        match = output.match(/\(\s*#{Regexp.escape(name)}\s+(-?\d+|\(-\s+\d+\)|true|false)\s*\)/m)
+        return nil unless match
+        value = match[1]
+        values[name] = if value == "true"
+                         true
+                       elsif value == "false"
+                         false
+                       elsif value.start_with?("(-")
+                         -Integer(value[/\d+/], 10)
+                       else
+                         Integer(value, 10)
+                       end
+      end
+      values
     end
 
     def variable_names(tree)

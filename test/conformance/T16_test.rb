@@ -143,6 +143,27 @@ class T16SpecDiffTest < Minitest::Test
     end
   end
 
+  def test_sat_implication_direction_requires_an_independent_replay_witness
+    z3_class = RubyVow::Verification::Z3
+    original = z3_class.instance_method(:check_unsat)
+    diff_singleton = RubyVow::SpecDiff.singleton_class
+    original_model = RubyVow::SpecDiff.method(:implication_model)
+    z3_class.define_method(:check_unsat) { |_script| { status: :sat, detail: "stubbed SAT" } }
+    diff_singleton.define_method(:implication_model) do |_script, parameters|
+      parameters.to_h { |name| [name, 0] }
+    end
+    context = { "parameters" => [["x", "Integer"]] }
+
+    # x = 0 is a concrete witness to x >= 0 and not x > 0.
+    assert_equal false, RubyVow::SpecDiff.implication("x >= 0", "x > 0", context)
+    assert_equal false, RubyVow::SpecDiff.implication("true", "false", { "parameters" => [] })
+    # Mutated SAT output for a true implication has no replayable witness.
+    assert_equal :unknown, RubyVow::SpecDiff.implication("x > 0", "x >= 0", context)
+  ensure
+    z3_class.define_method(:check_unsat, original) if z3_class && original
+    diff_singleton.define_method(:implication_model, original_model) if diff_singleton && original_model
+  end
+
   def test_mode_changes_and_duplicate_inventory_targets_fail_closed_through_cli
     Dir.mktmpdir('rubyvow-t16-mode') do |dir|
       old_path = File.join(dir, 'old.rbv')
