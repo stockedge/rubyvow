@@ -44,6 +44,11 @@ module RubyVow
           end
           return error_result('NO_NORMAL_EXIT', 'Normal postconditions cannot be proved when every path raises')
         end
+        if @method[:clauses].any? { |clause| clause[:kind] == 'no_raise' } &&
+           @method[:clauses].none? { |clause| clause[:kind] == 'ensures' }
+          return with_yield_obligation({ obligations: termination_obligations + [check_no_raise] + @transaction_obligations,
+            errors: [] })
+        end
         types = @method[:types] || {}
         nullable_guards = nullable_guard_names
         return_sort = kernel_sort(@method[:return_type], types)
@@ -175,9 +180,7 @@ module RubyVow
         with_yield_obligation({ obligations: termination_obligations + obligations + (no_raise ? [no_raise] : []) + @transaction_obligations, errors: [] })
       rescue IR::ParseError => e
         result = unknown_result('UNSUPPORTED_EXPRESSION', e.message)
-        result[:obligations] << { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
-                                  scope: 'source', backend: 'none', assurance: 'unknown', assumptions: [], evidence: nil,
-                                  counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] } if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
+        result[:obligations] << check_no_raise if @method[:clauses].any? { |c| c[:kind] == 'no_raise' }
         result
       end
 
@@ -272,7 +275,14 @@ module RubyVow
 
       def check_no_raise
         parser = Prism.parse(@method[:body].to_s)
-        return { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN', scope: 'source', backend: 'none', assurance: 'unknown', assumptions: [], evidence: nil, counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] } unless parser.success?
+        unless parser.success?
+          body = @method[:body].to_s
+          return { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: 'UNKNOWN',
+            scope: 'source', requested_scope: 'source', backend: 'none', assurance: 'unknown', basis: nil,
+            axioms: [], dependency_ids: [], assumptions: [], source_digest: @source_digest,
+            spec_digest: Digest::SHA256.hexdigest("no_raise\n#{body}"), artifact_digest: nil,
+            evidence: nil, counterexample: nil, reason_codes: ['NO_RAISE_UNSUPPORTED'] }
+        end
         calls = []
         variables = @method[:params].map { |parameter| parameter[:name] }
         visit = lambda do |node|
@@ -284,8 +294,11 @@ module RubyVow
         end
         visit.call(parser.value)
         status = calls.empty? ? 'CONDITIONAL' : 'UNKNOWN'
-        { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: status, scope: 'primitive IR',
+        scope = calls.empty? ? 'primitive IR' : 'source'
+        { id: "#{@method[:target]}:no_raise", claim: 'no exception escapes the method', status: status, scope: scope, requested_scope: scope,
           backend: 'lean', assurance: status == 'CONDITIONAL' ? 'finite_expression_tcb' : 'unknown',
+          basis: nil, axioms: [], dependency_ids: [], source_digest: @source_digest,
+          spec_digest: Digest::SHA256.hexdigest("no_raise\n#{@method[:body]}"), artifact_digest: nil,
           assumptions: status == 'CONDITIONAL' ? ['source lowers to the total primitive integer/Bool expression kernel'] : [],
           evidence: { body: @method[:body], calls: calls }, counterexample: nil,
           reason_codes: status == 'CONDITIONAL' ? ['NO_RAISE_TRANSLATION_TCB'] : ['NO_RAISE_CALL_UNPROVEN'] }

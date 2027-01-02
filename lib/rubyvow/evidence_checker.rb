@@ -97,6 +97,8 @@ module RubyVow
         raise "GENERIC_PRISM_INVENTORY_UNSUPPORTED" unless view
         return expected_from_generic_prism(source, view)
       end
+      ordinary_view = generic_prism_view(source, require_generic: false)
+      return expected_from_generic_prism(source, ordinary_view) if ordinary_view
       result = Prism.parse(source)
       # RubyVow's `verified def` and typed return annotation are intentionally
       # parser extensions. Prism's recovered tree is used for target discovery;
@@ -133,16 +135,27 @@ module RubyVow
             bodies[target] = method_body_node ? slice(source, method_body_node.location) : nil
             parameters = Array(def_node.parameters&.keywords).map do |parameter|
               { "name" => parameter.name.to_s,
-                "type" => parameter.value ? slice(source, parameter.value.location) : nil }
+                "type" => parameter.value ? slice(source, parameter.value.location) : nil,
+                "node" => Prism.parse(parameter.name.to_s).value.statements.body.first }
             end
             requires_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :requires }
               .map { |stmt| Array(stmt.arguments&.arguments).first }
             ensures_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures }
               .map { |stmt| Array(stmt.arguments&.arguments).first }
+            exception_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :ensures_on }
+              .filter_map do |stmt|
+                args = Array(stmt.arguments&.arguments)
+                [slice(source, args[0].location), args[1]] if args.length == 2
+              end
+            fails_clauses = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :fails }
+              .map { |stmt| slice(source, stmt.arguments.location) }
+            no_raise_nodes = Array(statements).select { |stmt| stmt.type == :call_node && stmt.name == :no_raise }
             signature = slice(source, def_node.location).lines.first.to_s
             return_type = signature[/->\s*(Integer|Bool)\b/, 1]
             proof_models[target] = { "parameters" => parameters, "requires" => requires_nodes,
-              "ensures" => ensures_nodes, "body" => method_body_node, "return_type" => return_type }
+              "ensures" => ensures_nodes, "exception_ensures" => exception_nodes,
+              "fails" => fails_clauses,
+              "body" => method_body_node, "return_type" => return_type }
             claims = []
             preconditions = []
             walk = lambda do |child|
@@ -167,17 +180,41 @@ module RubyVow
             end
             preconditions.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "requires", "ordinal" => i + 1, "claim" => claim } }
             claims.each_with_index { |claim, i| contracts << { "target" => target, "kind" => "ensures", "ordinal" => i + 1, "claim" => claim } }
+            exception_ordinals = Hash.new(0)
+            exception_nodes.each do |exception_node, expression|
+              exception = exception_node
+              claim = slice(source, expression.location)
+              exception_ordinals[exception] += 1
+              ordinal = exception_ordinals[exception]
+              found << { "target" => target, "id" => "#{target}:ensures_on:#{exception}:#{ordinal}",
+                "claim" => "on #{exception}: #{claim}", "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
+              contracts << { "target" => target, "kind" => "ensures_on", "exception" => exception,
+                "ordinal" => ordinal, "claim" => claim }
+            end
+            no_raise_nodes.each do
+              no_raise = no_raise_source_analysis(statements, parameters)
+              scope = no_raise.fetch("scope")
+              no_raise_body = bodies[target].to_s
+              proof_models[target]["no_raise"] = no_raise.merge("body" => bodies[target],
+                "spec_digest" => Digest::SHA256.hexdigest("no_raise\n#{no_raise_body}"))
+              found << { "target" => target, "id" => "#{target}:no_raise",
+                "claim" => "no exception escapes the method", "scope" => scope,
+                "requested_scope" => scope, "dependency_ids" => [] }
+              contracts << { "target" => target, "kind" => "no_raise", "ordinal" => 1, "claim" => "" }
+            end
             return
           end
         end
         node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
       end
       result.value.compact_child_nodes.each { |node| visit.call(node, "") }
-      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts, bodies: bodies,
+      call_obligations = expected_call_precondition_inventory(source)
+      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found + call_obligations,
+        call_preconditions: call_obligations, contracts: contracts, bodies: bodies,
         proof_models: proof_models, coverage_inventory: expected_coverage_inventory(source) }
     end
 
-    def generic_prism_view(source)
+    def generic_prism_view(source, require_generic: true)
       lines = source.lines
       metadata = {}
       lines.each_with_index do |line, index|
@@ -194,7 +231,8 @@ module RubyVow
           "parameters" => parameter_text.to_s,
           "return_type" => return_type }
       end
-      return nil unless metadata.values.any? { |row| row["generic"] }
+      return nil if metadata.empty?
+      return nil if require_generic && !metadata.values.any? { |row| row["generic"] }
       sanitized = lines.join
       parsed = Prism.parse(sanitized)
       return nil unless parsed.success?
@@ -222,7 +260,9 @@ module RubyVow
           receiver = node.receiver ? slice(view.fetch(:source), node.receiver.location) : nil
           target = [namespace.empty? ? nil : namespace, receiver ? "." : "#", node.name].compact.join
           header_line = source.byteslice(0, node.location.start_offset).to_s.count("\n") + 1
-          meta = view.fetch(:metadata)[[header_line, target]]
+          meta = view.fetch(:metadata).find do |(line, signature_target), _value|
+            line == header_line && target.end_with?(signature_target)
+          end&.last
           if meta
             targets << target
             if meta["generic"]
@@ -234,37 +274,69 @@ module RubyVow
             statements = Array(node.body&.body).compact
             requires = []
             ensures = []
+            exception_ensures = []
+            fails = []
+            no_raise_clauses = []
             statements.each do |statement|
-              next unless statement.type == :call_node && %i[requires ensures].include?(statement.name)
+              next unless statement.type == :call_node && %i[requires ensures ensures_on fails no_raise].include?(statement.name)
               expression = Array(statement.arguments&.arguments).first
-              next unless expression
-              claim = slice(source, expression.location)
-              if statement.name == :requires
+              if statement.name == :requires && expression
+                claim = slice(source, expression.location)
                 requires << expression
                 contracts << { "target" => target, "kind" => "requires", "ordinal" => requires.length, "claim" => claim }
-              else
+              elsif statement.name == :ensures && expression
+                claim = slice(source, expression.location)
                 ensures << expression
                 unless meta["generic"]
                   found << { "target" => target, "id" => "#{target}:ensures:#{ensures.length}", "claim" => claim,
                     "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
                 end
                 contracts << { "target" => target, "kind" => "ensures", "ordinal" => ensures.length, "claim" => claim }
+              elsif statement.name == :ensures_on
+                args = Array(statement.arguments&.arguments)
+                if args.length == 2
+                  exception = slice(source, args.first.location)
+                  exception_ensures << [exception, args.last]
+                  ordinal = exception_ensures.count { |name, _node| name == exception }
+                  claim = slice(source, args.last.location)
+                  found << { "target" => target, "id" => "#{target}:ensures_on:#{exception}:#{ordinal}",
+                    "claim" => "on #{exception}: #{claim}", "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [] }
+                  contracts << { "target" => target, "kind" => "ensures_on", "exception" => exception,
+                    "ordinal" => ordinal, "claim" => claim }
+                end
+              elsif statement.name == :fails
+                fails << slice(source, statement.arguments.location)
+                contracts << { "target" => target, "kind" => "fails", "ordinal" => fails.length, "claim" => fails.last }
+              elsif statement.name == :no_raise
+                no_raise_clauses << statement
               end
             end
             raw_parameters = meta.fetch("parameters").to_s.split(",")
-            parameter_nodes = Array(node.parameters&.requireds) + Array(node.parameters&.optionals)
+            parameter_nodes = Array(node.parameters&.requireds) + Array(node.parameters&.optionals) + Array(node.parameters&.keywords)
             parameters = parameter_nodes.map.with_index do |parameter, index|
-              { "name" => parameter.name.to_s, "type" => raw_parameters[index].to_s.split(":", 2)[1].to_s.strip }
+              { "name" => parameter.name.to_s, "type" => raw_parameters[index].to_s.split(":", 2)[1].to_s.strip,
+                "node" => Prism.parse(parameter.name.to_s).value.statements.body.first }
             end
-            clauses = statements.select { |statement| statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name) }
+            clauses = statements.select { |statement| statement.type == :call_node && %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback].include?(statement.name) }
             body = statements.reverse.find { |statement| !clauses.include?(statement) }
             bodies[target] = body ? slice(source, body.location) : nil
             executable_statements = statements.reject do |statement|
               statement.type == :call_node && %i[pure requires ensures fails ensures_on].include?(statement.name)
             end
             proof_models[target] = { "parameters" => parameters, "requires" => requires, "ensures" => ensures,
+              "exception_ensures" => exception_ensures, "fails" => fails,
               "body" => body, "body_statement_count" => executable_statements.length,
               "pure" => clauses.any? { |clause| clause.name == :pure }, "return_type" => meta["return_type"] }
+            no_raise_clauses.each do
+              no_raise = no_raise_source_analysis(statements, parameters)
+              no_raise_body = bodies[target].to_s
+              proof_models[target]["no_raise"] = no_raise.merge("body" => bodies[target],
+                "spec_digest" => Digest::SHA256.hexdigest("no_raise\n#{no_raise_body}"))
+              found << { "target" => target, "id" => "#{target}:no_raise",
+                "claim" => "no exception escapes the method", "scope" => no_raise.fetch("scope"),
+                "requested_scope" => no_raise.fetch("scope"), "dependency_ids" => [] }
+              contracts << { "target" => target, "kind" => "no_raise", "ordinal" => 1, "claim" => "" }
+            end
             if meta["generic"] && generic_parameters.fetch(target).all? { |parameter| parameter["constraint"].nil? }
               type_parameters = generic_parameters.fetch(target)
               projected_name = if body.is_a?(Prism::LocalVariableReadNode)
@@ -299,7 +371,9 @@ module RubyVow
         node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
       end
       view.fetch(:parsed).value.compact_child_nodes.each { |node| visit.call(node, "") }
-      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found, contracts: contracts,
+      call_obligations = expected_call_precondition_inventory(source)
+      { source: source, digest: Digest::SHA256.hexdigest(source), obligations: found + call_obligations,
+        call_preconditions: call_obligations, contracts: contracts,
         bodies: bodies, proof_models: proof_models, generic_targets: targets.uniq, generic_parameters: generic_parameters,
         coverage_inventory: expected_coverage_inventory(source) }
     end
@@ -318,7 +392,8 @@ module RubyVow
     # Re-derive the release coverage ledger with a separate Prism walk. The
     # producer's row array, paths, and key list are never used as input here.
     def expected_coverage_inventory(source)
-      parsed = Prism.parse(source)
+      coverage_view = generic_prism_view(source, require_generic: false)
+      parsed = coverage_view ? coverage_view.fetch(:parsed) : Prism.parse(source)
       raise 'SOURCE_COVERAGE_PARSE_FAILED' unless parsed.value
       lines = source.to_s.lines
       marker_line = 0
@@ -329,6 +404,16 @@ module RubyVow
       rows = []
       add = lambda do |target, kind, node, content, path, exit_kind, callee, node_tag = nil|
         offset = node.location.start_offset
+        if kind == 'method'
+          header_line = source.byteslice(0, offset).to_s.count("\n")
+          original_line = lines[header_line].to_s
+          modifier_index = original_line.index(/(?:verified|total)\s+def\s/)
+          if modifier_index
+            line_offset = lines.take(header_line).join.bytesize
+            offset = line_offset + original_line.index('def', modifier_index).to_i
+          end
+          content = original_line.strip.sub(/\A(?:verified|total)\s+/, '')
+        end
         prefix = source.byteslice(0, offset).to_s
         identity = {
           'target' => target, 'kind' => kind, 'dialect' => dialect,
@@ -352,16 +437,23 @@ module RubyVow
           walk_target.call(node.body, namespace.empty? ? module_name : "#{namespace}::#{module_name}")
           next
         end
-        unless node.is_a?(Prism::CallNode) && %i[verified total].include?(node.name)
+        definition = if node.is_a?(Prism::DefNode)
+                       node
+                     elsif node.is_a?(Prism::CallNode) && %i[verified total].include?(node.name)
+                       node.arguments&.arguments&.find { |child| child.is_a?(Prism::DefNode) }
+                     end
+        unless definition
           node.compact_child_nodes.each { |child| walk_target.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
           next
         end
-        definition = node.arguments&.arguments&.find { |child| child.is_a?(Prism::DefNode) }
-        next unless definition
         owner = namespace.empty? ? nil : namespace
         target = [owner, definition.receiver ? '.' : '#', definition.name].compact.join
         wrapper = Array(definition.body&.body).find { |child| child.is_a?(Prism::LambdaNode) }
-        statements = Array(wrapper&.body&.body).compact
+        statements = if node.is_a?(Prism::DefNode)
+                       Array(definition.body&.body).compact
+                     else
+                       Array(wrapper&.body&.body).compact
+                     end
         contract_names = %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback]
         clauses = statements.select do |item|
           item.is_a?(Prism::CallNode) && item.receiver.nil? && contract_names.include?(item.name)
@@ -497,7 +589,8 @@ module RubyVow
     def expected_exit_inventory(source, targets: nil)
       source = source.dup.force_encoding(Encoding::UTF_8)
       raise "SOURCE_ENCODING" unless source.valid_encoding?
-      parsed = Prism.parse(source)
+      independent_view = generic_prism_view(source, require_generic: false)
+      parsed = independent_view ? independent_view.fetch(:parsed) : Prism.parse(source)
       exits = []
       walk = lambda do |node, target|
         return unless node.respond_to?(:type)
@@ -542,6 +635,203 @@ module RubyVow
       { "valid" => missing.empty? && extra.empty?, "expected_keys" => expected,
         "checked_keys" => actual, "missing_keys" => missing, "extra_keys" => extra,
         "reason_codes" => missing.empty? && extra.empty? ? [] : ["EXIT_INVENTORY_MISMATCH"] }
+    end
+
+    # Independent call-site inventory. This walk is not shared with Core's
+    # producer and includes only executable source calls, not calls inside the
+    # declared contract expressions.
+    def expected_call_precondition_inventory(source)
+      primitive = %w[abs size length to_i to_s nil? positive? negative? even? odd? min max first last empty? include? fetch keys values each map select reject find raise fail throw]
+      operators = %w[+ - * / % ** == != < <= > >= <=> === =~ !~ [] []= ! ~ +@ -@ && || & | ^ << >>]
+      independent_view = generic_prism_view(source, require_generic: false)
+      parsed = independent_view ? independent_view.fetch(:parsed) : Prism.parse(source)
+      methods = independent_call_methods(source, parsed.value, independent_view&.fetch(:metadata, {}))
+      by_target = methods.to_h { |item| [item.fetch("target"), item] }
+      contract_spans = expected_coverage_inventory(source).fetch("rows").select { |row| row.fetch("kind") == "clause" }
+      nodes = {}
+      block_ranges = []
+      find_nodes = lambda do |node|
+        return unless node.respond_to?(:type)
+        nodes[node.location.start_offset] = node if node.is_a?(Prism::CallNode)
+        block_ranges << [node.location.start_offset, node.location.end_offset] if node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+        node.compact_child_nodes.each { |child| find_nodes.call(child) } if node.respond_to?(:compact_child_nodes)
+      end
+      find_nodes.call(parsed.value)
+      rows = []
+      methods.each do |caller|
+        expected_coverage_inventory(source).fetch("rows").each do |site|
+          next unless site.fetch("kind") == "callee" && site.fetch("target") == caller.fetch("target")
+          offset = site.dig("position", "offset")
+          next if contract_spans.any? do |span|
+            span.fetch("target") == caller.fetch("target") && offset >= span.dig("position", "offset") &&
+              offset < span.dig("position", "offset") + span.fetch("content").bytesize
+          end
+          node = nodes[offset]
+          next unless node && !operators.include?(node.name.to_s) && !independent_parameter_reference?(node, caller)
+          context = independent_call_context(caller, node, block_ranges)
+          row = independent_call_row(source, caller, node, offset, by_target, context)
+          rows << row if row
+        end
+      end
+      rows.sort_by { |item| item.fetch("id") }
+    rescue StandardError => error
+      raise "CALL_PRECONDITION_SOURCE_REPLAY_FAILED:#{error.class}"
+    end
+
+    def independent_call_methods(source, root, metadata = {})
+      result = []
+      visit = nil
+      visit = lambda do |node, namespace|
+        return unless node.respond_to?(:type)
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          name = slice(source, node.constant_path.location)
+          visit.call(node.body, namespace.empty? ? name : "#{namespace}::#{name}")
+          return
+        end
+        if node.is_a?(Prism::DefNode)
+          target = [namespace.empty? ? nil : namespace, node.receiver ? "." : "#", node.name].compact.join
+          header_line = source.byteslice(0, node.location.start_offset).to_s.count("\n") + 1
+          meta = metadata.find { |(line, short), _value| line == header_line && target.end_with?(short) }&.last
+          if meta
+            parameters = (Array(node.parameters&.requireds) + Array(node.parameters&.optionals) + Array(node.parameters&.keywords)).map.with_index do |parameter, index|
+              { "name" => parameter.name.to_s,
+                "type" => meta.fetch("parameters").to_s.split(",")[index].to_s.split(":", 2)[1].to_s.strip }
+            end
+            statements = Array(node.body&.body).compact
+            requires = statements.select { |item| item.is_a?(Prism::CallNode) && item.name == :requires }
+              .map { |item| slice(source, Array(item.arguments&.arguments).first&.location).to_s.force_encoding(Encoding::UTF_8) }
+            body = Array(node.body&.body).compact.reject do |item|
+              item.is_a?(Prism::CallNode) && %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback].include?(item.name)
+            end
+            result << { "target" => target, "parameters" => parameters, "requires" => requires, "body" => body }
+            return
+          end
+        end
+        node.compact_child_nodes.each { |child| visit.call(child, namespace) } if node.respond_to?(:compact_child_nodes)
+      end
+      root.compact_child_nodes.each { |node| visit.call(node, "") }
+      result
+    end
+
+    def independent_call_row(source, caller, node, offset, by_target, context)
+      callee_target = independent_call_target(caller.fetch("target"), node)
+      callee = callee_target && by_target[callee_target]
+      return nil if !callee && %w[abs size length to_i to_s nil? positive? negative? even? odd? min max first last empty? include? fetch keys values each map select reject find raise fail throw].include?(node.name.to_s)
+      display = callee_target || independent_unresolved_call_target(caller.fetch("target"), node)
+      arguments = Array(node.arguments&.arguments)
+      argument_sources = arguments.map { |argument| argument.location.slice.to_s.force_encoding(Encoding::UTF_8).strip }
+      callee_requires = callee ? callee.fetch("requires") : []
+      material = { caller: caller.fetch("target"), site: offset, callee: display,
+        arguments: argument_sources, caller_requires: caller.fetch("requires"), callee_requires: callee_requires }
+      base = { "target" => caller.fetch("target"),
+        "id" => "#{caller.fetch('target')}:call_precondition@#{offset}:#{display}",
+        "claim" => "call #{display} satisfies its declared preconditions", "scope" => "ir",
+        "requested_scope" => "ir", "dependency_ids" => [], "source_digest" => Digest::SHA256.hexdigest(source),
+        "spec_digest" => Digest::SHA256.hexdigest(JSON.generate(material)), "artifact_digest" => nil,
+        "axioms" => [], "assumptions" => [], "basis" => nil, "counterexample" => nil }
+      return base.merge("status" => "UNKNOWN", "backend" => "none", "assurance" => "unknown",
+        "evidence" => nil, "reason_codes" => ["CALL_TARGET_UNRESOLVED"]) unless callee
+      result = independent_call_precondition_result(caller, callee, arguments, context)
+      material[:entry_domain_z3] = result[:entry_domain] if result.key?(:entry_domain)
+      if result.fetch(:status) == :unsat
+        base.merge("status" => "SMT_VALID", "backend" => "z3", "assurance" => "solver_validated",
+          "basis" => "relative_to_tcb", "evidence" => material.merge(z3: result.fetch(:detail)), "reason_codes" => [])
+      else
+        base.merge("status" => "UNKNOWN", "backend" => "none", "assurance" => "unknown",
+          "evidence" => material.merge(z3: result.fetch(:detail)),
+          "reason_codes" => result[:reason_code] ? [result.fetch(:reason_code)] :
+            [result.fetch(:status) == :sat ? "CALL_PRECONDITION_NOT_ESTABLISHED" : "CALL_PRECONDITION_SOLVER_UNKNOWN"])
+      end
+    end
+
+    def independent_call_context(caller, call_node, block_ranges)
+      parameters = caller.fetch("parameters").map { |item| item.fetch("name") }
+      writes = []
+      loops = []
+      visit = lambda do |node|
+        return unless node.respond_to?(:type)
+        type = node.type.to_s
+        if node.is_a?(Prism::WhileNode) || node.is_a?(Prism::UntilNode) || node.is_a?(Prism::ForNode)
+          loops << [node.location.start_offset, node.location.end_offset]
+        end
+        local_write = (type.start_with?("local_variable_") && type.include?("write")) ||
+          node.is_a?(Prism::LocalVariableTargetNode)
+        if local_write && node.respond_to?(:name) && parameters.include?(node.name.to_s)
+          writes << [node.name.to_s, node.location.start_offset, node.location.end_offset]
+        end
+        node.compact_child_nodes.each { |child| visit.call(child) } if node.respond_to?(:compact_child_nodes)
+      end
+      caller.fetch("body").each { |node| visit.call(node) }
+      call_offset = call_node.location.start_offset
+      prior_write = writes.any? { |_name, start_offset, _end_offset| start_offset < call_offset }
+      loop_range = loops.find { |start_offset, end_offset| call_offset >= start_offset && call_offset <= end_offset }
+      loop_write = loop_range && writes.any? do |_name, start_offset, end_offset|
+        start_offset >= loop_range[0] && end_offset <= loop_range[1]
+      end
+      { block_nested: !call_node.block.nil? || block_ranges.any? { |start_offset, end_offset| call_node.location.start_offset > start_offset && call_node.location.start_offset < end_offset },
+        prior_parameter_write: prior_write, prior_loop_write: !!loop_write }
+    end
+
+    def independent_local_call?(node)
+      node.receiver.nil? && node.arguments.nil? && node.opening_loc.nil?
+    end
+
+    def independent_parameter_reference?(node, caller)
+      independent_local_call?(node) && caller.fetch("parameters").any? { |parameter| parameter.fetch("name") == node.name.to_s }
+    end
+
+    def independent_call_target(caller_target, node)
+      match = caller_target.to_s.match(/\A(.*)([.#])[^.#]+\z/)
+      owner, separator = match ? [match[1], match[2]] : ["", "."]
+      if node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+        [owner, separator, node.name.to_s].join
+      elsif node.receiver.is_a?(Prism::ConstantReadNode) || node.receiver.is_a?(Prism::ConstantPathNode)
+        [node.receiver.location.slice.to_s, ".", node.name.to_s].join
+      end
+    rescue StandardError
+      nil
+    end
+
+    def independent_unresolved_call_target(caller_target, node)
+      receiver = node.receiver && node.receiver.location.slice.to_s
+      [caller_target, receiver, node.name.to_s].compact.join(".")
+    end
+
+    def independent_call_precondition_result(caller, callee, arguments, context)
+      caller_parameters = caller.fetch("parameters")
+      callee_parameters = callee.fetch("parameters")
+      return { status: :unknown, detail: "call arity or parameter types are unsupported" } unless
+        arguments.length == callee_parameters.length && caller_parameters.all? { |item| item["type"] == "Integer" } &&
+        callee_parameters.all? { |item| item["type"] == "Integer" }
+      substitutions = {}
+      callee_parameters.zip(arguments).each do |parameter, argument|
+        name = if argument.is_a?(Prism::LocalVariableReadNode) && argument.depth <= 1
+                 argument.name.to_s
+               elsif argument.is_a?(Prism::CallNode) && argument.receiver.nil? && argument.arguments.nil? && argument.opening_loc.nil?
+                 argument.name.to_s
+               end
+        return { status: :unknown, detail: "call argument is outside the supported scalar subset" } unless
+          name && caller_parameters.any? { |item| item["name"] == name }
+        substitutions[parameter.fetch("name")] = name
+      end
+      return { status: :unknown, detail: "call is nested in a block or lambda" } if context.fetch(:block_nested)
+      return { status: :unknown, detail: "CALLER_BINDING_REASSIGNED", reason_code: "CALLER_BINDING_REASSIGNED" } if context.fetch(:prior_parameter_write)
+      return { status: :unknown, detail: "CALLER_BINDING_LOOP_CARRIED", reason_code: "CALLER_BINDING_LOOP_CARRIED" } if context.fetch(:prior_loop_write)
+      requirements = callee.fetch("requires").map do |text|
+        text.gsub(/\b[a-z_]\w*\b/) { |name| substitutions.fetch(name, name) }
+      end
+      caller_requires = caller.fetch("requires")
+      pre = IR::Expression.new(caller_requires.empty? ? "true" : caller_requires.map { |text| "(#{text})" }.join(" && "))
+      declarations = caller_parameters.map { |item| "(declare-const #{item.fetch('name')} Int)" }.join("\n")
+      solver = Verification::Z3.new
+      entry_domain = solver.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})")
+      return { status: :unknown, detail: "caller entry domain is not independently satisfiable: #{entry_domain[:status]}",
+        entry_domain: entry_domain[:detail] } unless entry_domain[:status] == :sat
+      post = IR::Expression.new(requirements.empty? ? "true" : requirements.map { |text| "(#{text})" }.join(" && "))
+      implication = solver.check_unsat("(set-logic ALL)\n#{declarations}\n(assert #{pre.smt})\n(assert (not #{post.smt}))")
+      implication.merge(entry_domain: entry_domain[:detail])
+    rescue IR::ParseError, ArgumentError => error
+      { status: :unknown, detail: "unsupported call contract: #{error.class}" }
     end
 
     def independent_proof_check_source(proof_source, model, ordinal, source, witness: nil, precondition_association: :left)
@@ -607,6 +897,12 @@ module RubyVow
         value && "(_root_.Not #{value})"
       else
         return nil unless node.type == :call_node
+        if node.receiver.nil? && node.name == :old
+          args = Array(node.arguments&.arguments)
+          return nil unless args.length == 1
+          return independent_lean_term(args.first, source, parameter_names, result_term: result_term,
+            bool_names: bool_names, bool_context: bool_context)
+        end
         if node.receiver.nil? && node.arguments.nil?
           return result_term if node.name == :result && result_term
           return node.name.to_s if parameter_names.include?(node.name.to_s)
@@ -671,6 +967,22 @@ module RubyVow
       parameters = model.fetch("parameters")
       names = parameters.map { |item| item.fetch("name") }
       values = counterexample.to_h { |key, value| [key.to_s, value] }
+      if model["replay_kind"] == "exception"
+        exception_nodes = model.fetch("exception_ensures")
+        return :unsupported unless direct_declared_exception_exit?(model.fetch("exception_body"), model.fetch("exception_exit"),
+          model.fetch("declared_exceptions"), source)
+        return :invalid unless values.keys.sort == names.sort && ordinal <= exception_nodes.length
+        return :invalid unless parameters.all? do |item|
+          value = values.fetch(item.fetch("name"))
+          item.fetch("type") == "Integer" ? value.is_a?(Integer) : item.fetch("type") == "Bool" && [true, false].include?(value)
+        end
+        preconditions = model.fetch("requires").map { |node| independent_eval(node, source, values) }
+        return :unsupported if preconditions.any?(&:nil?)
+        return :invalid unless preconditions.all?(true)
+        postcondition = independent_eval(exception_nodes.fetch(ordinal - 1).last, source, values)
+        return :unsupported if postcondition.nil?
+        return postcondition == false ? :valid : :invalid
+      end
       return :invalid unless values.keys.sort == (names + ["result"]).sort
       return :invalid unless parameters.all? do |item|
         value = values.fetch(item.fetch("name"))
@@ -715,6 +1027,10 @@ module RubyVow
         value = independent_eval(node.statement, source, values)
         [true, false].include?(value) ? !value : nil
       when :call_node
+        if node.receiver.nil? && node.name == :old
+          args = Array(node.arguments&.arguments)
+          return args.length == 1 ? independent_eval(args.first, source, values) : nil
+        end
         return values[node.name.to_s] if node.receiver.nil? && node.arguments.nil? && values.key?(node.name.to_s)
         left = independent_eval(node.receiver, source, values)
         args = Array(node.arguments&.arguments)
@@ -790,12 +1106,15 @@ module RubyVow
           fallback = Array(report["obligations"]).find { |item| item.is_a?(Hash) && item["id"] == fallback_id }
           actual_target_ids = Array(report["obligations"]).select do |item|
             item.is_a?(Hash) && item["id"].to_s.start_with?("#{target}:") &&
-              item["scope"] != "generic service instantiation" && item["scope"] != "generic parametric"
+              item["scope"] != "generic service instantiation" && item["scope"] != "generic parametric" &&
+              !item["id"].to_s.end_with?(":no_raise") && !item["id"].to_s.include?(":call_precondition@")
           end.map { |item| item["id"] }
           proof_model = expected.fetch(:proof_models)[target]
           if fallback && fallback["status"] == "UNKNOWN" && source_rows.any? &&
              Array(proof_model && proof_model["ensures"]).any? && actual_target_ids == [fallback_id]
-            ordinary_expected.reject! { |item| item.fetch("target") == target }
+            ordinary_expected.reject! do |item|
+              item.fetch("target") == target && !item.fetch("id").end_with?(":no_raise") && !item.fetch("id").include?(":call_precondition@")
+            end
             ordinary_expected << { "target" => target, "id" => fallback_id, "claim" => "all declared ensures hold",
               "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [], "aggregate_fallback" => true }
           end
@@ -812,7 +1131,11 @@ module RubyVow
         ordinary_actual.each do |item|
           want = ordinary_by_id[item["id"]]
           next unless want
-          expected_claim = want["aggregate_fallback"] ? want["claim"] : "requires -> #{want['claim']}"
+          expected_claim = if want["aggregate_fallback"] || want["id"].end_with?(":no_raise") || want["id"].include?(":call_precondition@")
+                             want["claim"]
+                           else
+                             "requires -> #{want['claim']}"
+                           end
           errors << "CLAIM_MISMATCH:#{want['id']}" unless item["claim"] == expected_claim
           errors << "OBLIGATION_SOURCE_MISMATCH:#{want['id']}" unless item["source_digest"] == report["policy_digest"]
           errors << "OBLIGATION_SCOPE_MISMATCH:#{want['id']}" unless
@@ -835,7 +1158,7 @@ module RubyVow
           "targets" => ordinary_expected.map { |item| item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "") } +
             generic_expected.map { |item| item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "") },
           "goals" => ordinary_expected.map do |item|
-            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
+            { "id" => item.fetch("id"), "claim" => expected_goal_claim(item) }
           end + generic_expected.map { |item| { "id" => item.fetch("id"), "claim" => item.fetch("claim") } }
         }
         goal_material["targets"] = goal_material["targets"].uniq.sort
@@ -861,7 +1184,7 @@ module RubyVow
             item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
           end.uniq.sort,
           "goals" => ordinary_expected.map do |item|
-            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
+            { "id" => item.fetch("id"), "claim" => expected_goal_claim(item) }
           end.sort_by { |item| item.fetch("id") }
         }
         ordinary_report["goal_digest"] = Digest::SHA256.hexdigest(JSON.generate(ordinary_goal))
@@ -878,7 +1201,11 @@ module RubyVow
           full_k['source_coverage_inventory'], full_k['source_coverage_digest'])
         errors.concat(coverage_check.fetch(:errors))
       end
-      effective_expected = generic_present ? ordinary_expected : expected[:obligations].reject { |item| item["scope"] == "generic parametric" }
+      effective_expected = if generic_present
+                             ordinary_expected
+                           else
+                             ordinary_expected_for_report(report, expected)
+                           end
       expected_ids = effective_expected.map { |o| o["id"] }
       expected_targets = expected[:generic_targets] || expected.fetch(:coverage_inventory).fetch('rows').select { |row| row['kind'] == 'method' }.map { |row| row['target'] }.uniq
       if report["schema"] == 3
@@ -887,7 +1214,7 @@ module RubyVow
             item.fetch("id").sub(/:(?:ensures(?:_on)?|termination|verification|exception|call_precondition)(?::.*)?\z/, "")
           end.uniq.sort,
           "goals" => effective_expected.map do |item|
-            { "id" => item.fetch("id"), "claim" => item["aggregate_fallback"] ? item.fetch("claim") : "requires -> #{item.fetch('claim')}" }
+            { "id" => item.fetch("id"), "claim" => expected_goal_claim(item) }
           end.sort_by { |item| item.fetch("id") }
         }
         expected_goal_digest = Digest::SHA256.hexdigest(JSON.generate(goal_material))
@@ -952,12 +1279,45 @@ module RubyVow
                            "relative_to_tcb"
                          end
         errors << "OBLIGATION_BASIS_MISMATCH:#{want['id']}" if strict_schema3 && o["basis"] != expected_basis
-        next if want["aggregate_fallback"]
+        if want["aggregate_fallback"]
+          errors << "OBLIGATION_UNKNOWN_FALLBACK_MISMATCH:#{want['id']}" unless
+            o["status"] == "UNKNOWN" && o["backend"] == "none" && o["assurance"] == "unknown" &&
+            o["basis"].nil? && o["artifact_digest"].nil? && o["evidence"].nil? &&
+            Array(o["axioms"]).empty? && Array(o["assumptions"]).empty? &&
+            Array(o["reason_codes"]).any?
+          next
+        end
+        if want.fetch("id").end_with?(":no_raise")
+          expected_no_raise = expected.fetch(:proof_models).dig(want.fetch("target"), "no_raise")
+          expected_evidence = if expected_no_raise && expected_no_raise.fetch("evidence_mode") == "body_and_calls"
+                                { "body" => expected_no_raise.fetch("body"), "calls" => expected_no_raise.fetch("calls") }
+                              end
+          errors << "NO_RAISE_REPLAY_MISMATCH:#{want['id']}" unless expected_no_raise &&
+            o["status"] == expected_no_raise.fetch("status") &&
+            o["scope"] == expected_no_raise.fetch("scope") &&
+            o["requested_scope"] == expected_no_raise.fetch("scope") &&
+            o["backend"] == expected_no_raise.fetch("backend") &&
+            o["assurance"] == expected_no_raise.fetch("assurance") &&
+            o["assumptions"] == expected_no_raise.fetch("assumptions") &&
+            o["reason_codes"] == expected_no_raise.fetch("reason_codes") &&
+            o["evidence"] == expected_evidence && o["counterexample"].nil? &&
+            o["source_digest"] == expected.fetch(:digest) && o["spec_digest"] == expected_no_raise.fetch("spec_digest") &&
+            o["artifact_digest"].nil? && Array(o["axioms"]).empty? && o["basis"].nil?
+          next
+        end
+        if want.fetch("id").include?(":call_precondition@")
+          exact_call = expected.fetch(:call_preconditions).find { |call| call.fetch("id") == want.fetch("id") }
+          errors << "CALL_PRECONDITION_REPLAY_MISMATCH:#{want['id']}" unless exact_call &&
+            %w[status backend assurance basis spec_digest artifact_digest evidence counterexample reason_codes axioms assumptions].all? do |key|
+              JSON.parse(JSON.generate(o[key])) == JSON.parse(JSON.generate(exact_call[key]))
+            end
+          next
+        end
         next if generic_present && (o["scope"] == "generic service instantiation" || o["scope"] == "generic parametric" || o["id"].to_s.include?("[generic:"))
         evidence = o["evidence"]
         if o["status"] == "REFUTED"
-          ordinal = want["id"].split(":ensures:", 2).last.to_i
           proof_model = expected.fetch(:proof_models)[want["target"]]
+          ordinal, proof_model = proof_model_for_obligation(proof_model, want.fetch("id"))
           replay = proof_model && independent_counterexample_valid?(proof_model, expected.fetch(:source), ordinal, o["counterexample"])
           if replay == :valid
             replayed_refutations << want["id"]
@@ -978,9 +1338,8 @@ module RubyVow
             errors << "PROOF_ARTIFACT_MISSING_OR_TAMPERED:#{want['id']}"
             next
           end
-          ordinal = want["id"].split(":ensures:", 2).last.to_i
           begin
-            proof_model = expected.fetch(:proof_models)[want["target"]]
+            ordinal, proof_model = proof_model_for_obligation(expected.fetch(:proof_models)[want["target"]], want.fetch("id"))
             independent_sources = %i[left right].map do |association|
               independent_proof_check_source(evidence["lean_source"], proof_model, ordinal,
                 expected.fetch(:source), witness: evidence["witness"], precondition_association: association)
@@ -1040,6 +1399,94 @@ module RubyVow
         generic_service: generic_check, errors: errors + (generic_check ? Array(generic_check[:errors]) : []) }
     rescue StandardError => e
       { valid: false, expected_targets: [], expected_obligations: [], contracts: [], errors: ["INDEPENDENT_CHECKER_ERROR:#{e.message}"] }
+    end
+
+    def proof_model_for_obligation(model, obligation_id)
+      return [0, nil] unless model.is_a?(Hash)
+      if (match = obligation_id.match(/:ensures_on:(.+):(\d+)\z/))
+        exception = match[1]
+        ordinal = match[2].to_i
+        rows = Array(model["exception_ensures"]).select { |name, _node| name.to_s == exception }
+        selected = rows.fetch(ordinal - 1, nil)
+        return [0, nil] unless selected
+        parameter = Array(model["parameters"]).first
+        placeholder = parameter && parameter["node"]
+        placeholder ||= Prism.parse("0").value.statements.body.first
+        declared_exceptions = Array(model["fails"]).flat_map { |text| text.split(",").map(&:strip) }
+        [ordinal, model.merge("ensures" => rows.map(&:last), "body" => placeholder,
+          "replay_kind" => "exception", "exception_exit" => exception,
+          "exception_body" => model.fetch("body"), "declared_exceptions" => declared_exceptions)]
+      elsif (match = obligation_id.match(/:ensures:(\d+)\z/))
+        [match[1].to_i, model.merge("replay_kind" => "normal")]
+      else
+        [0, nil]
+      end
+    rescue IndexError, KeyError
+      [0, nil]
+    end
+
+    def direct_declared_exception_exit?(body, exception, declared, source)
+      return false unless body.is_a?(Prism::CallNode) && %i[raise fail].include?(body.name) && body.block.nil?
+      args = Array(body.arguments&.arguments)
+      return false unless args.length == 1 && args.first.is_a?(Prism::ConstantReadNode)
+      args.first.location.slice.strip == exception && Array(declared) == [exception]
+    rescue StandardError
+      false
+    end
+
+    def expected_goal_claim(item)
+      return item.fetch("claim") if item["aggregate_fallback"] || item.fetch("id").include?(":ensures_on:") ||
+        item.fetch("id").end_with?(":no_raise") || item.fetch("id").include?(":call_precondition@")
+      "requires -> #{item.fetch('claim')}"
+    end
+
+    def no_raise_source_analysis(statements, parameters, body_supported: true)
+      executable = Array(statements).reject do |statement|
+        statement.type == :call_node && %i[pure requires ensures fails ensures_on no_raise decreases ensures_commit ensures_rollback].include?(statement.name)
+      end
+      parameter_names = Array(parameters).map { |item| item.fetch("name") }
+      allowed = %w[+ - * == != < <= > >= && || ! -@]
+      calls = []
+      visit = lambda do |node|
+        return unless node.respond_to?(:type)
+        parameter_read = node.type == :call_node && node.receiver.nil? && node.arguments.nil? && parameter_names.include?(node.name.to_s)
+        if node.type == :call_node && !parameter_read && !allowed.include?(node.name.to_s)
+          calls << node.name.to_s
+        end
+        node.compact_child_nodes.each { |child| visit.call(child) } if node.respond_to?(:compact_child_nodes)
+      end
+      executable.each { |statement| visit.call(statement) }
+      supported = body_supported && calls.empty?
+      { "scope" => supported ? "primitive IR" : "source", "calls" => calls,
+        "status" => supported ? "CONDITIONAL" : "UNKNOWN",
+        "backend" => body_supported ? "lean" : "none",
+        "assurance" => supported ? "finite_expression_tcb" : "unknown",
+        "assumptions" => supported ? ["source lowers to the total primitive integer/Bool expression kernel"] : [],
+        "reason_codes" => supported ? ["NO_RAISE_TRANSLATION_TCB"] : [body_supported ? "NO_RAISE_CALL_UNPROVEN" : "NO_RAISE_UNSUPPORTED"],
+        "evidence_mode" => body_supported ? "body_and_calls" : "none" }
+    end
+
+    def ordinary_expected_for_report(report, expected)
+      rows = expected.fetch(:obligations).reject { |item| item["scope"] == "generic parametric" }.map(&:dup)
+      rows.group_by { |item| item.fetch("target") }.each do |target, source_rows|
+        fallback_id = "#{target}:verification"
+        fallback = Array(report["obligations"]).find { |item| item.is_a?(Hash) && item["id"] == fallback_id }
+        actual_target_ids = Array(report["obligations"]).select do |item|
+          item.is_a?(Hash) && item["id"].to_s.start_with?("#{target}:") &&
+            item["scope"] != "generic service instantiation" && item["scope"] != "generic parametric" &&
+            !item["id"].to_s.end_with?(":no_raise") && !item["id"].to_s.include?(":call_precondition@")
+        end.map { |item| item["id"] }
+        proof_model = expected.fetch(:proof_models)[target]
+        if fallback && fallback["status"] == "UNKNOWN" && source_rows.any? &&
+           Array(proof_model && proof_model["ensures"]).any? && actual_target_ids == [fallback_id]
+          rows.reject! do |item|
+            item.fetch("target") == target && !item.fetch("id").end_with?(":no_raise") && !item.fetch("id").include?(":call_precondition@")
+          end
+          rows << { "target" => target, "id" => fallback_id, "claim" => "all declared ensures hold",
+            "scope" => "ir", "requested_scope" => "ir", "dependency_ids" => [], "aggregate_fallback" => true }
+        end
+      end
+      rows
     end
 
     def verify_generic_parametric_rows(report, expected, lean_timeout)

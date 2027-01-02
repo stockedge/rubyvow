@@ -27,6 +27,7 @@ require_relative 'analysis/override_checker'
 require_relative 'analysis/enums'
 require_relative 'analysis/finite_collections'
 require_relative 'analysis/source_ownership'
+require_relative 'analysis/call_preconditions'
 require_relative 'analysis/effectful_equivalence'
 require_relative 'analysis/offline_synthesis'
 require_relative 'verification/k_correspondence'
@@ -66,6 +67,7 @@ module RubyVow
       lib/rubyvow/analysis/types.rb lib/rubyvow/analysis/override_checker.rb
       lib/rubyvow/analysis/enums.rb lib/rubyvow/analysis/finite_collections.rb
       lib/rubyvow/analysis/source_ownership.rb
+      lib/rubyvow/analysis/call_preconditions.rb
       lib/rubyvow/analysis/services.rb lib/rubyvow/analysis/linear_resources.rb lib/rubyvow/analysis/source_effects.rb lib/rubyvow/analysis/effect_inputs.rb lib/rubyvow/analysis/yield_counts.rb lib/rubyvow/analysis/ownership.rb
       lib/rubyvow/analysis/effectful_equivalence.rb lib/rubyvow/analysis/offline_synthesis.rb lib/rubyvow/analysis/property_cli.rb lib/rubyvow/analysis/trace_properties.rb
       lib/rubyvow/verification/checker.rb lib/rubyvow/verification/transaction_contract.rb
@@ -265,6 +267,10 @@ module RubyVow
                                            transaction_input: transaction_input, source: checker_source, backend: backend).run
         obligations.concat(result[:obligations])
         errors.concat(result[:errors])
+      end
+      unless invalid_type_graph || state_class_source || loop_source
+        obligations.concat(Analysis::CallPreconditions.new(methods: input.methods, source: source,
+          source_digest: digest).run)
       end
       generic_result = generic_service_checks(input.methods, generic_manifest_source, digest, path,
                                               source: source, checker_source: checker_source,

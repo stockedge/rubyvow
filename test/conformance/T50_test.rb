@@ -311,6 +311,385 @@ class T50IndependentCoverageFaultInjectionTest < Minitest::Test
     assert rejected.fetch(:errors).any? { |error| error.start_with?("PROOF_KERNEL_REPLAY_FAILED:") }
   end
 
+  def test_real_exception_exit_is_in_independent_key_set_and_rejects_deletion_or_duplication
+    source = <<~RBV
+      # rubyvow: 1
+      class T50Exception
+        verified def self.reject(value: Integer) -> Integer
+          fails ArgumentError
+          ensures_on ArgumentError, value == old(value)
+          raise ArgumentError
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-exception") do |directory|
+      path = File.join(directory, "exception.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      exception_id = "T50Exception.reject:ensures_on:ArgumentError:1"
+      assert_includes expected.fetch(:obligations).map { |item| item.fetch("id") }, exception_id
+      valid = RubyVow::EvidenceChecker.verify_isolated(path, report)
+      assert valid.fetch(:valid), valid.fetch(:errors).inspect
+
+      deleted = Marshal.load(Marshal.dump(report))
+      deleted.fetch("obligations").reject! { |item| item.fetch("id") == exception_id }
+      missing = RubyVow::EvidenceChecker.verify(path, deleted)
+      refute missing.fetch(:valid)
+      assert_includes missing.fetch(:errors), "OBLIGATION_COVERAGE_MISMATCH"
+
+      duplicated = Marshal.load(Marshal.dump(report))
+      duplicated.fetch("obligations") << Marshal.load(Marshal.dump(duplicated.fetch("obligations").find { |item| item.fetch("id") == exception_id }))
+      extra = RubyVow::EvidenceChecker.verify(path, duplicated)
+      refute extra.fetch(:valid)
+      assert_includes extra.fetch(:errors), "OBLIGATION_DUPLICATE"
+      assert_includes extra.fetch(:errors), "OBLIGATION_COVERAGE_MISMATCH"
+    end
+  end
+
+  def test_exception_counterexample_requires_the_source_declared_exit
+    source = <<~RBV
+      # rubyvow: 1
+      class T50ExceptionCounterexample
+        verified def self.reject(value: Integer) -> Integer
+          requires value == 0
+          fails ArgumentError
+          ensures_on ArgumentError, value > 0
+          raise ArgumentError
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-exception-counterexample") do |directory|
+      path = File.join(directory, "exception.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      exception = report.fetch("obligations").find { |item| item.fetch("id").include?(":ensures_on:") }
+      refute_nil exception
+      assert_equal "REFUTED", exception.fetch("status")
+      accepted = RubyVow::EvidenceChecker.verify(path, report)
+      assert accepted.fetch(:valid), accepted.fetch(:errors).inspect
+
+      wrong_exit = Marshal.load(Marshal.dump(report))
+      counterexample = wrong_exit.fetch("obligations").find { |item| item.fetch("id").include?(":ensures_on:") }.fetch("counterexample")
+      counterexample["exit"] = "normal"
+      rejected = RubyVow::EvidenceChecker.verify(path, wrong_exit)
+      refute rejected.fetch(:valid)
+      assert rejected.fetch(:errors).any? { |error| error.start_with?("COUNTEREXAMPLE_REPLAY_FAILED:") }
+    end
+  end
+
+  def test_exception_replay_selects_the_exact_exit_and_ordinal_per_obligation
+    source = <<~RBV
+      # rubyvow: 1
+      class T50MixedExit
+        verified def self.check(value: Integer) -> Integer
+          requires value >= 0
+          ensures result == value
+          fails ArgumentError
+          ensures_on ArgumentError, value >= 0
+          ensures_on RuntimeError, value > 0
+          raise ArgumentError
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-mixed-exit") do |directory|
+      path = File.join(directory, "mixed.rbv")
+      File.write(path, source)
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      model = expected.fetch(:proof_models).fetch("T50MixedExit.check")
+      normal_ordinal, normal_model = RubyVow::EvidenceChecker.proof_model_for_obligation(model, "T50MixedExit.check:ensures:1")
+      error_ordinal, error_model = RubyVow::EvidenceChecker.proof_model_for_obligation(model, "T50MixedExit.check:ensures_on:ArgumentError:1")
+      runtime_ordinal, runtime_model = RubyVow::EvidenceChecker.proof_model_for_obligation(model, "T50MixedExit.check:ensures_on:RuntimeError:1")
+      assert_equal [1, "normal", 1], [normal_ordinal, normal_model.fetch("replay_kind"), normal_model.fetch("ensures").length]
+      assert_equal [1, "exception", "ArgumentError"], [error_ordinal, error_model.fetch("replay_kind"), error_model.fetch("exception_exit")]
+      assert_equal [1, "exception", "RuntimeError"], [runtime_ordinal, runtime_model.fetch("replay_kind"), runtime_model.fetch("exception_exit")]
+      assert RubyVow::EvidenceChecker.direct_declared_exception_exit?(error_model.fetch("exception_body"),
+        "ArgumentError", error_model.fetch("declared_exceptions"), source)
+      refute RubyVow::EvidenceChecker.direct_declared_exception_exit?(runtime_model.fetch("exception_body"),
+        "RuntimeError", runtime_model.fetch("declared_exceptions"), source)
+    end
+  end
+
+  def test_real_no_raise_row_replays_source_and_rejects_missing_or_forged_rows
+    source = <<~RBV
+      # rubyvow: 1
+      class T50NoRaise
+        verified def self.increment(value: Integer) -> Integer
+          no_raise
+          ensures result == value + 1
+          value + 1
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-no-raise") do |directory|
+      path = File.join(directory, "no_raise.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      no_raise_id = "T50NoRaise.increment:no_raise"
+      no_raise = report.fetch("obligations").find { |item| item.fetch("id") == no_raise_id }
+      refute_nil no_raise
+      assert_equal "CONDITIONAL", no_raise.fetch("status")
+      accepted = RubyVow::EvidenceChecker.verify_isolated(path, report)
+      assert accepted.fetch(:valid), accepted.fetch(:errors).inspect
+
+      missing = Marshal.load(Marshal.dump(report))
+      missing.fetch("obligations").reject! { |item| item.fetch("id") == no_raise_id }
+      rejected_missing = RubyVow::EvidenceChecker.verify(path, missing)
+      refute rejected_missing.fetch(:valid)
+      assert_includes rejected_missing.fetch(:errors), "OBLIGATION_COVERAGE_MISMATCH"
+
+      forged = Marshal.load(Marshal.dump(report))
+      row = forged.fetch("obligations").find { |item| item.fetch("id") == no_raise_id }
+      row["evidence"]["calls"] = ["safe_to_ignore"]
+      rejected_forgery = RubyVow::EvidenceChecker.verify(path, forged)
+      refute rejected_forgery.fetch(:valid)
+      assert_includes rejected_forgery.fetch(:errors), "NO_RAISE_REPLAY_MISMATCH:#{no_raise_id}"
+
+      claimed_success = Marshal.load(Marshal.dump(report))
+      success_row = claimed_success.fetch("obligations").find { |item| item.fetch("id") == no_raise_id }
+      success_row["status"] = "PROVED"
+      success_row["basis"] = "relative_to_tcb"
+      success_row["assurance"] = "kernel_checked"
+      rejected_success = RubyVow::EvidenceChecker.verify(path, claimed_success)
+      refute rejected_success.fetch(:valid)
+      assert_includes rejected_success.fetch(:errors), "NO_RAISE_REPLAY_MISMATCH:#{no_raise_id}"
+    end
+  end
+
+  def test_no_raise_with_unmodeled_call_stays_unknown
+    source = <<~RBV
+      # rubyvow: 1
+      class T50NoRaiseUnknown
+        verified def self.call(value: Integer) -> Integer
+          no_raise
+          value.abs
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-no-raise-unknown") do |directory|
+      path = File.join(directory, "no_raise_unknown.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      row = report.fetch("obligations").find { |item| item.fetch("id") == "T50NoRaiseUnknown.call:no_raise" }
+      assert_nil row
+      assert_equal "ERROR", report.fetch("status")
+      assert report.fetch("errors").any? { |error| error.fetch("code") == "MISSING_ENSURES" }
+      rejected = RubyVow::EvidenceChecker.verify(path, report)
+      refute rejected.fetch(:valid)
+      assert_includes rejected.fetch(:errors), "TARGET_SET_MISMATCH"
+    end
+  end
+
+  def test_no_raise_with_contract_and_unmodeled_call_stays_unknown
+    source = <<~RBV
+      # rubyvow: 1
+      class T50NoRaiseWithPost
+        verified def self.call(value: Integer) -> Integer
+          no_raise
+          ensures result >= 0
+          value.abs
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-no-raise-post") do |directory|
+      path = File.join(directory, "no_raise_post.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      row = report.fetch("obligations").find { |item| item.fetch("id") == "T50NoRaiseWithPost.call:no_raise" }
+      refute_nil row
+      assert_equal "UNKNOWN", row.fetch("status")
+      assert_equal "source", row.fetch("scope")
+      assert_equal "lean", row.fetch("backend")
+      assert_equal ["abs"], row.dig("evidence", "calls")
+      accepted = RubyVow::EvidenceChecker.verify(path, report)
+      assert accepted.fetch(:valid), accepted.fetch(:errors).inspect
+    end
+  end
+
+  def test_real_unknown_report_still_binds_every_source_call_edge
+    source = <<~RBV
+      # rubyvow: 1
+      class T50CallEdge
+        verified def self.absolute(value: Integer) -> Integer
+          ensures result >= 0
+          value.abs
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-call-edge") do |directory|
+      path = File.join(directory, "call_edge.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      expected = RubyVow::EvidenceChecker.expected_from_source(path)
+      inventory = expected.fetch(:coverage_inventory)
+      call_row = inventory.fetch("rows").find { |row| row.fetch("kind") == "callee" && row.fetch("callee") == "value.abs" }
+      refute_nil call_row
+      report["full_k_proof"] = { "source_coverage_inventory" => inventory.fetch("rows"),
+        "source_coverage_digest" => inventory.fetch("digest") }
+      accepted = RubyVow::EvidenceChecker.verify(path, report)
+      assert accepted.fetch(:valid), accepted.fetch(:errors).inspect
+
+      dropped = Marshal.load(Marshal.dump(report))
+      dropped.fetch("full_k_proof").fetch("source_coverage_inventory").reject! do |row|
+        row.fetch("key") == call_row.fetch("key")
+      end
+      rejected = RubyVow::EvidenceChecker.verify(path, dropped)
+      refute rejected.fetch(:valid)
+      assert_includes rejected.fetch(:errors), "SOURCE_COVERAGE_MISSING_KEYS"
+      assert_includes rejected.fetch(:errors), "SOURCE_COVERAGE_INVENTORY_MISMATCH"
+    end
+  end
+
+  def test_static_call_preconditions_are_replayed_from_both_contracts
+    source = <<~RBV
+      # rubyvow: 1
+      class T50CallPreconditions
+        # 日本語 prefix checks byte offsets in the producer and replay walks.
+        verified def self.positive(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          value
+        end
+
+        verified def self.wrapper(value: Integer) -> Integer
+          requires value > 1
+          ensures result == value
+          self.positive(value)
+        end
+
+        verified def self.multiline(value: Integer) -> Integer
+          requires value > 1
+          ensures result == value
+          self.positive(
+            value
+          )
+        end
+
+        verified def self.abs(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          value
+        end
+
+        verified def self.wrapper_abs(value: Integer) -> Integer
+          requires value > 1
+          ensures result == value
+          self.abs(value)
+        end
+
+        verified def self.ready() -> Integer
+          ensures result == 1
+          1
+        end
+
+        verified def self.wrapper_ready() -> Integer
+          ensures result == 1
+          ready
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-call-preconditions") do |directory|
+      path = File.join(directory, "call_preconditions.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      call_rows = report.fetch("obligations").select { |item| item.fetch("id").include?(":call_precondition@") }
+      assert_equal 4, call_rows.length, call_rows.inspect
+      assert call_rows.all? { |item| item.fetch("status") == "SMT_VALID" }, call_rows.inspect
+      assert call_rows.any? { |item| item.fetch("id").start_with?("T50CallPreconditions.multiline:") }
+      assert call_rows.any? { |item| item.fetch("id").include?("wrapper_abs") && item.fetch("id").end_with?("T50CallPreconditions.abs") }
+      assert call_rows.any? { |item| item.fetch("id").include?("wrapper_ready") && item.fetch("id").end_with?("T50CallPreconditions.ready") }
+      id = call_rows.find { |item| item.fetch("id").include?("wrapper:") }
+      refute_nil id
+      assert_equal "z3", id.fetch("backend")
+      assert_match(/unsat/i, id.dig("evidence", "z3"))
+      assert_match(/sat/i, id.dig("evidence", "entry_domain_z3"))
+      accepted = RubyVow::EvidenceChecker.verify(path, report)
+      assert accepted.fetch(:valid), accepted.fetch(:errors).inspect
+
+      missing = Marshal.load(Marshal.dump(report))
+      missing.fetch("obligations").reject! { |item| item.fetch("id") == id.fetch("id") }
+      rejected = RubyVow::EvidenceChecker.verify(path, missing)
+      refute rejected.fetch(:valid)
+      assert_includes rejected.fetch(:errors), "OBLIGATION_COVERAGE_MISMATCH"
+
+      forged = Marshal.load(Marshal.dump(report))
+      forged_row = forged.fetch("obligations").find { |item| item.fetch("id") == id.fetch("id") }
+      forged_row.fetch("evidence")["entry_domain_z3"] = "unsat\\n"
+      rejected_forgery = RubyVow::EvidenceChecker.verify(path, forged)
+      refute rejected_forgery.fetch(:valid)
+      assert rejected_forgery.fetch(:errors).any? { |error| error.include?(id.fetch("id")) }
+    end
+  end
+
+  def test_call_precondition_rows_stay_unknown_after_reassignment_or_inside_block
+    source = <<~RBV
+      # rubyvow: 1
+      class T50CallGuards
+        verified def self.positive(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          value
+        end
+
+        verified def self.reassigned(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          value, scratch = -1, 0
+          self.positive(value)
+        end
+
+        verified def self.blocked(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          1.times { self.positive(value) }
+          value
+        end
+
+        verified def self.inconsistent(value: Integer) -> Integer
+          requires value > 0 && value < 0
+          ensures result == value
+          self.positive(value)
+        end
+
+        verified def self.repeated(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          while value > 0
+            self.positive(value)
+            value = -1
+          end
+          value
+        end
+
+        verified def self.changed_between_calls(value: Integer) -> Integer
+          requires value > 0
+          ensures result == value
+          self.positive(value)
+          value = -1
+          self.positive(value)
+        end
+      end
+    RBV
+    Dir.mktmpdir("rubyvow-t50-call-guards") do |directory|
+      path = File.join(directory, "call_guards.rbv")
+      File.write(path, source)
+      report = JSON.parse(JSON.generate(RubyVow::Core.check(path)))
+      rows = report.fetch("obligations").select { |item| item.fetch("id").include?(":call_precondition@") }
+      guarded = rows.select do |item|
+        %w[T50CallGuards.reassigned T50CallGuards.blocked T50CallGuards.inconsistent T50CallGuards.repeated].any? do |target|
+          item.fetch("id").start_with?("#{target}:") && item.fetch("id").end_with?("T50CallGuards.positive")
+        end
+      end
+      assert_equal 4, guarded.length, guarded.inspect
+      assert guarded.all? { |item| item.fetch("status") == "UNKNOWN" }, guarded.inspect
+      changed = rows.select { |item| item.fetch("id").start_with?("T50CallGuards.changed_between_calls:") }
+      assert_equal 2, changed.length, changed.inspect
+      assert_equal %w[SMT_VALID UNKNOWN], changed.sort_by { |item| item.fetch("id") }.map { |item| item.fetch("status") }
+      replay = RubyVow::EvidenceChecker.verify(path, report)
+      assert replay.fetch(:valid), replay.fetch(:errors).inspect
+    end
+  end
+
   private
 
   def proof_report
