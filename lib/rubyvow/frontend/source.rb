@@ -515,11 +515,20 @@ module RubyVow
         end
         defs = []
         walk_defs(parsed.value, nil, defs)
+        inline = self.class.new(implementation_path, impl).parse
+        errors.concat(Array(inline.errors))
+        inline_targets = Array(inline.methods).map { |method| method[:target] }.uniq
         methods = []
         lines = source.lines
         lines.each_with_index do |line, ix|
+          next unless line.match?(/^\s*spec\b/)
           spec = line.match(/^\s*spec\s+([A-Z]\w*(?:::[A-Z]\w*)*[.#][a-zA-Z_]\w*[!?=]?)\s*$/)
-          next unless spec
+          unless spec
+            errors << { code: 'INVALID_SIDECAR_TARGET',
+                        message: 'Sidecar target must be a fully qualified constant with # or . method kind',
+                        line: ix + 1, column: 0 }
+            next
+          end
           target = spec[1]
           j = ix + 1
           while j < lines.length && lines[j].strip.empty?; j += 1; end
@@ -529,6 +538,10 @@ module RubyVow
             next
           end
           mode, params_text, return_type = sig.captures
+          if inline_targets.include?(target)
+            errors << { code: 'DUPLICATE_CONTRACT_SOURCE',
+                        message: "#{target} has both implementation comments and a .rbvs contract", line: ix + 1, column: 0 }
+          end
           clauses = []
           j += 1
           while j < lines.length && lines[j].strip != 'end'
@@ -548,13 +561,54 @@ module RubyVow
           known_types = contract_type_declarations
           params = parse_contract_parameters(params_text)
           parsed_return = parse_type_annotation(return_type.strip)
-          definition = defs.find { |d| d[:target] == target }
-          unless definition
-            errors << { code: 'TARGET_NOT_FOUND', message: "No implementation for #{target}", line: ix + 1, column: 0 }
+          target_parts = target.match(/\A(.+)([.#])([^.#]+)\z/)
+          target_class, separator, target_name = target_parts.captures
+          wants_singleton = separator == '.'
+          dynamic_matches = defs.select do |definition|
+            definition[:dynamic_definition] && definition[:class_name] == target_class &&
+              definition[:name] == target_name
+          end
+          unless dynamic_matches.empty?
+            code = dynamic_matches.any? { |definition| definition[:dynamic_receiver] } ?
+              'DYNAMIC_METHOD_RECEIVER' : 'DYNAMIC_METHOD_DEFINITION'
+            errors << { code: code,
+                        message: 'Implementation target is created in a dynamic or conditionally executed scope',
+                        line: ix + 1, column: 0 }
             next
           end
+          matches = defs.select do |definition|
+            !definition[:dynamic_definition] && definition[:class_name] == target_class && definition[:name] == target_name &&
+              definition[:singleton] == wants_singleton
+          end
+          if matches.empty?
+            same_name = defs.any? do |definition|
+              definition[:class_name] == target_class && definition[:name] == target_name
+            end
+            code = if same_name
+                     'TARGET_METHOD_KIND_MISMATCH'
+                   else
+                     'TARGET_NOT_FOUND'
+                   end
+            detail = if same_name
+                       'Implementation method kind differs from the .rbvs target'
+                     else
+                       "No implementation for #{target}"
+                     end
+            errors << { code: code, message: detail, line: ix + 1, column: 0 }
+            next
+          elsif matches.length > 1
+            errors << { code: 'DUPLICATE_IMPLEMENTATION_TARGET',
+                        message: "Multiple implementation definitions match #{target}", line: ix + 1, column: 0 }
+            next
+          end
+          definition = matches.first
           unless params.all? && parsed_return && parsed_return[:ownership].nil?
             errors << { code: 'INVALID_TYPE_ANNOTATION', message: 'Expected a supported named, nullable, or generic type annotation', line: j + 1, column: 0 }
+            next
+          end
+          unless definition[:params].is_a?(Array) && definition[:params] == params.map { |parameter| parameter[:name] }
+            errors << { code: 'SIDECAR_PARAMETER_MISMATCH',
+                        message: "Parameter names or order differ from implementation #{target}", line: j + 1, column: 0 }
             next
           end
           unknown = (params.map { |p| p[:type] } + [parsed_return[:type]]).find do |type|
@@ -717,21 +771,96 @@ module RubyVow
         nodes.map { |node| node.name.to_s }
       end
 
-      def walk_defs(node, klass, out)
+      def walk_defs(node, klass, out, singleton_scope: nil, dynamic_scope: false)
         return unless node.respond_to?(:child_nodes)
-        current = klass
-        if node.is_a?(Prism::ClassNode)
-          current = node.constant_path&.location&.slice
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          constant = constant_node_name(node.constant_path)
+          current = qualify_sidecar_constant(constant, klass)
+          node.child_nodes.compact.each do |child|
+            walk_defs(child, current, out, dynamic_scope: dynamic_scope)
+          end
+          return
+        end
+        if node.is_a?(Prism::SingletonClassNode)
+          target = sidecar_singleton_target(node.expression, klass)
+          node.child_nodes.compact.each do |child|
+            next if child.equal?(node.expression)
+            walk_defs(child, klass, out, singleton_scope: target, dynamic_scope: dynamic_scope)
+          end
+          return
         end
         if node.is_a?(Prism::DefNode)
-          body = node.body
-          body_text = body&.location&.slice
-          singleton = node.receiver.is_a?(Prism::SelfNode)
-          out << { name: node.name.to_s, class_name: current, singleton: singleton,
-                   target: [current, singleton ? '.' : '#', node.name].compact.join,
-                   line: node.location.start_line, body: body_text }
+          receiver = node.receiver
+          if receiver.is_a?(Prism::SelfNode)
+            definition_class = klass
+            singleton = true
+          elsif (explicit_class = constant_node_name(receiver))
+            definition_class = qualify_sidecar_constant(explicit_class, klass)
+            singleton = true
+          elsif receiver || singleton_scope == :dynamic
+            out << { name: node.name.to_s, class_name: klass, singleton: nil,
+                     dynamic_receiver: true, dynamic_definition: true,
+                     params: ruby_parameter_names(node),
+                     line: node.location.start_line, body: node.body&.location&.slice }
+            return
+          elsif singleton_scope
+            definition_class = singleton_scope
+            singleton = true
+          else
+            definition_class = klass
+            singleton = false
+          end
+          parameters = ruby_parameter_names(node)
+          out << { name: node.name.to_s, class_name: definition_class, singleton: singleton,
+                   target: [definition_class, singleton ? '.' : '#', node.name].compact.join,
+                   params: parameters, dynamic_definition: dynamic_scope,
+                   dynamic_receiver: dynamic_scope &&
+                     ((receiver && !receiver.is_a?(Prism::SelfNode) && !constant_node_name(receiver)) || singleton_scope == :dynamic),
+                   line: node.location.start_line, body: node.body&.location&.slice }
+          node.child_nodes.compact.each do |child|
+            walk_defs(child, klass, out, singleton_scope: singleton_scope, dynamic_scope: true)
+          end
+          return
         end
-        node.child_nodes.compact.each { |child| walk_defs(child, current, out) }
+        # Only statically nested declaration containers are traversed. A `def`
+        # nested in a method, block, or conditional would be created at runtime
+        # and cannot serve as a stable sidecar target without loading the file.
+        declaration_container = node.is_a?(Prism::ProgramNode) || node.is_a?(Prism::StatementsNode) ||
+          node.is_a?(Prism::BeginNode)
+        node.child_nodes.compact.each do |child|
+          walk_defs(child, klass, out, singleton_scope: singleton_scope,
+            dynamic_scope: dynamic_scope || !declaration_container)
+        end
+      end
+
+      def constant_node_name(node)
+        case node
+        when Prism::ConstantReadNode
+          node.name.to_s
+        when Prism::ConstantPathNode
+          return "::#{node.name}" if node.parent.nil?
+          parent = constant_node_name(node.parent)
+          name = node.name.to_s
+          return nil unless parent && !name.empty?
+          "#{parent}::#{name}"
+        else
+          nil
+        end
+      end
+
+      def qualify_sidecar_constant(name, lexical_scope)
+        return lexical_scope unless name
+        absolute = name.start_with?('::')
+        normalized = name.sub(/\A::/, '')
+        return normalized if absolute || normalized.include?('::')
+        lexical_scope ? "#{lexical_scope}::#{normalized}" : normalized
+      end
+
+      def sidecar_singleton_target(expression, lexical_scope)
+        return lexical_scope || :dynamic if expression.is_a?(Prism::SelfNode)
+        name = constant_node_name(expression)
+        return qualify_sidecar_constant(name, lexical_scope) if name
+        :dynamic
       end
 
       def split_type_list(text)

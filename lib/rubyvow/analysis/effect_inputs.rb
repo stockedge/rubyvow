@@ -45,10 +45,10 @@ module RubyVow
               raise ArgumentError, "sidecar implementation changed during analysis"
             end
             errors = Array(parsed_sidecar.errors)
-            raise ArgumentError, errors.map { |error| [error[:code], error[:message]].compact.join(": ") }.join("; ") unless errors.empty?
             side_methods = Array(parsed_sidecar.methods)
             duplicate_targets = Array(parsed.methods).map { |method| method[:target] } & side_methods.map { |method| method[:target] }
             raise ArgumentError, "source and sidecar both declare effects for #{duplicate_targets.first}" unless duplicate_targets.empty?
+            raise ArgumentError, errors.map { |error| [error[:code], error[:message]].compact.join(": ") }.join("; ") unless errors.empty?
             parsed = Struct.new(:methods, :errors).new(Array(parsed.methods) + side_methods,
               Array(parsed.errors) + Array(parsed_sidecar.errors))
           end
