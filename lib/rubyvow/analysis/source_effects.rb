@@ -53,9 +53,9 @@ module RubyVow
         unresolved_calls = []
         chains = {}
         visited = Set.new
-        walk = lambda do |method, chain, inherited_catches = Set.new|
+        walk = lambda do |method, chain, inherited_catches = Set.new, suppress_failures = false|
           inherited_catches = inherited_catches.to_set
-          context_key = [method[:target], inherited_catches.to_a.sort]
+          context_key = [method[:target], inherited_catches.to_a.sort, suppress_failures]
           return if visited.include?(context_key)
           visited << context_key
           if unchecked_targets.include?(method[:target]) || (rubyvow_unchecked && method.equal?(root))
@@ -74,11 +74,20 @@ module RubyVow
               unresolved_calls << { "call" => label, "chain" => chain + [label], "reason" => "dynamic dispatch" }
               next
             end
-            catches = inherited_catches | Array(call[:caught_exceptions]).to_set
+            catches = if call[:callback_timing_unknown]
+                        Array(call[:caught_exceptions]).to_set
+                      else
+                        inherited_catches | Array(call[:caught_exceptions]).to_set
+                      end
+            call_suppresses_failures = if call[:callback_timing_unknown]
+                                         call[:suppress_failures]
+                                       else
+                                         suppress_failures || call[:suppress_failures]
+                                       end
             internal = resolve_internal(call, method, methods)
             if internal
               resolved_calls << { "call" => label, "target" => internal[:target], "visibility" => internal[:visibility], "chain" => chain + [internal[:target]] }
-              walk.call(internal, chain + [internal[:target]], catches)
+              walk.call(internal, chain + [internal[:target]], catches, call_suppresses_failures)
             else
               builtin_effect = builtin_nondeterministic_effect(call)
               if builtin_effect
@@ -129,9 +138,13 @@ module RubyVow
                 next
               end
               effective_contract = contract.dup
-              effective_contract["fails"] = contract.fetch("fails").reject do |failure|
-                catches.any? { |caught| definitely_catches?(caught, failure, builtins_available: !builtin_exception_shadowed) }
-              end
+              effective_contract["fails"] = if call_suppresses_failures
+                                               []
+                                             else
+                                               contract.fetch("fails").reject do |failure|
+                                                 catches.any? { |caught| definitely_catches?(caught, failure, builtins_available: !builtin_exception_shadowed) }
+                                               end
+                                             end
               merge_effects!(actual, effective_contract)
               effective_contract.each do |key, values|
                 if key == "nondeterministic" && values == true
@@ -147,7 +160,8 @@ module RubyVow
             end
           end
         end
-        walk.call(root, [root[:target]], Set.new)
+        walk.call(root, [root[:target]], Set.new, false)
+        actual["unknown"] = true unless unresolved_calls.empty?
 
         extra = EFFECT_KEYS.flat_map { |key| (actual.fetch(key) - declared.fetch(key)).map { |item| "#{key}:#{item}" } }
         extra << "nondeterministic:true" if actual["nondeterministic"] && !declared["nondeterministic"]
@@ -233,7 +247,8 @@ module RubyVow
       end
       private_class_method :collect_methods
 
-      def collect_calls(node, source, calls = [], caught_exceptions = [])
+      def collect_calls(node, source, calls = [], caught_exceptions = [], suppress_failures = false,
+                        callback_timing_unknown = false)
         return calls unless node
         if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
           return calls
@@ -244,7 +259,12 @@ module RubyVow
           label = receiver_text ? "#{receiver_text}.#{node.name}" : node.name.to_s
           calls << { name: node.name, receiver: receiver, label: label, node: node,
                      caught_exceptions: caught_exceptions,
+                     suppress_failures: suppress_failures,
+                     callback_timing_unknown: callback_timing_unknown,
                      unchecked_block: node.name == :unchecked && receiver.nil? && !node.block.nil? }
+          if node.block && callback_contains_calls?(node.block)
+            calls << unsupported_call("callback block for #{label}", "callback execution timing is unresolved for an opaque callee")
+          end
         end
         if node.is_a?(Prism::BeginNode)
           rescue_nodes = []
@@ -257,18 +277,32 @@ module RubyVow
           # and ensure calls execute outside that protection and retain only
           # catches inherited from an enclosing begin/rescue.
           handled = rescue_nodes.flat_map { |rescue_node| rescue_exception_names(rescue_node) }
-          collect_calls(node.statements, source, calls, caught_exceptions + handled) if node.statements
-          rescue_nodes.each do |rescue_node|
-            collect_calls(rescue_node.statements, source, calls, caught_exceptions) if rescue_node.statements
-            rescue_node.exceptions.each { |exception| collect_calls(exception, source, calls, caught_exceptions) }
+          ensure_mode = ensure_exit_mode(node.ensure_clause&.statements)
+          ensure_override = ensure_mode == :return
+          if ensure_mode == :unsupported
+            calls << unsupported_call("ensure control flow", "non-terminal or conditional ensure return is outside the effect model")
           end
-          collect_calls(node.else_clause&.statements, source, calls, caught_exceptions) if node.else_clause
-          collect_calls(node.ensure_clause&.statements, source, calls, caught_exceptions) if node.ensure_clause
+          body_suppresses = suppress_failures || ensure_override
+          collect_calls(node.statements, source, calls, caught_exceptions + handled, body_suppresses,
+            callback_timing_unknown) if node.statements
+          rescue_nodes.each do |rescue_node|
+            collect_calls(rescue_node.statements, source, calls, caught_exceptions, body_suppresses,
+              callback_timing_unknown) if rescue_node.statements
+            rescue_node.exceptions.each do |exception|
+              collect_calls(exception, source, calls, caught_exceptions, suppress_failures, callback_timing_unknown)
+            end
+          end
+          collect_calls(node.else_clause&.statements, source, calls, caught_exceptions, body_suppresses,
+            callback_timing_unknown) if node.else_clause
+          collect_calls(node.ensure_clause&.statements, source, calls, caught_exceptions, suppress_failures,
+            callback_timing_unknown) if node.ensure_clause
           return calls
         end
         if node.is_a?(Prism::RescueModifierNode)
-          collect_calls(node.expression, source, calls, caught_exceptions + ["StandardError"])
-          collect_calls(node.rescue_expression, source, calls, caught_exceptions)
+          collect_calls(node.expression, source, calls, caught_exceptions + ["StandardError"], suppress_failures,
+            callback_timing_unknown)
+          collect_calls(node.rescue_expression, source, calls, caught_exceptions, suppress_failures,
+            callback_timing_unknown)
           return calls
         end
         case node
@@ -300,10 +334,42 @@ module RubyVow
              Prism::GlobalVariableOrWriteNode
           calls << unsupported_call(node.slice.to_s, "state access is unresolved")
         end
-        node.child_nodes.compact.each { |child| collect_calls(child, source, calls, caught_exceptions) }
+        node.child_nodes.compact.each do |child|
+          if node.is_a?(Prism::CallNode) && node.block.equal?(child)
+            # A callback may run after the caller's lexical rescue/ensure has
+            # exited. Keep its failures and effects, but do not apply those
+            # lexical exit handlers to the callback body.
+            collect_calls(child, source, calls, [], false, true)
+          else
+            collect_calls(child, source, calls, caught_exceptions, suppress_failures, callback_timing_unknown)
+          end
+        end
         calls
       end
       private_class_method :collect_calls
+
+      def callback_contains_calls?(node)
+        return false unless node
+        return true if node.is_a?(Prism::CallNode) || node.is_a?(Prism::YieldNode)
+        node.child_nodes.compact.any? { |child| callback_contains_calls?(child) }
+      end
+      private_class_method :callback_contains_calls?
+
+      def ensure_exit_mode(node)
+        return nil unless node
+        statements = node.is_a?(Prism::StatementsNode) ? node.body : []
+        return nil unless statements.any? { |statement| contains_return?(statement) }
+        return :return if statements.last.is_a?(Prism::ReturnNode)
+        :unsupported
+      end
+      private_class_method :ensure_exit_mode
+
+      def contains_return?(node)
+        return true if node.is_a?(Prism::ReturnNode)
+        return false if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+        node.child_nodes.compact.any? { |child| contains_return?(child) }
+      end
+      private_class_method :contains_return?
 
       def rescue_exception_names(rescue_node)
         names = rescue_node.exceptions.map { |exception| exception.slice.to_s }

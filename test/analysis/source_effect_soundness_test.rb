@@ -45,6 +45,163 @@ class SourceEffectSoundnessTest < Minitest::Test
     end
   end
 
+  def test_effects_inside_callbacks_are_closed_over_the_caller
+    source = <<~RUBY
+      class Worker
+        def run
+          Hooks.each { |item| Ledger.write(item) }
+        end
+      end
+    RUBY
+    empty = { needs: [], reads: [], writes: [], fails: [] }
+    result = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run", declared_effects: {},
+      external_effects: {
+        "Hooks.each" => empty,
+        "Ledger.write" => { needs: [], reads: [], writes: ["ledger"], fails: [] }
+      })
+    assert_equal "REFUTED", result.fetch("status"), result.inspect
+    assert_equal ["ledger"], result.dig("observed_effects", "writes")
+    assert_equal ["Worker#run", "Ledger.write"], result.dig("effect_chains", "writes:ledger")
+
+    covered = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { writes: ["ledger"] },
+      external_effects: {
+        "Hooks.each" => empty,
+        "Ledger.write" => { needs: [], reads: [], writes: ["ledger"], fails: [] }
+      })
+    assert_equal "UNKNOWN", covered.fetch("status"), covered.inspect
+    assert_equal ["ledger"], covered.dig("observed_effects", "writes")
+    assert_includes covered.fetch("unresolved_calls").map { |call| call.fetch("reason") },
+      "callback execution timing is unresolved for an opaque callee"
+
+    # Mutant: omitting the block's callback effect must not be accepted.
+    callback_missing = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: {}, external_effects: { "Hooks.each" => empty })
+    assert_equal "UNKNOWN", callback_missing.fetch("status"), callback_missing.inspect
+    assert_equal true, callback_missing.dig("observed_effects", "unknown")
+    reasons = callback_missing.fetch("unresolved_calls").map { |call| call.fetch("reason") }
+    assert_includes reasons, "unregistered external or unresolved dispatch"
+    assert_includes reasons, "callback execution timing is unresolved for an opaque callee"
+
+    rescued_callback = <<~RUBY
+      class Worker
+        def run
+          begin
+            Hooks.register { Ledger.write }
+          rescue ArgumentError
+            nil
+          end
+        end
+      end
+    RUBY
+    callback_failure = RubyVow::Analysis::SourceEffects.analyze(rescued_callback, target: "Worker#run",
+      declared_effects: { fails: ["ArgumentError"] }, external_effects: {
+        "Hooks.register" => empty,
+        "Ledger.write" => { needs: [], reads: [], writes: [], fails: ["ArgumentError"] }
+      })
+    assert_equal "UNKNOWN", callback_failure.fetch("status"), callback_failure.inspect
+    assert_equal true, callback_failure.dig("observed_effects", "unknown")
+    assert_equal ["ArgumentError"], callback_failure.dig("observed_effects", "fails")
+    assert_includes callback_failure.fetch("unresolved_calls").map { |call| call.fetch("reason") },
+      "callback execution timing is unresolved for an opaque callee"
+
+    locally_rescued = rescued_callback.sub("Hooks.register { Ledger.write }", <<~RUBY.strip)
+      Hooks.register do
+        begin
+          Ledger.write
+        rescue ArgumentError
+          Recovery.notify
+        end
+      end
+    RUBY
+    local_rescue_report = RubyVow::Analysis::SourceEffects.analyze(locally_rescued, target: "Worker#run",
+      declared_effects: { reads: ["recovery"] }, external_effects: {
+        "Hooks.register" => empty,
+        "Ledger.write" => { needs: [], reads: [], writes: [], fails: ["ArgumentError"] },
+        "Recovery.notify" => { needs: [], reads: ["recovery"], writes: [], fails: [] }
+      })
+    assert_equal "UNKNOWN", local_rescue_report.fetch("status"), local_rescue_report.inspect
+    assert_empty local_rescue_report.dig("observed_effects", "fails")
+    assert_equal ["recovery"], local_rescue_report.dig("observed_effects", "reads")
+  end
+
+  def test_rescue_scope_and_ensure_effects_are_composed_without_swallowing_handler_failures
+    source = <<~RUBY
+      class Worker
+        def run
+          begin
+            Ledger.read
+          rescue ArgumentError
+            Recovery.notify
+          ensure
+            Audit.record
+          end
+        end
+      end
+    RUBY
+    result = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { reads: ["recovery", "audit"], writes: ["ledger"], fails: ["RuntimeError"] },
+      external_effects: {
+        "Ledger.read" => { needs: [], reads: [], writes: ["ledger"], fails: ["ArgumentError"] },
+        "Recovery.notify" => { needs: [], reads: ["recovery"], writes: [], fails: ["RuntimeError"] },
+        "Audit.record" => { needs: [], reads: ["audit"], writes: [], fails: [] }
+      })
+    assert_equal "TESTED", result.fetch("status"), result.inspect
+    assert_equal ["audit", "recovery"], result.dig("observed_effects", "reads").sort
+    assert_equal ["ledger"], result.dig("observed_effects", "writes")
+    assert_equal ["RuntimeError"], result.dig("observed_effects", "fails")
+    assert_equal ["Worker#run", "Recovery.notify"], result.dig("effect_chains", "fails:RuntimeError")
+
+    # Mutant: a rescue around the protected body does not catch a handler's failure.
+    missing_handler_failure = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { reads: ["recovery", "audit"], writes: ["ledger"] },
+      external_effects: {
+        "Ledger.read" => { needs: [], reads: [], writes: ["ledger"], fails: ["ArgumentError"] },
+        "Recovery.notify" => { needs: [], reads: ["recovery"], writes: [], fails: ["RuntimeError"] },
+        "Audit.record" => { needs: [], reads: ["audit"], writes: [], fails: [] }
+      })
+    assert_equal "REFUTED", missing_handler_failure.fetch("status"), missing_handler_failure.inspect
+    assert_includes missing_handler_failure.fetch("excess_effects"), "fails:RuntimeError"
+  end
+
+  def test_terminal_return_from_ensure_suppresses_pending_failure_effect
+    source = <<~RUBY
+      class Worker
+        def run
+          begin
+            Ledger.write
+          ensure
+            return :overridden
+          end
+        end
+      end
+    RUBY
+    result = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run",
+      declared_effects: { writes: ["ledger"], fails: ["RuntimeError"] },
+      external_effects: { "Ledger.write" => { needs: [], reads: [], writes: ["ledger"], fails: ["RuntimeError"] } })
+    assert_equal "TESTED", result.fetch("status"), result.inspect
+    assert_equal ["ledger"], result.dig("observed_effects", "writes")
+    assert_empty result.dig("observed_effects", "fails")
+
+    cleanup_failure = source.sub("return :overridden", "Audit.finish\n            return :overridden")
+    cleanup = RubyVow::Analysis::SourceEffects.analyze(cleanup_failure, target: "Worker#run",
+      declared_effects: { writes: ["ledger"], fails: ["ArgumentError"] },
+      external_effects: {
+        "Ledger.write" => { needs: [], reads: [], writes: ["ledger"], fails: ["RuntimeError"] },
+        "Audit.finish" => { needs: [], reads: [], writes: [], fails: ["ArgumentError"] }
+      })
+    assert_equal "TESTED", cleanup.fetch("status"), cleanup.inspect
+    assert_equal ["ArgumentError"], cleanup.dig("observed_effects", "fails")
+
+    conditional = source.sub("return :overridden", "return :overridden if flag")
+    unknown = RubyVow::Analysis::SourceEffects.analyze(conditional, target: "Worker#run",
+      declared_effects: { writes: ["ledger"], fails: ["RuntimeError"] },
+      external_effects: { "Ledger.write" => { needs: [], reads: [], writes: ["ledger"], fails: ["RuntimeError"] } })
+    assert_equal "UNKNOWN", unknown.fetch("status"), unknown.inspect
+    assert_equal "non-terminal or conditional ensure return is outside the effect model",
+      unknown.dig("unresolved_calls", 0, "reason")
+  end
+
   def test_default_argument_effects_are_included
     source = <<~RUBY
       class Worker
@@ -55,6 +212,7 @@ class SourceEffectSoundnessTest < Minitest::Test
     RUBY
     result = analyze(source, "Worker#run")
     assert_equal "UNKNOWN", result.fetch("status")
+    assert_equal true, result.dig("observed_effects", "unknown")
     assert_equal "External.prepare", result.dig("unresolved_calls", 0, "call")
     assert_equal ["Worker#run", "External.prepare"], result.dig("unresolved_calls", 0, "chain")
   end
