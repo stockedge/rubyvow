@@ -221,6 +221,59 @@ class T41ServiceLayersTest < Minitest::Test
     assert_equal "REFUTED", Analysis.analyze(manifest).fetch("status"), "weaker implementation guarantee is rejected"
   end
 
+  def test_service_contract_maps_to_distinct_provider_and_wrapper_names
+    operation = { requires: "key != nil", ensures: "result == true", effects: {} }
+    manifest = {
+      services: [{ name: "App::Store", operations: { "put" => operation } }],
+      providers: [
+        { name: "App::SqlStore", service: "App::Store", needs: [], root: "rails_boot", effects: {},
+          operations: { "put" => operation.dup } },
+        { name: "App::LoggedStore", service: "App::Store", wrapper: true, wrapper_for: "App::SqlStore",
+          needs: ["App::SqlStore"], root: "rails_boot", effects: {}, operations: { "put" => operation.dup } }
+      ],
+      scopes: [{ bindings: [{ service: "App::Store" }], allowed_roots: ["rails_boot"], declared_effects: {} }]
+    }
+
+    result = Analysis.analyze(manifest)
+    assert_equal "TESTED", result.fetch("status"), result.fetch("errors").inspect
+    assert_equal %w[App::SqlStore App::LoggedStore], result.fetch("provider_order")
+
+    ambiguous = Marshal.load(Marshal.dump(manifest))
+    ambiguous[:providers] << { name: "App::AuditedStore", service: "App::Store", wrapper: true,
+      wrapper_for: "App::SqlStore", needs: ["App::SqlStore"], root: "rails_boot", effects: {},
+      operations: { "put" => operation.dup } }
+    rejected = Analysis.analyze(ambiguous)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "SERVICE_PROVIDER_MAPPING"
+
+    dangling = Marshal.load(Marshal.dump(manifest))
+    dangling[:providers][1][:wrapper_for] = "App::MissingStore"
+    rejected = Analysis.analyze(dangling)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "RESOURCE_WRAPPER"
+
+    cyclic = Marshal.load(Marshal.dump(manifest))
+    cyclic[:providers] << { name: "App::CycleStore", service: "App::Store", wrapper: true,
+      wrapper_for: "App::LoggedStore", needs: ["App::LoggedStore"], root: "rails_boot", effects: {},
+      operations: { "put" => operation.dup } }
+    cyclic[:providers][1][:wrapper_for] = "App::CycleStore"
+    cyclic[:providers][1][:needs] = ["App::CycleStore"]
+    rejected = Analysis.analyze(cyclic)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "PROVIDER_CYCLE"
+
+    manifest[:providers][1][:service] = "App::OtherStore"
+    rejected = Analysis.analyze(manifest)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "SERVICE_PROVIDER_MAPPING"
+
+    manifest[:providers][1][:service] = "App::Store"
+    manifest[:providers][1][:operations]["put"][:requires] = "key != nil && actor.tenant == key.tenant"
+    rejected = Analysis.analyze(manifest)
+    assert_equal "REFUTED", rejected.fetch("status")
+    assert_includes rejected.fetch("errors").map { |error| error.fetch("code") }, "CONTRACT_REFINEMENT"
+  end
+
   def test_transitive_authority_is_checked_and_every_acquired_provider_declares_lifecycle_effects
     manifest = {
       services: [{ name: "App::Store", operations: {

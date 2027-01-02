@@ -23,6 +23,12 @@ module RubyVow
         errors = []
         services = index_named(normalized.fetch("services", []), "service", errors)
         providers = index_named(normalized.fetch("providers", []), "provider", errors)
+        providers.each_value do |provider|
+          next unless provider.key?("service")
+          unless valid_name?(provider["service"]) && services.key?(provider["service"])
+            errors << issue("SERVICE_PROVIDER_MAPPING", "provider #{provider.fetch('name')} must map to a declared fully qualified service", "REFUTED")
+          end
+        end
 
         if services.empty? && providers.empty? && Array(normalized["resource_paths"]).empty? && Array(normalized["task_scopes"]).empty?
           errors << issue("NO_ANALYSIS_TARGET", "service/resource manifest has no targets", "UNKNOWN")
@@ -100,27 +106,66 @@ module RubyVow
           errors << issue("SERVICE_OPERATIONS", "#{name} needs an operation map", "UNKNOWN")
           return
         end
-        provider = providers[name]
-        unless provider
+        mapped = providers.values.select { |candidate| provider_service_name(candidate) == name }
+        if mapped.empty?
           obligations << obligation("service:#{name}:provider", "service #{name} has a provider", "UNKNOWN")
           return
         end
-        contract_ops = operations.keys.sort
-        provider_ops = provider.fetch("operations", {}).keys.sort
-        if contract_ops != provider_ops
-          errors << issue("SERVICE_OPERATION_SET", "provider #{name} does not match the service operation set", "REFUTED")
+        chain = provider_chain_for_service(providers, name)
+        unless chain
+          errors << issue("SERVICE_PROVIDER_MAPPING", "#{name} must resolve to one complete, unambiguous provider chain", "REFUTED")
           return
         end
-        contract_ops.each do |operation|
-          contract = operations.fetch(operation)
-          implementation = provider.fetch("operations").fetch(operation)
-          compare_operation(name, operation, contract, implementation, obligations, errors)
+        contract_ops = operations.keys.sort
+        chain.each do |provider|
+          provider_ops = provider.fetch("operations", {}).keys.sort
+          if contract_ops != provider_ops
+            errors << issue("SERVICE_OPERATION_SET", "provider #{provider.fetch('name')} does not match the service operation set for #{name}", "REFUTED")
+            next
+          end
+          contract_ops.each do |operation|
+            contract = operations.fetch(operation)
+            implementation = provider.fetch("operations").fetch(operation)
+            compare_operation(name, operation, contract, implementation, obligations, errors,
+                              provider_name: provider.fetch("name"))
+          end
         end
       end
       private_class_method :check_service
 
-      def compare_operation(service, operation, contract, implementation, obligations, errors)
-        id = "service:#{service}:#{operation}"
+      def provider_service_name(provider)
+        provider.fetch("service", provider.fetch("name"))
+      end
+      private_class_method :provider_service_name
+
+      def provider_for_service(providers, service_name)
+        provider_chain_for_service(providers, service_name)&.first
+      end
+      private_class_method :provider_for_service
+
+      def provider_chain_for_service(providers, service_name)
+        candidates = providers.values.select { |provider| provider_service_name(provider) == service_name }
+        roots = candidates.reject do |candidate|
+          candidates.any? { |wrapper| wrapper["wrapper_for"] == candidate.fetch("name") }
+        end
+        return nil unless roots.one?
+        chain = []
+        current = roots.first
+        while current
+          return nil if chain.any? { |item| item.fetch("name") == current.fetch("name") }
+          chain << current
+          wrapped_name = current["wrapper_for"]
+          break unless wrapped_name
+          current = providers[wrapped_name]
+          return nil unless current && candidates.include?(current)
+        end
+        chain.length == candidates.length ? chain : nil
+      end
+      private_class_method :provider_chain_for_service
+
+      def compare_operation(service, operation, contract, implementation, obligations, errors, provider_name: service)
+        provider_part = provider_name == service ? "" : ":provider:#{provider_name}"
+        id = "service:#{service}#{provider_part}:#{operation}"
         %w[requires ensures].each do |key|
           declared = canonical_formula(contract[key])
           actual = canonical_formula(implementation[key])
@@ -205,6 +250,22 @@ module RubyVow
           unless unknown.empty?
             errors << issue("PROVIDER_DEPENDENCY", "#{name} has unresolved needs: #{unknown.join(', ')}", "UNKNOWN")
           end
+          if provider["wrapper"] && !provider["wrapper_for"]
+            errors << issue("RESOURCE_WRAPPER", "#{name} wrapper must name its wrapped provider", "REFUTED")
+          end
+          if provider["wrapper_for"]
+            target = providers[provider["wrapper_for"]]
+            unless target
+              errors << issue("RESOURCE_WRAPPER", "#{name} names missing wrapped provider #{provider['wrapper_for']}", "REFUTED")
+            else
+              unless needs.include?(target.fetch("name"))
+                errors << issue("RESOURCE_WRAPPER", "#{name} must declare its wrapped provider in needs", "REFUTED")
+              end
+              if provider_service_name(target) != provider_service_name(provider)
+                errors << issue("RESOURCE_WRAPPER", "#{name} maps to a different service than wrapped provider #{target.fetch('name')}", "REFUTED")
+              end
+            end
+          end
           acquire = provider["acquire"]
           release = provider["release"]
           if !!acquire != !!release
@@ -265,7 +326,7 @@ module RubyVow
             errors << issue("PROVIDE_DUPLICATE", "scope #{index} provides #{name} more than once", "REFUTED")
           end
           seen[name] = true
-          provider = providers[name]
+          provider = provider_for_service(providers, name)
           obligations << obligation("scope:#{index}:#{name}", "scope provides a declared service", provider ? "TESTED" : "UNKNOWN")
         end
         allowed = string_list(scope["allowed_roots"])
@@ -273,7 +334,7 @@ module RubyVow
         effective = empty_effects
         bound_names = bindings.filter_map { |binding| binding["service"] if binding.is_a?(Hash) }
         bindings.each do |binding|
-          next unless binding.is_a?(Hash) && (provider = providers[binding["service"]])
+          next unless binding.is_a?(Hash) && (provider = provider_for_service(providers, binding["service"]))
           reachable = provider_closure(provider, providers)
           reachable.each do |dependency|
             declared_effects = authority_effects(dependency)
