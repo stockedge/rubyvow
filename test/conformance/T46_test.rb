@@ -238,10 +238,10 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
                    termination: true, effects: true, translation: false },
       evidence: {
         normal_contract: [{ id: 'normal:witness', status: 'TESTED' }],
-        exception_contract: [{ id: 'exception:ensures_on', status: 'SMT_VALID' }],
+        exception_contract: [bound_claim('exception:ensures_on', 'SMT_VALID')],
         termination: [{ id: 'termination', status: 'UNKNOWN' }],
         effects: [{ id: 'fails:ArgumentError', status: 'TESTED' }]
-      }
+      }, validated_evidence_ids: ['exception:ensures_on']
     )
     by_dimension = report[:obligations].to_h { |item| [item[:dimension], item] }
 
@@ -259,7 +259,8 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     checker = RubyVow::Verification::Guarantees.new
     report = checker.classify(
       requested: { exception_contract: true, effects: true },
-      evidence: { exception_contract: [{ id: 'fails:ArgumentError', status: 'CONDITIONAL' }] }
+      evidence: { exception_contract: [bound_claim('fails:ArgumentError', 'CONDITIONAL')] },
+      validated_evidence_ids: ['fails:ArgumentError']
     )
     by_dimension = report[:obligations].to_h { |item| [item[:dimension], item] }
     assert_equal 'CONDITIONAL', by_dimension.fetch('exception_contract')[:status]
@@ -283,13 +284,119 @@ class T46SeparateGuaranteeClaimsTest < Minitest::Test
     assert_equal ['unknown_dimension'], report[:unsupported_requests]
   end
 
+  def test_status_label_without_source_and_spec_binding_is_not_proof_evidence
+    checker = RubyVow::Verification::Guarantees.new
+    report = checker.classify(
+      requested: { normal_contract: true },
+      evidence: { normal_contract: [{ id: 'T46.fake:ensures:1', status: 'PROVED' }] }
+    )
+
+    obligation = report[:obligations].fetch(0)
+    assert_equal 'UNKNOWN', obligation[:status]
+    assert_equal ['GUARANTEE_EVIDENCE_MALFORMED'], obligation[:reason_codes]
+    assert_empty obligation[:evidence_ids]
+  end
+
+  def test_core_translation_guarantee_uses_its_certificate_bound_obligation
+    report = check(<<~RBV)
+      # rubyvow: 1
+      class T46Translation
+        verified def self.increment(value: Integer) -> Integer
+          ensures result == value + 1
+          value + 1
+        end
+      end
+    RBV
+    classification = report.dig(:guarantee_classifications, 0, :obligations).find do |item|
+      item[:dimension] == 'translation'
+    end
+    translation_check = report.dig(:translation_checks, 0)
+    certificate = report.dig(:translation_certificates, 0)
+
+    refute_nil certificate, report.inspect
+    assert_equal 'CONDITIONAL', translation_check[:status]
+    assert_equal 'CONDITIONAL', classification[:status]
+    assert_equal translation_check.dig(:obligations, 0, :id), classification[:evidence_ids].first
+    assert_match(/\A[0-9a-f]{64}\z/, certificate[:certificate_digest])
+  end
+
+  def test_unrun_or_mismatched_translation_proof_stays_unknown
+    report = check(<<~RBV, backend: :smt)
+      # rubyvow: 1
+      class T46NoTranslationProof
+        verified def self.increment(value: Integer) -> Integer
+          ensures result == value + 1
+          value + 1
+        end
+      end
+    RBV
+    classification = report.dig(:guarantee_classifications, 0, :obligations).find do |item|
+      item[:dimension] == 'translation'
+    end
+    assert_equal 'NOT_RUN', report.dig(:translation_checks, 0, :status)
+    assert_equal 'UNKNOWN', classification[:status]
+    assert_equal ['GUARANTEE_EVIDENCE_MISSING'], classification[:reason_codes]
+
+    mismatched = RubyVow::Verification::Guarantees.new.classify(
+      requested: { normal_contract: true }, source_digest: 'c' * 64,
+      evidence: { normal_contract: [bound_claim('target:ensures:1', 'SMT_VALID')] },
+      validated_evidence_ids: ['target:ensures:1']
+    )[:obligations].first
+    assert_equal 'UNKNOWN', mismatched[:status]
+    assert_equal ['GUARANTEE_EVIDENCE_MALFORMED'], mismatched[:reason_codes]
+  end
+
+  def test_empty_or_arbitrary_proof_placeholders_and_mixed_keys_are_not_promoted
+    checker = RubyVow::Verification::Guarantees.new
+    base = { id: 'target:ensures:1', status: 'PROVED', source_digest: 'a' * 64,
+      spec_digest: 'b' * 64, assurance: 'kernel_checked', basis: 'relative_to_tcb',
+      artifact_digest: 'd' * 64, assumptions: [] }
+    rows = [
+      base.merge(evidence: {}),
+      base.merge(evidence: { placeholder: true }),
+      bound_claim('target:ensures:1', 'SMT_VALID').merge('status' => 'PROVED')
+    ]
+    rows.each do |row|
+      result = checker.classify(requested: { normal_contract: true },
+        evidence: { normal_contract: [row] }, validated_evidence_ids: ['target:ensures:1'])[:obligations].first
+      assert_equal 'UNKNOWN', result[:status]
+      assert_equal ['GUARANTEE_EVIDENCE_MALFORMED'], result[:reason_codes]
+    end
+
+    real_looking_but_unaccepted = base.merge(
+      evidence: { lean_valid: true, lean_source: 'theorem fake : True := by trivial' },
+      artifact_digest: Digest::SHA256.hexdigest('theorem fake : True := by trivial')
+    )
+    %w[PROVED Proved proved].each do |status|
+      row = real_looking_but_unaccepted.merge(status: status)
+      result = checker.classify(requested: { normal_contract: true },
+        evidence: { normal_contract: [row] })[:obligations].first
+      assert_equal 'UNKNOWN', result[:status]
+      assert_equal ['GUARANTEE_EVIDENCE_MALFORMED'], result[:reason_codes]
+    end
+  end
+
   private
 
-  def check(source)
+  def check(source, backend: nil)
     Dir.mktmpdir('rubyvow-t46') do |dir|
       path = File.join(dir, 'guarantees.rbv')
       File.write(path, "# rubyvow: 1\n#{source}")
-      RubyVow::Core.check(path)
+      RubyVow::Core.check(path, backend: backend)
     end
+  end
+
+  def bound_claim(id, status)
+    assurance, payload = if status == 'CONDITIONAL'
+                           ['finite_expression_tcb', { body: 'value', calls: [] }]
+                         else
+                           ['solver_validated', { z3: { status: :unsat } }]
+                         end
+    {
+      id: id, status: status,
+      source_digest: 'a' * 64, spec_digest: 'b' * 64,
+      assurance: assurance, basis: status == 'SMT_VALID' ? 'relative_to_tcb' : nil,
+      assumptions: status == 'CONDITIONAL' ? ['finite expression model'] : [], evidence: payload
+    }
   end
 end

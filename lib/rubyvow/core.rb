@@ -347,9 +347,54 @@ module RubyVow
           no_raise: target_obligations.select { |obligation| obligation[:id].to_s.end_with?(':no_raise') }
         }
         translation = translation_checks.find { |item| item[:target] == target }
-        evidence[:translation] = [{ id: "#{target}:translation", status: translation[:status] }] if translation
+        if translation
+          certificate = translation_certificates.find { |item| item[:target] == target }
+          evidence[:translation] = Array(translation[:obligations]).map do |obligation|
+            row = obligation.dup
+            row[:source_digest] = digest
+            if certificate && certificate[:obligation_id] == row[:id]
+              row[:spec_digest] = certificate[:certificate_digest]
+              row[:artifact_digest] = certificate.dig(:artifact, :digest)
+              row[:translation_certificate_digest] = certificate[:certificate_digest]
+            end
+            row
+          end
+        end
+        validated_evidence_ids = target_obligations.filter_map do |row|
+          next unless row[:source_digest] == digest && row[:spec_digest].is_a?(String) &&
+            row[:spec_digest].match?(/\A[0-9a-f]{64}\z/) && row[:evidence].is_a?(Hash) && !row[:evidence].empty?
+
+          case row[:status]
+          when 'PROVED'
+            evidence_row = row[:evidence]
+            row[:id] if row[:assurance] == 'kernel_checked' && row[:basis] == 'relative_to_tcb' &&
+              evidence_row[:lean_valid] == true && evidence_row[:lean_source].is_a?(String) &&
+              row[:artifact_digest] == Digest::SHA256.hexdigest(evidence_row[:lean_source])
+          when 'SMT_VALID'
+            evidence_row = row[:evidence]
+            row[:id] if row[:basis] == 'relative_to_tcb' &&
+              %w[solver_validated solver_validated_with_lean_model_proof].include?(row[:assurance]) &&
+              (evidence_row.key?(:z3) || evidence_row[:lean_valid] == true)
+          when 'CONDITIONAL'
+            evidence_row = row[:evidence]
+            assumptions = row[:assumptions]
+            accepted_no_raise = row[:id].to_s.end_with?(':no_raise') &&
+              row[:assurance] == 'finite_expression_tcb' && evidence_row[:body].is_a?(String) &&
+              evidence_row[:calls].is_a?(Array)
+            accepted_proof = evidence_row[:lean_valid] == true &&
+              (evidence_row[:entry_exit_witness].is_a?(Hash) || evidence_row[:termination_proof].is_a?(Hash))
+            row[:id] if assumptions.is_a?(Array) && !assumptions.empty? && (accepted_no_raise || accepted_proof)
+          when 'REFUTED'
+            row[:id] if row[:assurance] == 'independently_replayed_counterexample' && row[:counterexample].is_a?(Hash)
+          end
+        end
+        validated_evidence_ids.concat(evidence[:translation].filter_map do |row|
+          row[:id] if row[:translation_certificate_digest].is_a?(String) &&
+            row[:translation_certificate_digest].match?(/\A[0-9a-f]{64}\z/)
+        end) if evidence[:translation]
         classification = Verification::Guarantees.new.classify(requested: requested, evidence: evidence,
-                                                                 id_prefix: "#{target}:guarantee")
+          id_prefix: "#{target}:guarantee", source_digest: digest,
+          validated_evidence_ids: validated_evidence_ids)
         { target: target, obligations: classification[:obligations], not_requested: classification[:not_requested],
           unsupported_requests: classification[:unsupported_requests] }
       end

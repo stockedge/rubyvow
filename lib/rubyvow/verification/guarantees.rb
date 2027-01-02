@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'digest'
+
 module RubyVow
   module Verification
     # Checks whether an external contract admits any concrete exit under its
@@ -12,7 +14,8 @@ module RubyVow
       # passed in from the checker; this method never invents evidence or
       # upgrades bounded witnesses to proofs. Unrequested dimensions are kept
       # separate from the obligation list, as required by RV34.
-      def classify(requested:, evidence: {}, id_prefix: 'guarantee')
+      def classify(requested:, evidence: {}, id_prefix: 'guarantee', source_digest: nil,
+                   validated_evidence_ids: [])
         requested = requested.transform_keys(&:to_s)
         evidence = evidence.transform_keys(&:to_s)
         obligations = []
@@ -32,7 +35,8 @@ module RubyVow
 
           raw_items = Array(evidence[dimension]).compact
           malformed = raw_items.any? do |item|
-            !item.is_a?(Hash) || !(item[:id] || item['id']) || !(item[:status] || item['status'])
+            !bound_evidence_item?(item, source_digest: source_digest,
+              validated_evidence_ids: validated_evidence_ids)
           end
           items = malformed ? [] : raw_items
           statuses = items.map { |item| item[:status] || item['status'] }
@@ -79,6 +83,61 @@ module RubyVow
       end
 
       private
+
+      # A status label by itself is not a proof. Classifier callers must pass
+      # the complete source/spec-bound obligation emitted by a checker. This
+      # is a structural guard; replay and trust validation remain the checker's
+      # responsibility.
+      def bound_evidence_item?(item, source_digest: nil, validated_evidence_ids: [])
+        return false unless item.is_a?(Hash)
+        return false unless item.keys.map(&:to_s).uniq.length == item.keys.length
+
+        value = ->(key) { item.key?(key) ? item[key] : item[key.to_s] }
+        id = value.call(:id)
+        status = value.call(:status)
+        item_source_digest = value.call(:source_digest)
+        spec_digest = value.call(:spec_digest)
+        assurance = value.call(:assurance)
+        evidence = value.call(:evidence)
+        base = id.is_a?(String) && !id.empty? && status.is_a?(String) &&
+          item_source_digest.is_a?(String) && item_source_digest.match?(/\A[0-9a-f]{64}\z/) &&
+          spec_digest.is_a?(String) && spec_digest.match?(/\A[0-9a-f]{64}\z/) &&
+          assurance.is_a?(String) && !assurance.empty? && evidence.is_a?(Hash) && !evidence.empty? &&
+          (source_digest.nil? || item_source_digest == source_digest) &&
+          %w[PROVED SMT_VALID CONDITIONAL REFUTED ERROR UNKNOWN TESTED UNSUPPORTED].include?(status)
+        return false unless base
+
+        case status
+        when 'PROVED'
+          Array(validated_evidence_ids).include?(id) &&
+            value.call(:basis) == 'relative_to_tcb' && assurance == 'kernel_checked' &&
+            evidence[:lean_valid] == true && evidence[:lean_source].is_a?(String) &&
+            !evidence[:lean_source].empty? &&
+            value.call(:artifact_digest) == Digest::SHA256.hexdigest(evidence[:lean_source])
+        when 'SMT_VALID'
+          Array(validated_evidence_ids).include?(id) && value.call(:basis) == 'relative_to_tcb' &&
+            %w[solver_validated solver_validated_with_lean_model_proof].include?(assurance) &&
+            (evidence.key?(:z3) || evidence[:lean_valid] == true)
+        when 'CONDITIONAL'
+          assumptions = value.call(:assumptions)
+          if assurance == 'kernel_checked_generated_model'
+            certificate_digest = value.call(:translation_certificate_digest)
+            Array(validated_evidence_ids).include?(id) &&
+              assumptions.is_a?(Array) && !assumptions.empty? && evidence[:lean_valid] == true &&
+              evidence[:emitted_ruby_reparsed] == true && certificate_digest.is_a?(String) &&
+              certificate_digest.match?(/\A[0-9a-f]{64}\z/)
+          else
+            Array(validated_evidence_ids).include?(id) && assumptions.is_a?(Array) && !assumptions.empty? &&
+              %w[finite_expression_tcb solver_validated_with_lean_model_proof].include?(assurance) &&
+              (evidence.key?(:body) || evidence[:lean_valid] == true || evidence.key?(:entry_exit_witness))
+          end
+        when 'REFUTED'
+          Array(validated_evidence_ids).include?(id) &&
+            assurance == 'independently_replayed_counterexample' && value.call(:counterexample).is_a?(Hash)
+        else
+          true
+        end
+      end
 
       def classify_status(statuses)
         return 'UNKNOWN' if statuses.empty?
