@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "rubyvow/runtime/result"
 require "rubyvow/analysis/linear_resources"
+require "rubyvow/analysis/source_effects"
 require "rubyvow/runtime/linear_resources"
 require "open3"
 require "pathname"
@@ -40,6 +41,57 @@ class T43ResultOptionTest < Minitest::Test
     invalid_error = assert_raises(ArgumentError) { R.unwrap!(R::Err.new(:not_an_exception)) }
     assert_match(/cannot be unwrapped/, invalid_error.message)
     assert_raises(ArgumentError) { R.attempt(Exception) { raise "invalid catcher" } }
+  end
+
+  def test_result_error_is_a_normal_value_until_unwrap_restores_fails
+    effects = {
+      "RubyVow::Runtime::Result.unwrap!" => { fails: ["StandardError"] },
+      "RubyVow::Runtime::Result::Err.new" => { needs: [], reads: [], writes: [], fails: [] },
+      "StandardError.new" => { needs: [], reads: [], writes: [], fails: [] }
+    }
+    returned_err = <<~RUBY
+      class Worker
+        def run
+          RubyVow::Runtime::Result::Err.new(StandardError.new("returned"))
+        end
+      end
+    RUBY
+    normal = RubyVow::Analysis::SourceEffects.analyze(returned_err, target: "Worker#run",
+      declared_effects: {}, external_effects: effects)
+    assert_equal "TESTED", normal.fetch("status"), normal.inspect
+    assert_empty normal.dig("observed_effects", "fails")
+
+    unwrapped = <<~RUBY
+      class Worker
+        def run(result)
+          RubyVow::Runtime::Result.unwrap!(result)
+        end
+      end
+    RUBY
+    missing_fails = RubyVow::Analysis::SourceEffects.analyze(unwrapped, target: "Worker#run",
+      declared_effects: {}, external_effects: effects)
+    assert_equal "REFUTED", missing_fails.fetch("status"), missing_fails.inspect
+    assert_equal ["StandardError"], missing_fails.dig("observed_effects", "fails")
+    assert_includes missing_fails.fetch("excess_effects"), "fails:StandardError"
+
+    handled = unwrapped.sub("RubyVow::Runtime::Result.unwrap!(result)", <<~RUBY.strip)
+      begin
+        RubyVow::Runtime::Result.unwrap!(result)
+      rescue StandardError
+        nil
+      end
+    RUBY
+    handled_report = RubyVow::Analysis::SourceEffects.analyze(handled, target: "Worker#run",
+      declared_effects: {}, external_effects: effects)
+    assert_equal "TESTED", handled_report.fetch("status"), handled_report.inspect
+    assert_empty handled_report.dig("observed_effects", "fails")
+
+    # Mutant: a narrower rescue must not erase the broader unwrap! failure.
+    narrow_rescue = handled.sub("rescue StandardError", "rescue ArgumentError")
+    mutant = RubyVow::Analysis::SourceEffects.analyze(narrow_rescue, target: "Worker#run",
+      declared_effects: {}, external_effects: effects)
+    assert_equal "REFUTED", mutant.fetch("status"), mutant.inspect
+    assert_includes mutant.fetch("excess_effects"), "fails:StandardError"
   end
 
   def test_attempt_does_not_dispatch_through_overridden_exception_class_matchers
