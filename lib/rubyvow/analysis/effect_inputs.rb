@@ -2,6 +2,8 @@
 
 require "json"
 require "digest"
+require "pathname"
+require "rubygems/package"
 require_relative "../frontend/source"
 require_relative "../build"
 
@@ -97,6 +99,7 @@ module RubyVow
                                      end
                                    end
         external = manifest ? manifest["external_effects"] : {}
+        validate_external_package_pins!(external, manifest_path) if manifest
         if manifest && manifest.key?("declared_effects")
           supplied = normalize(manifest["declared_effects"])
           raise ArgumentError, "manifest declared_effects conflicts with source declaration" unless supplied == row
@@ -120,6 +123,43 @@ module RubyVow
           declared_effects: row,
           external_effects: external, binding_digests: bindings }
       end
+
+      def validate_external_package_pins!(external, manifest_path)
+        external.each_value do |record|
+          next unless record.is_a?(Hash) && (record.key?("id") || record.key?(:id)) &&
+            (record.key?("effects") || record.key?(:effects))
+          package = record["package"] || record[:package]
+          next unless package.is_a?(Hash)
+          relative = package["artifact_path"] || package[:artifact_path]
+          digest = package["artifact_sha256"] || package[:artifact_sha256]
+          raise ArgumentError, "external package artifact path and digest are required" unless relative.is_a?(String) && digest.is_a?(String)
+          normalized = relative.tr("\\", "/")
+          raise ArgumentError, "external package artifact path must be relative" if Pathname.new(normalized).absolute? || normalized.match?(/\A[A-Za-z]:/) || normalized.split("/").any? { |part| part.empty? || part == "." || part == ".." }
+          root = File.realpath(File.dirname(manifest_path))
+          candidate = File.expand_path(normalized, root)
+          raise ArgumentError, "external package artifact escapes manifest directory" unless candidate.start_with?(root + File::SEPARATOR)
+          current = root
+          normalized.split("/").each do |part|
+            current = File.join(current, part)
+            raise ArgumentError, "external package artifact symlink is forbidden" if File.symlink?(current)
+          end
+          raise ArgumentError, "external package artifact is missing" unless File.file?(candidate)
+          actual_digest = Digest::SHA256.file(candidate).hexdigest
+          raise ArgumentError, "external package artifact digest mismatch" unless actual_digest == digest
+          begin
+            spec = Gem::Package.new(candidate).spec
+          rescue Gem::Exception => error
+            raise ArgumentError, "external package artifact is not a valid gem: #{error.message}"
+          end
+          name = package["name"] || package[:name]
+          version = package["version"] || package[:version]
+          platform = package["platform"] || package[:platform]
+          raise ArgumentError, "external package artifact identity mismatch" unless
+            spec.name == name && spec.version.to_s == version && spec.platform.to_s == platform
+        end
+        true
+      end
+      private_class_method :validate_external_package_pins!
 
       def effect_error?(error)
         error.is_a?(Hash) && (error[:code].to_s.match?(/EFFECT|PURE/) || %w[TARGET_NOT_FOUND DUPLICATE_TARGET ORPHAN_ANNOTATION].include?(error[:code].to_s))

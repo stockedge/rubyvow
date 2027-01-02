@@ -8,13 +8,24 @@ and are not copied to another execution context. Calling an unprovided service
 raises `RubyVow::Runtime::MissingService`. The registry does not replace Ruby
 constants or claim to sandbox arbitrary Ruby code.
 
-`RubyVow::Rails::Snapshot` accepts a source class plus an ordered explicit
-attribute allowlist. `capture!` reads each named attribute once, rejects
-missing attributes and non-nullable nils, copies supported primitive values,
-and freezes the resulting value object. It does not traverse associations or
-certify database consistency, authorization routing, or every path through a
-Rails app. Rails itself is an optional host dependency; requiring this adapter
-does not boot Rails, connect to a database, or start services.
+`RubyVow::Rails::Snapshot` accepts a source class, an ordered explicit
+attribute allowlist, and an exact type map. For example,
+`Snapshot.new(source_class: User, attributes: %i[id tenant_id admin],
+types: { id: Integer, tenant_id: Integer, admin: :bool })`. `capture!` checks
+the source type and each field type, reads each field once in declaration
+order, copies supported immutable values, and freezes the result. Arrays and
+hashes need recursive descriptors such as `[:array, Integer]` and
+`[:hash, String, Integer]`. Nullable fields still need a declared type.
+
+For ActiveRecord models, attributes must be real columns and already loaded;
+association names are rejected from model metadata before a getter runs.
+Partial records fail closed without lazy-loading omitted columns. Snapshot
+capture does not certify that multiple fields came from one database version,
+that the caller selected the correct record, or that every Rails request path
+uses the policy. Field reads can execute application code or database work and
+are not treated as pure. Rails itself remains an optional host dependency;
+requiring this adapter does not boot Rails, connect to a database, or start
+services.
 
 `RubyVow::Rails::ActiveRecordTrace.capture` can wrap a block in the host
 ActiveRecord transaction and collect `sql.active_record` notifications. The
@@ -42,11 +53,14 @@ helpers are ordinary runtime APIs, not proof that the Ruby source meets those
 rules.
 
 The integration tests here exercise provider nesting, exception cleanup,
-Fiber isolation, snapshots, SQL classification, resource cleanup, result
+Fiber isolation, typed snapshots, SQL classification, resource cleanup, result
 variants, and basic task behavior with synthetic objects. The T12 fixture runs
 an independent Rails consumer with real Rack requests, SQLite migrations,
 model records, Zeitwerk reloads, and an RSpec policy suite under the portable
-Ruby 3.4 runtime. The contract reports `SMT_VALID` with Lean-valid and Z3-unsat
+Ruby 3.4 runtime. After recording a no-gem baseline, its installed-gem stage
+routes policy inputs through typed snapshots, checks that partial columns and
+associations do not cause lazy reads, and confirms the flow after reload. The
+contract reports `SMT_VALID` with Lean-valid and Z3-unsat
 evidence, all eight fixture truth-table rows are checked, and an implementation
 mutation is refuted. It is not kernel-checked `PROVED` and does not establish
 source correspondence to the production policy.

@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require "digest"
+require "time"
 require "prism"
+require "rubygems/version"
 require "set"
 
 module RubyVow
@@ -167,7 +169,7 @@ module RubyVow
           "unresolved_calls" => unresolved_calls, "effect_chains" => chains,
           "assumption_closure" => assumptions.values.sort_by { |item| item["id"] },
           "assumptions" => assumptions.values.sort_by { |item| item["id"] }.map { |item| item["id"] },
-          "conditional_basis" => assumptions.empty? ? nil : "approved transitive external effect-contract closure",
+          "conditional_basis" => assumptions.empty? ? nil : "versioned external package pins and caller-supplied approval-history assertions",
           "contract_errors" => contract_errors,
           "analysis_assumptions" => (typed_ops ? ["typed Integer parameters use standard Integer arithmetic/comparison dispatch; source contains no detected Integer operator redefinition"] : []) +
             (resolved_calls.any? { |call| call["kind"] == "intrinsic_effect" } ? ["Time.now and rand use standard Time/Kernel/Random dispatch; source contains no detected override or method-table mutation"] : []),
@@ -601,6 +603,8 @@ module RubyVow
           return "contract is not approved: #{id}" unless approved == true
           return "contract has invalid revoked flag: #{id}" unless [nil, true, false].include?(revoked)
           return "contract has been revoked: #{id}" if revoked == true
+          pin_error = external_pin_error(record)
+          return pin_error if pin_error
           dependencies = record["dependencies"] || record[:dependencies] || []
           return "contract dependencies must be an array: #{id}" unless dependencies.is_a?(Array)
           active[id] = true
@@ -621,8 +625,12 @@ module RubyVow
           active.delete(id)
           effects = normalize_effects(record["effects"] || record[:effects])
           return "invalid external effect contract: #{id}" unless effects
+          package = record["package"] || record[:package]
+          approval_history = record["approval_history"] || record[:approval_history]
           digest_payload = { "id" => id, "effects" => effects, "dependencies" => dependency_ids.sort,
-                             "approved" => approved, "revoked" => revoked }
+                             "approved" => approved, "revoked" => revoked,
+                             "package" => canonical_package_pin(package),
+                             "approval_history" => canonical_approval_history(approval_history) }
           found[id] = { "id" => id, "digest" => Digest::SHA256.hexdigest(JSON.generate(digest_payload)),
                         "dependency_ids" => dependency_ids.sort }
           nil
@@ -640,9 +648,76 @@ module RubyVow
           "effects" => normalize_effects(record["effects"] || record[:effects]),
           "dependencies" => dependencies,
           "approved" => record.key?("approved") ? record["approved"] : record[:approved],
-          "revoked" => record.key?("revoked") ? record["revoked"] : record[:revoked] }
+          "revoked" => record.key?("revoked") ? record["revoked"] : record[:revoked],
+          "package" => canonical_package_pin(record["package"] || record[:package]),
+          "approval_history" => canonical_approval_history(record["approval_history"] || record[:approval_history]) }
       end
       private_class_method :contract_identity
+
+      def external_pin_error(record)
+        package = canonical_package_pin(record["package"] || record[:package])
+        expected_keys = %w[name version platform artifact_path artifact_sha256]
+        return "external contract package pin is missing or malformed" unless package.is_a?(Hash) &&
+          package.keys.map(&:to_s).sort == expected_keys.sort &&
+          package.values.all? { |value| value.is_a?(String) && !value.strip.empty? }
+        return "external contract package name is malformed" unless package["name"].match?(/\A[A-Za-z0-9_.-]+\z/)
+        begin
+          Gem::Version.new(package["version"])
+        rescue ArgumentError
+          return "external contract package version is malformed"
+        end
+        return "external contract package platform is malformed" unless package["platform"].match?(/\A[A-Za-z0-9_.-]+\z/)
+        path = package["artifact_path"].tr("\\", "/")
+        return "external contract artifact path must be relative" if path.start_with?("/") || path.match?(/\A[A-Za-z]:/) || path.split("/").any? { |part| part.empty? || part == "." || part == ".." }
+        return "external contract artifact digest is malformed" unless package["artifact_sha256"].match?(/\A[0-9a-f]{64}\z/)
+        history = canonical_approval_history(record["approval_history"] || record[:approval_history])
+        return "external contract approval history is missing or malformed" unless valid_approval_history?(history, package["artifact_sha256"],
+          record["revoked"].nil? ? record[:revoked] : record["revoked"])
+        nil
+      end
+      private_class_method :external_pin_error
+
+      def valid_approval_history?(history, artifact_digest, revoked)
+        required = %w[event_id decision approver timestamp artifact_sha256]
+        return false unless history.is_a?(Array) && !history.empty? && history.all? do |event|
+          event.is_a?(Hash) && event.keys.map(&:to_s).sort == required.sort &&
+            required.all? { |key| event[key].is_a?(String) && !event[key].strip.empty? } &&
+            event["event_id"].match?(/\A[A-Za-z0-9_.:-]+\z/) &&
+            %w[approved revoked].include?(event["decision"]) &&
+            event["artifact_sha256"] == artifact_digest && valid_approval_timestamp?(event["timestamp"])
+        end
+        return false unless history.map { |event| event["event_id"] }.uniq.length == history.length
+        decisions = history.map { |event| event["decision"] }
+        return false unless decisions.include?("approved") && decisions.last == (revoked == true ? "revoked" : "approved")
+        true
+      end
+      private_class_method :valid_approval_history?
+
+      def valid_approval_timestamp?(timestamp)
+        Time.iso8601(timestamp)
+        true
+      rescue ArgumentError
+        false
+      end
+      private_class_method :valid_approval_timestamp?
+
+      def canonical_package_pin(package)
+        return nil unless package.is_a?(Hash)
+        %w[name version platform artifact_path artifact_sha256].to_h do |key|
+          [key, package[key] || package[key.to_sym]]
+        end
+      end
+      private_class_method :canonical_package_pin
+
+      def canonical_approval_history(history)
+        return nil unless history.is_a?(Array)
+        history.map do |event|
+          %w[event_id decision approver timestamp artifact_sha256].to_h do |key|
+            [key, event[key] || event[key.to_sym]]
+          end
+        end
+      end
+      private_class_method :canonical_approval_history
 
       def empty_effects
         { "needs" => [], "reads" => [], "writes" => [], "fails" => [], "unknown" => false, "nondeterministic" => false }

@@ -1,9 +1,24 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "digest"
 require_relative "../../lib/rubyvow/analysis/source_effects"
 
 class SourceEffectSoundnessTest < Minitest::Test
+  def pinned_contract(id, effects, dependencies: [], approved: true, revoked: false)
+    artifact_digest = Digest::SHA256.hexdigest("artifact-for-#{id}")
+    history = [{ event_id: "#{id}:approval", decision: "approved", approver: "security-team",
+                 timestamp: "2026-12-30T00:00:00Z", artifact_sha256: artifact_digest }]
+    if revoked
+      history << { event_id: "#{id}:revocation", decision: "revoked", approver: "security-team",
+                   timestamp: "2026-12-31T00:00:00Z", artifact_sha256: artifact_digest }
+    end
+    { id: id, effects: effects, dependencies: dependencies, approved: approved, revoked: revoked,
+      package: { name: "test-gem", version: "1.0.0", platform: "ruby", artifact_path: "test-gem.gem",
+                 artifact_sha256: artifact_digest },
+      approval_history: history.map { |event| event.transform_keys(&:to_s) } }
+  end
+
   def analyze(source, target)
     RubyVow::Analysis::SourceEffects.analyze(source, target: target, declared_effects: {}, external_effects: {})
   end
@@ -80,8 +95,8 @@ class SourceEffectSoundnessTest < Minitest::Test
     source = "class Worker; def run; Ledger.write; end; end"
     empty = { needs: [], reads: [], writes: [], fails: [] }
     external = {
-      "Ledger.write" => { id: "same-id", effects: empty, dependencies: [], approved: true, revoked: false },
-      "another-name" => { id: "same-id", effects: empty, dependencies: [], approved: true, revoked: true }
+      "Ledger.write" => pinned_contract("same-id", empty),
+      "another-name" => pinned_contract("same-id", empty, revoked: true)
     }
     result = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run", declared_effects: {}, external_effects: external)
     assert_equal "UNKNOWN", result.fetch("status")
@@ -92,8 +107,8 @@ class SourceEffectSoundnessTest < Minitest::Test
     source = "class Worker; def run; Ledger.write; end; end"
     empty = { needs: [], reads: [], writes: [], fails: [] }
     external = {
-      "Ledger.write" => { id: "root", effects: empty, dependencies: ["hidden-key"], approved: true, revoked: false },
-      "hidden-key" => { id: "different-id", effects: empty, dependencies: [], approved: true, revoked: false }
+      "Ledger.write" => pinned_contract("root", empty, dependencies: ["hidden-key"]),
+      "hidden-key" => pinned_contract("different-id", empty)
     }
     result = RubyVow::Analysis::SourceEffects.analyze(source, target: "Worker#run", declared_effects: {}, external_effects: external)
     assert_equal "UNKNOWN", result.fetch("status")

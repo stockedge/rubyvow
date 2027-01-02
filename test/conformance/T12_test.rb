@@ -191,8 +191,77 @@ class T12Test < Minitest::Test
       loaded_rubyvow_features.empty? || loaded_rubyvow_features.any? do |path|
         !path.start_with?(File.realpath(installed_gem.full_gem_path) + File::SEPARATOR)
       end
+    partial_document = Document.select(:id).find(document.id)
+    lazy_sql = []
+    lazy_subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      lazy_sql << payload[:sql].to_s if payload[:sql].to_s.match?(/\A\s*SELECT\b/i)
+    end
+    begin
+      begin
+        RubyVow::Rails::Snapshot.new(source_class: Document,
+          attributes: %i[owner_id tenant_id],
+          types: { owner_id: Integer, tenant_id: Integer }).capture!(partial_document)
+        abort "snapshot accepted an unloaded ActiveRecord column"
+      rescue RubyVow::Rails::SnapshotError
+        # A partial model is rejected before a lazy database read.
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(lazy_subscription)
+    end
+    abort "snapshot triggered a lazy ActiveRecord query: #{lazy_sql.inspect}" unless lazy_sql.empty?
+    Document.belongs_to :owner, class_name: "User", foreign_key: "owner_id", optional: true
+    association_sql = []
+    association_subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      association_sql << payload[:sql].to_s if payload[:sql].to_s.match?(/\A\s*SELECT\b/i)
+    end
+    begin
+      begin
+        RubyVow::Rails::Snapshot.new(source_class: Document, attributes: [:owner], types: { owner: String }).capture!(document)
+        abort "snapshot accepted an association as a declared value"
+      rescue RubyVow::Rails::SnapshotError
+        # Associations are rejected from metadata without loading them.
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(association_subscription)
+    end
+    abort "snapshot loaded an ActiveRecord association: #{association_sql.inspect}" unless association_sql.empty?
+    controller_path = File.join(app_root, "app/controllers/t12_controller.rb")
+    controller_source = File.read(controller_path)
+    original_controller_source = controller_source.dup
+    actor_load = '    actor = User.find(request.headers.fetch("HTTP_X_ACTOR_ID"))'
+    document_load = '    document = Document.find(params.fetch(:id))'
+    abort "Rails controller actor load changed unexpectedly" unless controller_source.include?(actor_load)
+    abort "Rails controller document load changed unexpectedly" unless controller_source.include?(document_load)
+    controller_source.sub!(actor_load, <<~'SNAPSHOT_ACTOR'.chomp)
+          actor_record = User.find(request.headers.fetch("HTTP_X_ACTOR_ID"))
+          actor = RubyVow::Rails::Snapshot.new(source_class: User,
+            attributes: %i[id tenant_id admin],
+            types: { id: Integer, tenant_id: Integer, admin: :bool }).capture!(actor_record)
+    SNAPSHOT_ACTOR
+    controller_source.sub!(document_load, <<~'SNAPSHOT_DOCUMENT'.chomp)
+          document = Document.find(params.fetch(:id))
+          document_snapshot = RubyVow::Rails::Snapshot.new(source_class: Document,
+            attributes: %i[owner_id tenant_id],
+            types: { owner_id: Integer, tenant_id: Integer }).capture!(document)
+    SNAPSHOT_DOCUMENT
+    policy_call = '    return head :forbidden unless policy.allowed?(actor, document)'
+    abort "Rails controller policy call changed unexpectedly" unless controller_source.include?(policy_call)
+    controller_source.sub!(policy_call, '    return head :forbidden unless policy.allowed?(actor, document_snapshot)')
+    File.write(controller_path, controller_source)
+    Rails.application.reloader.reload!
     puts "RUBYVOW_LOAD_AUDIT=PASS GEM_ROOT=#{File.realpath(installed_gem.full_gem_path)} FEATURES=#{loaded_rubyvow_features.length}"
-    gem_stage = request.call
+    snapshot_sql = []
+    snapshot_subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      sql = payload[:sql].to_s
+      snapshot_sql << sql if sql.match?(/\A\s*SELECT\b/i) && sql.match?(/\b(?:users|documents)\b/i)
+    end
+    begin
+      gem_stage = request.call
+    ensure
+      ActiveSupport::Notifications.unsubscribe(snapshot_subscription)
+    end
+    abort "snapshot boundary caused an unexpected model query count: #{snapshot_sql.inspect}" unless
+      snapshot_sql.count { |sql| sql.match?(/\bFROM\s+"?users"?/i) } == 1 && snapshot_sql.count { |sql| sql.match?(/\bFROM\s+"?documents"?/i) } == 1
     gem_stage_state = Document.find(document.id).status
     abort "gem stage changed request behavior" unless gem_stage.status == baseline.status && gem_stage_state == baseline_state
 
@@ -265,12 +334,13 @@ class T12Test < Minitest::Test
 
     mutant, mutant_updates = request_with_document_update_trace.call(-> { request.call("?mutant=1") })
     mutant_state = Document.find(document.id).status
-    abort "admin-before-tenant mutant did not expose counterexample" unless
+    abort "admin-before-tenant mutant did not expose counterexample: #{mutant.status}/#{mutant_state} updates=#{mutant_updates.inspect} body=#{mutant.body.inspect}" unless
       mutant.status == 204 && mutant_state == "approved" && mutant_updates.length == 1
 
     require "rspec/core"
     rspec_status = RSpec::Core::Runner.run([spec_path])
     abort "RSpec policy suite failed: #{rspec_status}" unless rspec_status.zero?
+    File.write(controller_path, original_controller_source)
     installed_observation = ScenarioCObserver.report
     gem_path = File.realpath(installed_gem.full_gem_path)
     gem_spec_path = File.realpath(installed_gem.loaded_from)
