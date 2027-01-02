@@ -268,6 +268,51 @@ class T37LocalContractPackageSubsetTest < Minitest::Test
     end
   end
 
+  def test_every_real_family_rejects_version_digest_missing_contract_and_trust_mutations
+    fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
+    artifact_dir = t37_artifact_dir
+    families = JSON.parse(File.read(File.join(fixture_root, "real_families.json"))).fetch("families")
+    families.each do |family|
+      %w[version digest contract trusted approved].each do |mutation_name|
+        Dir.mktmpdir("rubyvow-t37-#{family.fetch('family')}-#{mutation_name}") do |root|
+          source = real_family_manifest(artifact_dir, family, root)
+          manifest = JSON.parse(File.read(source))
+          case mutation_name
+          when "version"
+            manifest.dig("gem")["version"] = "99.0.0"
+            manifest.dig("gem")["version_range"] = "= 99.0.0"
+          when "digest"
+            manifest.dig("artifact")["sha256"] = "0" * 64
+          when "contract"
+            contract_path = File.join(root, manifest.dig("contracts", "path"))
+            contracts = JSON.parse(File.read(contract_path))
+            contracts["routes"] = []
+            File.write(contract_path, JSON.generate(contracts))
+            manifest.dig("contracts")["sha256"] = Digest::SHA256.file(contract_path).hexdigest
+          when "trusted", "approved"
+            manifest[mutation_name] = true
+          end
+          changed = File.join(root, "#{mutation_name}.json")
+          File.write(changed, JSON.pretty_generate(manifest))
+          result = RubyVow::SpecPackages.install(changed, store: File.join(root, "store"))
+          assert_equal "ERROR", result.fetch("status"), "#{family.fetch('family')} #{mutation_name}: #{result.inspect}"
+        end
+      end
+
+      Dir.mktmpdir("rubyvow-t37-#{family.fetch('family')}-audit") do |root|
+        source = real_family_manifest(artifact_dir, family, root)
+        store = File.join(root, "store")
+        installed = RubyVow::SpecPackages.install(source, store: store)
+        assert_equal "TESTED", installed.fetch("status"), family.fetch("family")
+        artifact = Dir[File.join(installed.fetch("package_path"), "payload", "artifact-*")].fetch(0)
+        File.binwrite(artifact, File.binread(artifact) + "\0tamper")
+        audit = RubyVow::SpecPackages.audit(store: store)
+        assert_equal "ERROR", audit.fetch("status"), family.fetch("family")
+        assert_includes audit.dig("packages", 0, "reason_codes"), "PACKAGE_INTEGRITY_FAILED"
+      end
+    end
+  end
+
   def test_real_family_install_rejects_omitted_and_incompatible_contract_metadata
     fixture_root = File.expand_path("../fixtures/spec_packages", __dir__)
     family = JSON.parse(File.read(File.join(fixture_root, "real_families.json"))).fetch("families").find do |entry|
